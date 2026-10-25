@@ -312,3 +312,12 @@ test("sidecar: observed_usage feeds affinity and state persists", async () => {
   assert.ok(revived.sessions.peek("sid:aff"));
   unlinkSync(path);
 });
+
+test("sidecar: non-loopback bind without a token is refused", () => {
+  assert.throws(
+    () => createDecideServer({ host: "0.0.0.0" }),
+    /refusing to bind/,
+  );
+  const ok = createDecideServer({ host: "0.0.0.0", token: "t" });
+  ok.server.close();
+});

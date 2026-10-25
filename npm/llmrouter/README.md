@@ -100,6 +100,13 @@ npm install
 npm test        # builds, then runs the node:test suite
 ```
 
+## Security posture
+
+Zero dependencies and no eval/templates/plugin-loading. The sidecar binds
+127.0.0.1 by default and *refuses* a non-loopback bind without a token
+(the Bifrost CVE-2026-90898 class); auth comparison is constant-time. See
+`../../research/12-security-posture.md` for the full LiteLLM-failure mapping.
+
 ## License
 
 Apache-2.0

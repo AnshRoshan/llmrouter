@@ -161,3 +161,62 @@ def test_decide_batch_validation(sidecar):
     assert status == 400 and "non-empty" in obj["error"]
     status, obj = call(base, body={"requests": [{"messages": "nope"}]})
     assert status == 400
+
+
+def test_deeply_nested_json_is_400_not_crash(sidecar):
+    # The deep payload is built as RAW BYTES: the client's own json.dumps
+    # would hit the same recursion limit the server must survive.
+    base, _ = sidecar
+    deep = b'{"nested":' * 100_000 + b'1' + b'}' * 100_000
+    req = urllib.request.Request(base + "/decide", method="POST", data=deep)
+    req.add_header("content-type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            status, obj = resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as err:
+        status, obj = err.code, json.loads(err.read())
+    assert status == 400 and "invalid JSON" in obj["error"]
+    # the sidecar is still alive afterwards
+    assert call(base, "GET", "/healthz")[0] == 200
+
+
+def test_wrong_token_rejected():
+    router = build_router()
+    httpd = create_server(router, "127.0.0.1", 0, token="sekret")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        assert call(base, "GET", "/healthz")[0] == 401
+        assert call(base, "GET", "/healthz", token="wrong")[0] == 401
+        assert call(base, "GET", "/healthz", token="sekret")[0] == 200
+    finally:
+        httpd.shutdown()
+        thread.join(timeout=5)
+
+
+def test_saturation_sheds_with_503_not_hang():
+    router = build_router()
+    httpd = create_server(router, "127.0.0.1", 0, max_concurrent=1)
+    httpd.slots.acquire()  # hold the only slot
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        status, obj = call(base, body={
+            "messages": [{"role": "user", "content": "hi"}]})
+        assert status == 503 and "saturated" in obj["error"]
+    finally:
+        httpd.slots.release()
+        httpd.shutdown()
+        thread.join(timeout=5)
+
+
+def test_non_loopback_bind_requires_token():
+    from llmrouter.serve import create_server
+    router = build_router()
+    with pytest.raises(ValueError, match="refusing to bind"):
+        create_server(router, "0.0.0.0", 0, token=None)
+    # with a token it is allowed — the operator made an explicit choice
+    httpd = create_server(router, "0.0.0.0", 0, token="t")
+    httpd.server_close()

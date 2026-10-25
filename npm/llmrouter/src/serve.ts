@@ -16,6 +16,7 @@
  * and the learned hit rate for this session is updated before deciding.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
@@ -28,6 +29,8 @@ import { VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
+/** Simultaneous open connections before the server refuses new ones. */
+const MAX_CONNECTIONS = 256;
 
 export interface Sidecar {
   server: Server;
@@ -142,6 +145,7 @@ export function createDecideServer(options: {
   qualityModelPath?: string | null;
   statePath?: string | null;
   engine?: PolicyEngine;
+  maxConnections?: number;
 } = {}): Sidecar {
   const qualityModel = options.qualityModelPath
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
@@ -152,7 +156,12 @@ export function createDecideServer(options: {
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
     if (options.token) {
       const got = String(req.headers.authorization ?? "");
-      if (got !== `Bearer ${options.token}`) {
+      // Constant-time comparison via sha256 digests: a plain `!==` leaks the
+      // token one byte-timing at a time — the same authz class LiteLLM was
+      // burned on. Hashing equalizes length before timingSafeEqual.
+      const want = createHash("sha256").update(`Bearer ${options.token}`).digest();
+      const have = createHash("sha256").update(got).digest();
+      if (!timingSafeEqual(want, have)) {
         return send(res, 401, { error: "unauthorized" });
       }
     }
@@ -238,7 +247,20 @@ export function createDecideServer(options: {
     return send(res, 404, { error: "not found" });
   };
 
+  // Bifrost CVE-2026-90898 / LiteLLM `sk-1234` class: refuse a non-loopback
+  // bind without a token — an unauthenticated decide-sidecar on an exposed
+  // interface is an open routing API.
+  const host = options.host ?? "127.0.0.1";
+  const loopback = ["127.0.0.1", "localhost", "::1"];
+  if (!loopback.includes(host) && !options.token) {
+    throw new Error(
+      `refusing to bind ${host} without a token: pass token (or bind 127.0.0.1)`,
+    );
+  }
   const server = createServer(handler);
+  // Resource-exhaustion guard: shed connections past the cap instead of
+  // queueing them (the gateway retries us, not waits).
+  server.maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
   sidecar = {
     server, engine,
     statePath: options.statePath ?? null,
@@ -278,6 +300,7 @@ export function serveMain(argv: string[]): number {
   const host = get("host") ?? "127.0.0.1";
   const port = Number(get("port") ?? 8787);
   const sc = createDecideServer({
+    host,
     token: get("token") ?? null,
     qualityModelPath: get("quality-model") ?? null,
     statePath: get("state") ?? null,

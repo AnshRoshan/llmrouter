@@ -25,6 +25,7 @@ one gateway client works against either runtime.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +38,8 @@ from .types import RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
+# Concurrent in-flight requests before shedding load with 503.
+MAX_CONCURRENT_REQUESTS = 64
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -60,7 +63,9 @@ class _Handler(BaseHTTPRequestHandler):
         if token is None:
             return True
         got = self.headers.get("authorization", "")
-        return got == f"Bearer {token}"
+        # Constant-time comparison: a plain `==` leaks the token one
+        # byte-timing at a time — the same authz class LiteLLM was burned on.
+        return hmac.compare_digest(got.encode(), f"Bearer {token}".encode())
 
     # ---- routes ----------------------------------------------------------- #
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
@@ -78,11 +83,19 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, self.server.router.stats())
         return self._send(404, {"error": "not found"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
         if self.path != "/decide":
             return self._send(404, {"error": "not found"})
+        if not self.server.slots.acquire(blocking=False):
+            return self._send(503, {"error": "sidecar saturated; retry shortly"})
+        try:
+            return self._decide()
+        finally:
+            self.server.slots.release()
+
+    def _decide(self) -> None:
         try:
             length = int(self.headers.get("content-length") or 0)
             if length <= 0 or length > MAX_BODY_BYTES:
@@ -90,7 +103,9 @@ class _Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length))
             if not isinstance(payload, dict):
                 return self._send(400, {"error": "body must be a JSON object"})
-        except (ValueError, json.JSONDecodeError) as exc:
+        except (ValueError, json.JSONDecodeError, RecursionError) as exc:
+            # RecursionError: deeply-nested JSON would otherwise take down the
+            # handler thread with an unhandled 500.
             return self._send(400, {"error": f"invalid JSON: {exc}"})
 
         # Batch form: {"requests": [RoutingRequest, ...]} -> {"decisions":
@@ -162,7 +177,8 @@ class _Sidecar(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, router: Router, host: str, port: int,
-                 token: str | None, verbose: bool) -> None:
+                 token: str | None, verbose: bool,
+                 max_concurrent: int = MAX_CONCURRENT_REQUESTS) -> None:
         super().__init__((host, port), _Handler)
         self.router = router
         self.token = token
@@ -170,6 +186,10 @@ class _Sidecar(ThreadingHTTPServer):
         # SessionStore and BackendHealth are plain dicts — one lock keeps the
         # decide+learn critical section honest under ThreadingHTTPServer.
         self.lock = threading.Lock()
+        # Resource-exhaustion guard: ThreadingHTTPServer would otherwise spawn
+        # an unbounded thread per connection. Over the cap we answer 503 and
+        # shed load rather than queue (the gateway retries us, not waits).
+        self.slots = threading.BoundedSemaphore(max_concurrent)
 
 
 def build_router(quality_model_path: str | None = None,
@@ -186,9 +206,23 @@ def build_router(quality_model_path: str | None = None,
     return Router.pure(quality_model=quality_model, state_store=state_store)
 
 
+#: Interfaces that are safe without a token (local-only). Bifrost's
+#: CVE-2026-90898 and LiteLLM's `sk-1234` installs were both "management API
+#: with no auth on a non-loopback interface" — refuse that combination.
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
-                  token: str | None = None, verbose: bool = False) -> _Sidecar:
-    return _Sidecar(router, host, port, token, verbose)
+                  token: str | None = None, verbose: bool = False,
+                  max_concurrent: int = MAX_CONCURRENT_REQUESTS) -> _Sidecar:
+    if host not in LOOPBACK_HOSTS and not token:
+        raise ValueError(
+            f"refusing to bind {host!r} without --token: an unauthenticated "
+            "decide-sidecar on a non-loopback interface is an open routing "
+            "API (the Bifrost CVE-2026-90898 class). Bind 127.0.0.1 or pass "
+            "a token."
+        )
+    return _Sidecar(router, host, port, token, verbose, max_concurrent)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -223,4 +257,5 @@ def main(argv: list[str] | None = None) -> int:
     return cmd_serve(args)
 
 
-__all__ = ["build_router", "create_server", "cmd_serve", "MAX_BODY_BYTES", "MAX_BATCH"]
+__all__ = ["build_router", "create_server", "cmd_serve", "MAX_BODY_BYTES",
+           "MAX_BATCH", "MAX_CONCURRENT_REQUESTS", "LOOPBACK_HOSTS"]

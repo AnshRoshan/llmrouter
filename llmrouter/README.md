@@ -533,6 +533,15 @@ router = Router.with_deepseek(deepseek_key="sk-...",
 #       models=("deepseek-class",), priority=2))
 ```
 
+### Security posture
+
+The LiteLLM CVE record (42 advisories, two supply-chain compromises) and
+Bifrost's CVE-2026-90898 define what an LLM gateway must NOT do; see
+`../research/12-security-posture.md` for the mapping. In short: zero runtime
+dependencies, no eval/templates/plugin-loading, loopback-only by default
+(non-loopback binds without a token are refused), constant-time bearer auth,
+body/batch/concurrency caps, terse errors, and keys that never touch logs.
+
 ## License
 
 Apache-2.0
