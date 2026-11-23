@@ -1,9 +1,10 @@
 """Python half of the cross-runtime parity harness.
 
 Writes `.tmp_parity/cases.json` (the case bundle + the trained quality
-checkpoint) and `.tmp_parity/py.json` (this runtime's decisions). The JS half
-is `npm/llmrouter/scripts/parity.mjs`: run it once to emit `js.json`, once
-more to diff.
+checkpoint) and `.tmp_parity/py.json` (this runtime's decisions), plus
+`.tmp_parity/eval_py.json` (the eval-suite metrics reports, sans latency).
+The JS half is `npm/llmrouter/scripts/parity.mjs`: run it once to emit
+`js.json`, once more to diff.
 
     cd llmrouter && python scripts/parity_bundle.py
     cd ../npm/llmrouter && node scripts/parity.mjs && node scripts/parity.mjs
@@ -23,18 +24,22 @@ from llmrouter import (  # noqa: E402
     Message,
     PolicyEngine,
     PriceRegistry,
+    Router,
     RoutingRequest,
     WorkloadClass,
     WorkloadResolver,
 )
+from llmrouter.cli import evaluate_cases, load_cases  # noqa: E402
 from llmrouter.learning import (  # noqa: E402
     FeedbackSample,
+    QualityModel,
     extract_features,
     train_heads,
 )
 from llmrouter.types import WorkloadSource  # noqa: E402
 
-DIR = Path(__file__).resolve().parent.parent.parent / ".tmp_parity"
+PKG_ROOT = Path(__file__).resolve().parent.parent
+DIR = PKG_ROOT.parent / ".tmp_parity"
 
 
 def default_backends() -> BackendRegistry:
@@ -100,6 +105,36 @@ def serialize(engine: PolicyEngine, cases: list[dict], mode: str) -> list[dict]:
     return out
 
 
+def eval_reports() -> dict:
+    """Eval-suite metric reports from the COMMITTED eval/v0 artifacts, sans
+    latency (wall-clock is machine-dependent and excluded from parity).
+
+    The learned report runs the committed checkpoint — the same artifact
+    `eval --quality-model` consumes — so both runtimes exercise the exact
+    shipped pipeline: case loading, inference, assertions, metric math.
+    """
+    eval_dir = PKG_ROOT / "eval" / "v0"
+    default_cases = load_cases(str(eval_dir / "cases.jsonl"))
+    learned_cases = load_cases(str(eval_dir / "cases-learned.jsonl"))
+    checkpoint = QualityModel.load(str(eval_dir / "quality-checkpoint.json"))
+
+    default_router = Router.pure()
+    learned_router = Router.pure(quality_model=checkpoint)
+    reports = {
+        "default": evaluate_cases(default_router, default_cases,
+                                  default_workload="auto",
+                                  measure_latency=False),
+        "learned": evaluate_cases(learned_router, learned_cases,
+                                  default_workload="auto",
+                                  measure_latency=False),
+    }
+    for r in reports.values():
+        # Latency is wall-clock and machine-dependent — excluded from parity.
+        r.pop("decision_p50_ms", None)
+        r.pop("decision_p95_ms", None)
+    return reports
+
+
 def main() -> None:
     DIR.mkdir(exist_ok=True)
     prices = PriceRegistry()
@@ -130,7 +165,8 @@ def main() -> None:
         indent=1,
     ))
     (DIR / "py.json").write_text(json.dumps(rows, indent=1))
-    print(f"wrote {len(rows)} decisions to {DIR}")
+    (DIR / "eval_py.json").write_text(json.dumps(eval_reports(), indent=1))
+    print(f"wrote {len(rows)} decisions + eval reports to {DIR}")
 
 
 if __name__ == "__main__":

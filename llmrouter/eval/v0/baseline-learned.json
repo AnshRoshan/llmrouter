@@ -1,0 +1,80 @@
+{
+  "avg_quality": 0.9083,
+  "best_selection_rate": 1.0,
+  "cases": 12,
+  "decision_p50_ms": 0.14,
+  "decision_p95_ms": 0.255,
+  "est_cost_frontier_baseline_usd": 0.036563,
+  "est_cost_usd": 0.036563,
+  "misroutes": [],
+  "per_workload": {
+    "agent": {
+      "avg_quality": 1.0,
+      "misroutes": 0,
+      "mix": {
+        "claude-haiku-class": 1
+      },
+      "n": 1,
+      "tier_violations": 0
+    },
+    "batch": {
+      "avg_quality": 1.0,
+      "misroutes": 0,
+      "mix": {
+        "claude-haiku-class": 1
+      },
+      "n": 1,
+      "tier_violations": 0
+    },
+    "chat": {
+      "avg_quality": 0.875,
+      "misroutes": 0,
+      "mix": {
+        "claude-haiku-class": 7,
+        "gpt-mini-class": 1
+      },
+      "n": 8,
+      "tier_violations": 0
+    },
+    "code": {
+      "avg_quality": 1.0,
+      "misroutes": 0,
+      "mix": {
+        "claude-haiku-class": 1
+      },
+      "n": 1,
+      "tier_violations": 0
+    },
+    "vision": {
+      "avg_quality": 0.9,
+      "misroutes": 0,
+      "mix": {
+        "gpt-frontier-class": 1
+      },
+      "n": 1,
+      "tier_violations": 0
+    }
+  },
+  "robustness": {
+    "agreed": 1,
+    "agreement_rate": 1.0,
+    "pairs": 1
+  },
+  "routed": 12,
+  "routing_mix": {
+    "claude-haiku-class": 10,
+    "gpt-frontier-class": 1,
+    "gpt-mini-class": 1
+  },
+  "savings_vs_frontier_pct": 0.0,
+  "schema": "llmrouter-eval-v1",
+  "stickiness": {
+    "asserted_turns": 1,
+    "reused": 1,
+    "switched": 0,
+    "violations": []
+  },
+  "tier_violations": [],
+  "unroutable": [],
+  "workload_mismatches": []
+}

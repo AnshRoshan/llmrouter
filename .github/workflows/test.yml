@@ -57,3 +57,8 @@ jobs:
         run: |
           cd llmrouter && python scripts/parity_bundle.py
           cd ../npm/llmrouter && node scripts/parity.mjs && node scripts/parity.mjs
+      - name: eval suite drift gate
+        run: |
+          cd llmrouter
+          python -m llmrouter eval --data eval/v0/cases.jsonl --ci --json --baseline eval/v0/baseline.json
+          python -m llmrouter eval --data eval/v0/cases-learned.jsonl --quality-model eval/v0/quality-checkpoint.json --ci --json --baseline eval/v0/baseline-learned.json

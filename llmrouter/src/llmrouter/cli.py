@@ -18,6 +18,20 @@ Case file format: one JSON object per line. Shorthand is `{"text": "..."}`;
 full form is `{"messages": [...], "workload": "chat", "session_id": "s1",
 "expected_model": "claude-haiku-class"}`. `expected_model` turns eval into a
 misroute audit. Lines starting with `#` are comments.
+
+Eval assertions (all optional, per line):
+  expected_model        exact model id the router must pick
+  expected_workload     workload class the router must resolve (declared or
+                        inferred) — this is what tests the classifier
+  expected_tier         "strong" | "mid" | "weak" — the quality-prior rank the
+                        pick must land in (stable against card price edits)
+  expect_reused_session assert the session was already pinned (turn 2+ of a
+                        multi-line sequence sharing one session_id)
+  expect_switch         assert the decision switched models (or stayed, with
+                        false)
+  pair_id / perturbed   a robustness pair: both members must route identically
+  constraints           {max_cost_usd, max_latency_ms, require_tools,
+                        allowed_models} — hard constraints under test
 """
 from __future__ import annotations
 
@@ -32,7 +46,7 @@ from .learning import QualityModel, load_feedback, train_heads
 from .policy import PolicyEngine, RouterConfig, Weights
 from . import __version__
 from .router import Router
-from .types import Message, RoutingRequest, WorkloadClass
+from .types import Constraints, Message, RoutingRequest, WorkloadClass
 
 #: Decision-latency alarm (ms). The decision layer is pure arithmetic; if the
 #: p50 approaches this the router is costing more than it saves.
@@ -95,8 +109,11 @@ def load_cases(path: str) -> list[tuple[int, Mapping[str, Any], tuple[Message, .
             continue
         obj = json.loads(line)
         if "messages" in obj:
+            # Content passes through UNCOERCED: a string stays a string and a
+            # content-block array (image, tool_result) stays an array, so
+            # structural inference (has_images, has_tool_results) can see it.
             msgs = tuple(
-                Message(str(m.get("role", "user")), str(m.get("content", "")))
+                Message(str(m.get("role", "user")), m.get("content", ""))
                 for m in obj["messages"]
             )
         else:
@@ -112,14 +129,32 @@ def load_cases(path: str) -> list[tuple[int, Mapping[str, Any], tuple[Message, .
 
 def _case_request(meta: Mapping[str, Any], msgs: tuple[Message, ...],
                   default_workload: str) -> RoutingRequest:
-    workload = meta.get("workload", default_workload)
+    # "auto" (the new default) passes workload=None so the resolver's declared/
+    # inferred/fallback paths actually run — assuming "chat" up front would mask
+    # the entire inference layer an eval suite exists to test.
+    raw = meta.get("workload", default_workload)
+    workload = WorkloadClass(str(raw)) if raw and raw != "auto" else None
+    # A case-level system prompt is part of the fingerprint material, so it is
+    # ALSO the isolation mechanism: without it, every systemless case shares
+    # one memoized fingerprint and the first resolution poisons the rest.
+    if meta.get("system"):
+        msgs = (Message("system", str(meta["system"])),) + msgs
+    c = meta.get("constraints") or {}
+    constraints = Constraints(
+        max_cost_usd=c.get("max_cost_usd"),
+        max_latency_ms=c.get("max_latency_ms"),
+        require_tools=bool(c.get("require_tools")),
+        allowed_models=frozenset(str(m) for m in (c.get("allowed_models") or ())),
+    )
     return RoutingRequest(
         messages=msgs,
-        workload=WorkloadClass(str(workload)),
+        workload=workload,
         session_id=meta.get("session_id"),
         tools=tuple(meta.get("tools", ()) or ()),
         retrieved=tuple(str(r) for r in (meta.get("retrieved", ()) or ())),
         tags=frozenset(str(t) for t in (meta.get("tags", ()) or ())),
+        constraints=constraints,
+        client_id=meta.get("client_id"),
     )
 
 
@@ -133,6 +168,33 @@ def _strong_models(engine: PolicyEngine, workload: WorkloadClass) -> set[str]:
         return set()
     top = max(qualities.values())
     return {m for m, q in qualities.items() if q == top}
+
+
+#: Quality-prior rank names, best first. The bundled cards carry three distinct
+#: tiers; a card set with more distinct values extends as tier3, tier4, ...
+TIER_NAMES = ("strong", "mid", "weak")
+
+
+def _tier_models(engine: PolicyEngine, workload: WorkloadClass
+                 ) -> dict[str, set[str]]:
+    """Group the price cards into tiers by their quality prior for `workload`.
+
+    Tiers, not exact model ids, are what the eval suite asserts: the *policy*
+    contract is "agent work goes to a strong model", and naming exact ids would
+    break every time a price card is edited while saying nothing about routing.
+    Priors only — a loaded quality checkpoint shifts blends, not tier membership.
+    """
+    qualities = {
+        c.model_id: c.quality(workload.value) for c in engine.prices.all()
+    }
+    values = sorted({q for q in qualities.values()}, reverse=True)
+    tiers: dict[str, set[str]] = {}
+    for q, name in zip(values, TIER_NAMES):
+        tiers[name] = {m for m, mq in qualities.items() if mq == q}
+    for i in range(len(TIER_NAMES), len(values)):
+        tiers[f"tier{i}"] = {m for m, mq in qualities.items()
+                             if mq == values[i]}
+    return tiers
 
 
 # --------------------------------------------------------------------------- #
@@ -204,36 +266,88 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 # eval — the CI gate
 # --------------------------------------------------------------------------- #
-def cmd_eval(args: argparse.Namespace) -> int:
-    base = pure_engine().config
-    engine = pure_engine(RouterConfig(
-        weights=replace(base.weights, min_quality=args.min_quality)),
-        quality_model=_quality_model_from(args))
-    cases = load_cases(args.data)
-    if not cases:
-        print("no cases found in", args.data, file=sys.stderr)
-        return 2
+#: Float tolerance for baseline comparisons. The suite is deterministic, so
+#: identical engine+cases reproduce identical numbers bit-for-bit; anything
+#: beyond tolerance is a real change (cases, cards, or policy) and MUST gate.
+_EPS = 1e-9
 
+
+def _fmt(value: float | None, spec: str = ".3f") -> str:
+    """Format a possibly-None metric (nothing routed yet) without crashing."""
+    return f"{value:{spec}}" if value is not None else "n/a"
+
+
+def _p95(values: Sequence[float]) -> float:
+    """Nearest-rank p95 (the plain quantiles() interpolation surprises nobody
+    with small n)."""
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, int(len(ordered) * 0.95 + 0.999) - 1))
+    return ordered[idx]
+
+
+def evaluate_cases(router: Router,
+                   cases: Sequence[tuple[int, Mapping[str, Any],
+                                            tuple[Message, ...]]],
+                   *, default_workload: str = "chat",
+                   measure_latency: bool = True,
+                   verbose: bool = False) -> dict[str, Any]:
+    """Run every case through the router and produce the eval report.
+
+    Runs on `Router.pure` (not the bare PolicyEngine) so session sequences
+    exercise the real affinity path: decide + note_decision is exactly the
+    sidecar's pattern, so turn 2+ of a shared session_id is sticky the same
+    way production turns are.
+
+    Metrics follow the research dossier (research/04 §4.3): best-selection
+    rate (RouterArena's optimal-acc), cost vs the frontier-only baseline (the
+    explicit trade), per-workload quality (per-route, not aggregate),
+    stickiness on session sequences, and robustness on perturbation pairs.
+    Latency is wall-clock and excluded from every baseline comparison.
+    """
     mix: dict[str, int] = {}
+    per_wl: dict[str, dict[str, Any]] = {}
+    wl_q: dict[str, list[float]] = {}
     qualities: list[float] = []
-    costs = 0.0
+    chosen_cost = 0.0
+    frontier_cost = 0.0
+    best_selection_hits = 0
     latencies: list[float] = []
     misroutes: list[str] = []
+    workload_mismatches: list[str] = []
+    tier_violations: list[str] = []
     unroutable: list[int] = []
+    reused = switched = sequence_turns = 0
+    stickiness_violations: list[str] = []
+    pair_picks: dict[str, list[tuple[str, str]]] = {}
+
+    def wl_bucket(workload: str) -> dict[str, Any]:
+        if workload not in per_wl:
+            per_wl[workload] = {"n": 0, "avg_quality": 0.0, "mix": {},
+                                "misroutes": 0, "tier_violations": 0}
+        return per_wl[workload]
 
     for lineno, meta, msgs in cases:
-        req = _case_request(meta, msgs, args.workload)
+        req = _case_request(meta, msgs, default_workload)
         try:
-            d = engine.decide(req)
+            d = router.decide(req)
         except RuntimeError as exc:
             unroutable.append(lineno)
-            if args.verbose:
+            if verbose:
                 print(f"line {lineno}: UNROUTABLE: {exc}")
             continue
+        # Pin the session for THIS turn so the next line of a shared sequence
+        # is sticky — mirroring the decide-sidecar exactly.
+        router.note_decision(req, d)
+
         # Decision latency: measured on a second decide() because the decision
         # is pure and deterministic — the reported number is real wall-clock.
-        latencies.append(_measure_decide(engine, req))
-        card = engine.prices.require(d.model_id)
+        if measure_latency:
+            import time
+            t0 = time.perf_counter()
+            router.decide(req)
+            latencies.append((time.perf_counter() - t0) * 1000.0)
+
+        card = router.prices.require(d.model_id)
         chosen = next(
             (c for c in d.candidates
              if c.model_id == d.model_id and c.backend_id == d.backend_id),
@@ -241,76 +355,276 @@ def cmd_eval(args: argparse.Namespace) -> int:
         )
         q = chosen.quality if chosen else card.quality(d.workload.value)
         qualities.append(q)
-        costs += d.candidates[0].cost_usd if d.candidates else 0.0
+        chosen_cost += chosen.cost_usd if chosen else 0.0
+
+        # Frontier-only baseline: what always-strongest would have cost on
+        # THIS case's candidate pool (strongest = the best-quality candidate;
+        # a tie takes the first, which is the engine's own tie-break order).
+        oracle = max(d.candidates, key=lambda c: c.quality) if d.candidates \
+            else None
+        if oracle is not None:
+            frontier_cost += oracle.cost_usd
+            if chosen is not None and chosen.quality >= oracle.quality - _EPS:
+                best_selection_hits += 1
+
+        wl = d.workload.value
+        bucket = wl_bucket(wl)
+        bucket["n"] += 1
+        bucket["mix"][d.model_id] = bucket["mix"].get(d.model_id, 0) + 1
+        wl_q.setdefault(wl, []).append(q)
+
         mix[d.model_id] = mix.get(d.model_id, 0) + 1
+        if verbose:
+            print(f"line {lineno}: {d.model_id}@{d.backend_id} q={q:.2f}")
         expected = meta.get("expected_model")
         if expected and d.model_id != expected:
             misroutes.append(f"line {lineno}: expected {expected}, got {d.model_id}")
-        if args.verbose:
-            print(f"line {lineno}: {d.model_id}@{d.backend_id} q={q:.2f}")
+            bucket["misroutes"] += 1
+        expected_wl = meta.get("expected_workload")
+        if expected_wl and d.workload.value != str(expected_wl):
+            workload_mismatches.append(
+                f"line {lineno}: expected workload {expected_wl}, "
+                f"resolved {d.workload.value} "
+                f"(source={d.workload_source.value})")
+        tier = meta.get("expected_tier")
+        if tier:
+            tiers = _tier_models(router.engine, d.workload)
+            if d.model_id not in tiers.get(str(tier), set()):
+                members = ", ".join(sorted(tiers.get(str(tier), set()))) or "?"
+                tier_violations.append(
+                    f"line {lineno}: expected tier {tier} ({members}), "
+                    f"got {d.model_id}")
+                bucket["tier_violations"] += 1
+        if "expect_reused_session" in meta or "expect_switch" in meta:
+            sequence_turns += 1
+            if d.reused_session:
+                reused += 1
+            if d.switched:
+                switched += 1
+            want_reused = bool(meta.get("expect_reused_session", False))
+            if want_reused and not d.reused_session:
+                stickiness_violations.append(
+                    f"line {lineno}: expected a reused session, was cold")
+            expect_switch = meta.get("expect_switch")
+            if expect_switch is not None and d.switched != bool(expect_switch):
+                stickiness_violations.append(
+                    f"line {lineno}: expected switched={bool(expect_switch)}, "
+                    f"got {d.switched}")
+        pair_id = meta.get("pair_id")
+        if pair_id:
+            pair_picks.setdefault(str(pair_id), []).append(
+                (d.model_id, d.backend_id))
+
+    for wl, qs in wl_q.items():
+        per_wl[wl]["avg_quality"] = round(statistics.mean(qs), 4)
 
     p50 = statistics.median(latencies) if latencies else float("nan")
+    p95 = _p95(latencies) if latencies else float("nan")
     avg_q = statistics.mean(qualities) if qualities else 0.0
 
+    pair_agreed = 0
+    for picks in pair_picks.values():
+        if len(picks) >= 2 and all(p == picks[0] for p in picks[1:]):
+            pair_agreed += 1
+
+    savings = (round((frontier_cost - chosen_cost) / frontier_cost * 100.0, 2)
+               if frontier_cost > 0 else None)
+
     report = {
+        "schema": "llmrouter-eval-v1",
         "cases": len(cases),
         "routed": len(qualities),
         "unroutable": unroutable,
         "routing_mix": mix,
         "avg_quality": round(avg_q, 4),
-        "est_cost_usd": round(costs, 6),
+        "best_selection_rate": round(best_selection_hits / len(qualities), 4)
+                               if qualities else None,
+        "est_cost_usd": round(chosen_cost, 6),
+        "est_cost_frontier_baseline_usd": round(frontier_cost, 6),
+        "savings_vs_frontier_pct": savings,
+        "per_workload": per_wl,
         "decision_p50_ms": round(p50, 3) if p50 == p50 else None,
+        "decision_p95_ms": round(p95, 3) if p95 == p95 else None,
         "misroutes": misroutes,
+        "workload_mismatches": workload_mismatches,
+        "tier_violations": tier_violations,
+        "stickiness": {
+            "asserted_turns": sequence_turns,
+            "reused": reused,
+            "switched": switched,
+            "violations": stickiness_violations,
+        },
+        "robustness": {
+            "pairs": len(pair_picks),
+            "agreed": pair_agreed,
+            "agreement_rate": round(pair_agreed / len(pair_picks), 4)
+                              if pair_picks else None,
+        },
     }
+    return report
+
+
+def _baseline_failures(report: Mapping[str, Any],
+                       baseline: Mapping[str, Any]) -> list[str]:
+    """Named diffs between the current report and a committed baseline.
+
+    Quality/selection/savings/robustness must not drop; violation and
+    unroutable counts must not grow. Latency is deliberately NOT compared —
+    it is wall-clock and machine-dependent (the --ci latency alarm covers it).
+    """
+    failures: list[str] = []
+
+    def cur(key: str, default: Any = None) -> Any:
+        return report.get(key, default)
+
+    def base(key: str, default: Any = None) -> Any:
+        return baseline.get(key, default)
+
+    bq, cq = base("avg_quality"), cur("avg_quality")
+    if bq is not None and cq is not None and cq < bq - _EPS:
+        failures.append(f"avg_quality regressed: {cq} < baseline {bq}")
+
+    br, cr = base("best_selection_rate"), cur("best_selection_rate")
+    if br is not None and cr is not None and cr < br - _EPS:
+        failures.append(f"best_selection_rate regressed: {cr} < baseline {br}")
+
+    bs, cs = base("savings_vs_frontier_pct"), cur("savings_vs_frontier_pct")
+    if bs is not None and cs is not None and cs < bs - _EPS:
+        failures.append(
+            f"savings_vs_frontier_pct regressed: {cs}% < baseline {bs}%")
+
+    ra, rr = base("robustness", {}).get("agreement_rate"), \
+        cur("robustness", {}).get("agreement_rate")
+    if ra is not None and rr is not None and rr < ra - _EPS:
+        failures.append(f"robustness agreement regressed: {rr} < baseline {ra}")
+
+    for key in ("misroutes", "tier_violations", "workload_mismatches",
+                "unroutable"):
+        b, c = base(key) or [], cur(key) or []
+        if len(c) > len(b):
+            failures.append(f"{key} grew: {len(c)} vs baseline {len(b)}")
+
+    sv = base("stickiness", {}).get("violations") or []
+    cv = cur("stickiness", {}).get("violations") or []
+    if len(cv) > len(sv):
+        failures.append(
+            f"stickiness violations grew: {len(cv)} vs baseline {len(sv)}")
+
+    return failures
+
+
+def cmd_eval(args: argparse.Namespace) -> int:
+    base = pure_engine().config
+    router = Router.pure(config=RouterConfig(
+        weights=replace(base.weights, min_quality=args.min_quality)),
+        quality_model=_quality_model_from(args))
+    cases = load_cases(args.data)
+    if not cases:
+        print("no cases found in", args.data, file=sys.stderr)
+        return 2
+
+    report = evaluate_cases(router, cases, default_workload=args.workload,
+                            verbose=args.verbose)
+
+    if args.write_baseline:
+        with open(args.write_baseline, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, sort_keys=True)
+            f.write("\n")
+        print(f"baseline written -> {args.write_baseline}")
+
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(report, indent=2, sort_keys=True))
     else:
-        print(f"cases: {len(cases)}  routed: {len(qualities)}  "
-              f"unroutable: {len(unroutable)}")
+        mix = report["routing_mix"]
+        print(f"cases: {report['cases']}  routed: {report['routed']}  "
+              f"unroutable: {len(report['unroutable'])}")
         print(f"routing mix: {json.dumps(mix, sort_keys=True)}")
-        print(f"avg quality: {avg_q:.3f}  est cost: ${costs:.5f}  "
-              f"decision p50: {p50:.2f}ms")
-        if misroutes:
-            print(f"misroutes ({len(misroutes)}):")
-            for m in misroutes[:10]:
+        print(f"avg quality: {report['avg_quality']:.3f}  "
+              f"best-selection: {_fmt(report['best_selection_rate'])}  "
+              f"est cost: ${report['est_cost_usd']:.5f}")
+        if report["savings_vs_frontier_pct"] is not None:
+            print(
+                f"vs frontier-only baseline: "
+                f"${report['est_cost_frontier_baseline_usd']:.5f} -> "
+                f"${report['est_cost_usd']:.5f} "
+                f"({report['savings_vs_frontier_pct']:.1f}% saved)")
+        print(f"decision p50: {_fmt(report['decision_p50_ms'], '.2f')}ms  "
+              f"p95: {_fmt(report['decision_p95_ms'], '.2f')}ms")
+        for key, label in (("misroutes", "misroutes"),
+                           ("workload_mismatches", "workload mismatches"),
+                           ("tier_violations", "tier violations")):
+            items = report[key]
+            if items:
+                print(f"{label} ({len(items)}):")
+                for m in items[:10]:
+                    print(f"  {m}")
+        s = report["stickiness"]
+        if s["violations"]:
+            print(f"stickiness violations ({len(s['violations'])}):")
+            for m in s["violations"][:10]:
                 print(f"  {m}")
+        r = report["robustness"]
+        if r["pairs"]:
+            print(f"robustness pairs: {r['agreed']}/{r['pairs']} agreed")
 
     if args.ci:
         failures: list[str] = []
-        if avg_q < args.quality_floor:
+        if report["routed"] and report["avg_quality"] < args.quality_floor:
             failures.append(
-                f"avg quality {avg_q:.3f} < floor {args.quality_floor:.3f}"
-            )
-        if unroutable:
-            failures.append(f"{len(unroutable)} case(s) unroutable")
-        if misroutes and args.fail_on_misroute:
-            failures.append(f"{len(misroutes)} misroute(s) vs expected_model")
-        if latencies and p50 > DECISION_LATENCY_ALARM_MS:
+                f"avg quality {report['avg_quality']:.3f} < floor "
+                f"{args.quality_floor:.3f}")
+        if report["unroutable"]:
             failures.append(
-                f"decision p50 {p50:.2f}ms > {DECISION_LATENCY_ALARM_MS:.0f}ms"
-            )
+                f"{len(report['unroutable'])} case(s) unroutable")
+        if report["misroutes"] and args.fail_on_misroute:
+            failures.append(
+                f"{len(report['misroutes'])} misroute(s) vs expected_model")
+        if report["tier_violations"]:
+            failures.append(
+                f"{len(report['tier_violations'])} tier violation(s)")
+        if report["workload_mismatches"]:
+            failures.append(
+                f"{len(report['workload_mismatches'])} workload mismatch(es)")
+        s = report["stickiness"]
+        if s["violations"]:
+            failures.append(f"{len(s['violations'])} stickiness violation(s)")
+        r = report["robustness"]
+        if r["pairs"] and r["agreed"] < r["pairs"]:
+            failures.append(
+                f"{r['pairs'] - r['agreed']} robustness pair(s) disagree")
+        p50 = report["decision_p50_ms"]
+        if p50 is not None and p50 > DECISION_LATENCY_ALARM_MS:
+            failures.append(
+                f"decision p50 {p50:.2f}ms > {DECISION_LATENCY_ALARM_MS:.0f}ms")
+
+        if args.baseline:
+            try:
+                with open(args.baseline, encoding="utf-8") as f:
+                    baseline = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"error: cannot read baseline {args.baseline}: {exc}",
+                      file=sys.stderr)
+                return 2
+            failures.extend(_baseline_failures(report, baseline))
+            gate_label = f"CI gate vs baseline {args.baseline}"
+        else:
+            gate_label = "CI gate"
+
         if args.json and failures:
             print(json.dumps({"gate": "failed", "failures": failures},
                              indent=2))
         elif args.json:
             print(json.dumps({"gate": "passed"}, indent=2))
         elif failures:
-            print("CI gate FAILED: " + "; ".join(failures))
+            print(f"{gate_label} FAILED: " + "; ".join(failures))
             return 1
         else:
-            print("CI gate passed "
+            print(f"{gate_label} passed "
                   f"(floor {args.quality_floor:.2f}, "
                   f"latency <{DECISION_LATENCY_ALARM_MS:.0f}ms)")
         if failures:
             return 1
     return 0
-
-
-def _measure_decide(engine: PolicyEngine, req: RoutingRequest) -> float:
-    import time
-    t0 = time.perf_counter()
-    engine.decide(req)
-    return (time.perf_counter() - t0) * 1000.0
 
 
 # --------------------------------------------------------------------------- #
@@ -377,15 +691,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--data", required=True,
                    help="JSONL case file ('-' for stdin)")
     p.add_argument("--target-strong-pct", type=float, default=0.5)
-    p.add_argument("--workload", default="chat",
-                   help="default workload for cases without one")
+    p.add_argument("--workload", default="auto",
+                   help="default workload for cases without one ('auto' lets "
+                        "the resolver infer it)")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_calibrate)
 
     p = sub.add_parser("eval",
                        help="run labeled cases; --ci gates on the quality floor")
     p.add_argument("--data", required=True)
-    p.add_argument("--workload", default="chat")
+    p.add_argument("--workload", default="auto",
+                   help="default workload for cases without one ('auto' lets "
+                        "the resolver infer it)")
     p.add_argument("--min-quality", type=float, default=0.0,
                    help="the operating point under test")
     p.add_argument("--quality-floor", type=float, default=0.75)
@@ -393,6 +710,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="exit 1 when quality/latency gates fail")
     p.add_argument("--fail-on-misroute", action="store_true",
                    help="also fail when expected_model disagrees")
+    p.add_argument("--baseline", default=None,
+                   help="drift gate: compare against a committed eval report; "
+                        "regressions fail the run")
+    p.add_argument("--write-baseline", default=None, dest="write_baseline",
+                   help="write the report as the new baseline (use to accept "
+                        "an intentional change)")
     p.add_argument("--json", action="store_true",
                    help="machine-readable report (CI artifact)")
     p.add_argument("--verbose", action="store_true")
@@ -429,6 +752,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="score with trained quality heads from a checkpoint")
     p.add_argument("--state", default=None,
                    help="JSON file for durable session/health state")
+    p.add_argument("--trace", default=None,
+                   help="append every decision/usage/feedback event to "
+                        "this JSONL flight-recorder file")
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(func=_cmd_serve)
 

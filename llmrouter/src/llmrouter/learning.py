@@ -276,6 +276,11 @@ def load_feedback(path: str) -> list[FeedbackSample]:
         if not line or line.startswith("#"):
             continue
         obj = json.loads(line)
+        # Trace files carry decision/usage events too; `event` discriminates.
+        # Plain feedback JSONL (the original format) has no `event` key and
+        # flows through unchanged.
+        if obj.get("event", "feedback") != "feedback":
+            continue
         try:
             samples.extend(parse_feedback_line(obj))
         except (ValueError, KeyError) as exc:

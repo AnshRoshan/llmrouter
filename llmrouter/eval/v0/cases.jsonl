@@ -1,0 +1,66 @@
+# llmrouter engine-contract eval suite, v0.
+#
+# Every line is one case; `#` lines are comments. Each label was VERIFIED
+# against the engine before being committed — see README.md for the method and
+# the honest framing (this asserts documented routing semantics, it does NOT
+# benchmark model quality).
+#
+# Inference cases each carry a UNIQUE system prompt: the workload resolver
+# memoizes per prompt fingerprint (system text + tool schemas), so shared
+# system prompts would leak one case's resolution into the next.
+
+# ---- A. declared workload passthrough (explicit tags) -----------------------
+{"label": "declared-chat", "system": "eval-a1 chat desk", "text": "what should I cook tonight?", "workload": "chat", "expected_workload": "chat", "expected_tier": "strong"}
+{"label": "declared-code", "system": "eval-a2 code desk", "text": "refactor this: def f(x):\n    return x*2 ```", "workload": "code", "expected_workload": "code", "expected_tier": "strong"}
+{"label": "declared-rag", "system": "eval-a3 rag desk", "text": "answer from the context only", "workload": "rag", "retrieved": ["The water cycle has four stages.", "Evaporation drives the loop."], "expected_workload": "rag", "expected_tier": "strong"}
+{"label": "declared-batch", "system": "eval-a4 batch desk", "text": "classify: 'the package arrived late'", "workload": "batch", "expected_workload": "batch", "expected_tier": "strong"}
+{"label": "declared-agent", "system": "eval-a5 agent desk", "text": "fix the failing auth test", "workload": "agent", "tools": [{"name": "grep", "description": "search the repo"}, {"name": "bash", "description": "run commands"}], "expected_workload": "agent", "expected_tier": "strong"}
+{"label": "declared-vision", "system": "eval-a6 vision desk", "messages": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "content": "describe this photo"}]}], "workload": "vision", "expected_workload": "vision", "expected_tier": "strong"}
+
+# ---- B. undeclared workload inference (structural / fallback) ---------------
+{"label": "infer-chat-fallback", "system": "eval-b1 unique", "text": "hello there, what is a router?", "expected_workload": "chat", "expected_tier": "strong"}
+{"label": "infer-agent-tools", "system": "eval-b2 unique", "text": "rename the config keys across the repo", "tools": [{"name": "grep", "description": "search the repo"}], "expected_workload": "agent", "expected_tier": "strong"}
+{"label": "infer-agent-toolstep", "system": "eval-b3 unique", "messages": [{"role": "user", "content": [{"type": "tool_result", "content": "grep: 3 matches in auth.py"}]}, {"role": "user", "content": "apply the fix now"}], "tools": [{"name": "grep", "description": "search the repo"}], "expected_workload": "agent", "expected_tier": "strong"}
+{"label": "infer-rag-retrieved", "system": "eval-b4 unique", "text": "what drives the water cycle?", "retrieved": ["Evaporation drives the loop.", "Condensation forms clouds.", "Precipitation returns water."], "expected_workload": "rag", "expected_tier": "strong"}
+{"label": "infer-vision-image", "system": "eval-b5 unique", "messages": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "content": "what is in this picture?"}]}], "expected_workload": "vision", "expected_tier": "strong"}
+{"label": "infer-batch-tag", "system": "eval-b6 unique", "text": "the shipment is delayed", "tags": ["batch"], "expected_workload": "batch", "expected_tier": "strong"}
+{"label": "infer-code-markers", "system": "eval-b7 unique", "text": "def f(): pass\nclass Foo: pass\n``` fix the indentation", "expected_workload": "code", "expected_tier": "strong"}
+{"label": "infer-chat-multiturn", "system": "eval-b8 unique", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello!"}, {"role": "user", "content": "so what IS a router?"}], "expected_workload": "chat", "expected_tier": "strong"}
+
+# ---- C. default operating point: quality-first ------------------------------
+# With default weights the engine is CONSERVATIVE by construction: estimated
+# per-request cost is tiny next to the quality gap, so the strong tier wins
+# everywhere unless constraints, a trained checkpoint, or session stickiness
+# say otherwise. These lines pin that contract; `calibrate` is how you move it.
+{"label": "default-short-chat", "system": "eval-c1 unique", "text": "hi", "expected_tier": "strong"}
+{"label": "default-long-chat", "system": "eval-c2 unique", "text": "Explain prompt-cache TTL policy in depth. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache. Cache-aware routing means the router must weigh model quality against the cost of a cold prompt cache.", "expected_tier": "strong"}
+{"label": "default-agent-heavy", "system": "eval-c3 unique", "text": "audit the whole module and open a PR", "workload": "agent", "tools": [{"name": "bash", "description": "run commands"}], "expected_tier": "strong"}
+
+# ---- D. hard constraints ----------------------------------------------------
+{"label": "constraint-allowed-mini", "system": "eval-d1 unique", "text": "hi", "constraints": {"allowed_models": ["gpt-mini-class"]}, "expected_model": "gpt-mini-class"}
+{"label": "constraint-allowed-cheap-pair", "system": "eval-d2 unique", "text": "hi", "constraints": {"allowed_models": ["claude-haiku-class", "gpt-mini-class"]}, "expected_model": "gpt-mini-class"}
+{"label": "constraint-require-tools", "system": "eval-d3 unique", "text": "search the docs for cache ttl", "workload": "agent", "tools": [{"name": "grep", "description": "search the repo"}], "constraints": {"require_tools": true}, "expected_tier": "strong"}
+
+# ---- E. session sequences (affinity through the eval harness) ---------------
+# One engine, three turns sharing a session id; turn 2+ must reuse the pinned
+# session. seq-pin proves a cheap pin SURVIVES the constraint being lifted:
+# affinity + zero switch cost beat the strong tier's quality gap.
+{"label": "seq-chat-t1", "system": "eval-e1 shared chat session", "text": "remember the number 42", "workload": "chat", "session_id": "seq-chat"}
+{"label": "seq-chat-t2", "system": "eval-e1 shared chat session", "text": "what number did I say?", "workload": "chat", "session_id": "seq-chat", "expect_reused_session": true}
+{"label": "seq-chat-t3", "system": "eval-e1 shared chat session", "text": "double it please", "workload": "chat", "session_id": "seq-chat", "expect_reused_session": true, "expected_tier": "strong"}
+{"label": "seq-pin-t1", "system": "eval-e2 shared pin session", "text": "hi, run me cheap today", "workload": "chat", "session_id": "seq-pin", "constraints": {"allowed_models": ["gpt-mini-class"]}, "expected_model": "gpt-mini-class"}
+{"label": "seq-pin-t2", "system": "eval-e2 shared pin session", "text": "now without the constraint, stay put", "workload": "chat", "session_id": "seq-pin", "expect_reused_session": true, "expect_switch": false, "expected_model": "gpt-mini-class"}
+{"label": "seq-pin-t3", "system": "eval-e2 shared pin session", "text": "and one more turn on the same pin", "workload": "chat", "session_id": "seq-pin", "expect_reused_session": true, "expect_switch": false, "expected_model": "gpt-mini-class"}
+{"label": "seq-multi-t1", "system": "eval-e3 shared undeclared session", "text": "hi", "session_id": "seq-multi", "expected_workload": "chat"}
+{"label": "seq-multi-t2", "system": "eval-e3 shared undeclared session", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hey"}, {"role": "user", "content": "tell me a joke"}], "session_id": "seq-multi", "expected_workload": "chat", "expect_reused_session": true}
+{"label": "seq-multi-t3", "system": "eval-e3 shared undeclared session", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hey"}, {"role": "user", "content": "tell me a joke"}, {"role": "assistant", "content": "why did the router cross the road?"}, {"role": "user", "content": "another one"}], "session_id": "seq-multi", "expected_workload": "chat", "expect_reused_session": true}
+
+# ---- F. robustness pairs (surface perturbations must not flip the pick) -----
+{"label": "pair-p1-original", "system": "eval-f1 pair", "text": "write a haiku about routing", "pair_id": "p1", "expected_tier": "strong"}
+{"label": "pair-p1-typo", "system": "eval-f1 pair", "text": "wrie a haiku abuot routing", "pair_id": "p1", "perturbed": true, "expected_tier": "strong"}
+{"label": "pair-p2-original", "system": "eval-f2 pair", "text": "summarize the water cycle in two sentences", "pair_id": "p2", "expected_tier": "strong"}
+{"label": "pair-p2-paraphrase", "system": "eval-f2 pair", "text": "give me a two-sentence summary of the water cycle", "pair_id": "p2", "perturbed": true, "expected_tier": "strong"}
+{"label": "pair-p3-original", "system": "eval-f3 pair", "text": "what is 2+2?", "pair_id": "p3", "expected_tier": "strong"}
+{"label": "pair-p3-spacing", "system": "eval-f3 pair", "text": "what  is  2 + 2 ?", "pair_id": "p3", "perturbed": true, "expected_tier": "strong"}
+{"label": "pair-p4-original", "system": "eval-f4 pair", "text": "def quicksort(a): pass ``` review this", "pair_id": "p4", "expected_workload": "code", "expected_tier": "strong"}
+{"label": "pair-p4-whitespace", "system": "eval-f4 pair", "text": "def quicksort(a): pass ``` review this   ", "pair_id": "p4", "perturbed": true, "expected_workload": "code", "expected_tier": "strong"}

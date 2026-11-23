@@ -1,0 +1,41 @@
+# llmrouter learned-quality eval suite, v0 (runs WITH quality-checkpoint.json).
+#
+#   python -m llmrouter eval --data eval/v0/cases-learned.jsonl \
+#       --quality-model eval/v0/quality-checkpoint.json --ci \
+#       --baseline eval/v0/baseline-learned.json
+#
+# The checkpoint is the deterministic artifact of make_checkpoint.py: 12
+# near-identical chat questions where claude-haiku-class beat gpt-mini-class.
+# What the suite locks: the learning math end-to-end (feature extraction ->
+# shrinkage blend -> decision flip) and the hard-constraint > learned-
+# preference ordering.
+#
+# KNOWN v0 CHARACTERISTIC, documented on purpose: 12 same-workload samples
+# produce a bias-dominated head, so the learned delta applies across ALL
+# workload classes (agent/code/batch flip to haiku too), not just chat. In
+# production, feed workload-diverse feedback; the shrinkage lambda keeps thin
+# data from shouting, but a consistent 1.0/0.0 outcome split is still loud.
+# Only vision stays on the frontier — haiku has no vision support, so the
+# candidate filter outranks the learned head.
+
+# ---- learned preference flips the pick --------------------------------------
+{"label": "learned-chat-declared", "system": "eval-l1 unique", "text": "hello there", "workload": "chat", "expected_model": "claude-haiku-class"}
+{"label": "learned-chat-undeclared", "system": "eval-l2 unique", "text": "what is a prompt cache?", "expected_workload": "chat", "expected_model": "claude-haiku-class"}
+{"label": "learned-chat-long", "system": "eval-l3 unique", "text": "explain the water cycle to a five year old, with patience and detail please, take your time", "workload": "chat", "expected_model": "claude-haiku-class"}
+{"label": "learned-agent", "system": "eval-l4 unique", "text": "fix the failing auth test", "workload": "agent", "tools": [{"name": "grep", "description": "search the repo"}], "expected_model": "claude-haiku-class"}
+{"label": "learned-code", "system": "eval-l5 unique", "text": "def f(): pass\nclass Foo: pass ``` fix", "workload": "code", "expected_model": "claude-haiku-class"}
+{"label": "learned-batch", "system": "eval-l6 unique", "text": "classify: 'the package arrived late'", "workload": "batch", "expected_model": "claude-haiku-class"}
+
+# ---- hard constraints outrank the learned head ------------------------------
+{"label": "learned-constraint-mini", "system": "eval-l7 unique", "text": "hello there", "workload": "chat", "constraints": {"allowed_models": ["gpt-mini-class"]}, "expected_model": "gpt-mini-class"}
+
+# ---- coverage filter outranks the learned head ------------------------------
+{"label": "learned-vision", "system": "eval-l8 unique", "messages": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "content": "describe this photo"}]}], "workload": "vision", "expected_model": "gpt-frontier-class"}
+
+# ---- stickiness holds the learned pick --------------------------------------
+{"label": "learned-seq-t1", "system": "eval-l9 shared session", "text": "remember the number 7", "workload": "chat", "session_id": "seq-learned", "expected_model": "claude-haiku-class"}
+{"label": "learned-seq-t2", "system": "eval-l9 shared session", "text": "what number did I say?", "workload": "chat", "session_id": "seq-learned", "expect_reused_session": true, "expected_model": "claude-haiku-class"}
+
+# ---- robustness pair under the learned path ---------------------------------
+{"label": "learned-pair-original", "system": "eval-l10 pair", "text": "write a haiku about caching", "workload": "chat", "pair_id": "lp1", "expected_model": "claude-haiku-class"}
+{"label": "learned-pair-typo", "system": "eval-l10 pair", "text": "wrie a haiku abuot caching", "workload": "chat", "pair_id": "lp1", "perturbed": true, "expected_model": "claude-haiku-class"}

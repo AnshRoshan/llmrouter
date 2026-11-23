@@ -44,6 +44,7 @@ from .policy import PolicyEngine, RouterConfig
 from .pricing import PriceRegistry
 from .signals import AgentProfile, FingerprintRegistry, WorkloadClassifier, WorkloadResolver
 from .store import FileStateStore
+from .trace import TraceSink, decision_fields, usage_fields
 from .types import (
     Decision,
     DeploymentClass,
@@ -115,6 +116,7 @@ class Router:
         lead_model: str | None = None,
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
+        trace: TraceSink | None = None,
     ) -> None:
         self.prices = prices
         self.backends = backends
@@ -166,6 +168,10 @@ class Router:
         self._state_store: FileStateStore | None = None
         if state_store is not None:
             state_store.attach(self)
+        #: Flight recorder (opt-in). Every decide/usage/feedback is appended to
+        #: a JSONL trace — see llmrouter.trace. A failing sink never breaks
+        #: routing; it degrades to a warning and goes quiet.
+        self._trace = trace
 
     # ------------------------------------------------------------------ #
     # sidekick pin — derived state, kept in sync via a property so the pin
@@ -206,6 +212,7 @@ class Router:
         default_workload: WorkloadClass = WorkloadClass.CHAT,
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
+        trace: TraceSink | None = None,
     ) -> "Router":
         """Decision-only router over the bundled defaults: no keys, no network.
 
@@ -238,6 +245,7 @@ class Router:
             config=config,
             quality_model=quality_model,
             state_store=state_store,
+            trace=trace,
         )
 
     @classmethod
@@ -261,6 +269,7 @@ class Router:
         pairs: PairRegistry | None = None,
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
+        trace: TraceSink | None = None,
     ) -> "Router":
         """Sensible starting point: the bundled price cards plus one backend per
         provider you supplied a key for. The 2026 cache-economics providers are
@@ -300,6 +309,7 @@ class Router:
             pairs=pairs,
             quality_model=quality_model,
             state_store=state_store,
+            trace=trace,
         )
         router._keys = {"anthropic": anthropic_key, "openai": openai_key,
                         "deepseek": deepseek_key, "gemini": gemini_key,
@@ -402,6 +412,7 @@ class Router:
         pairs: PairRegistry | None = None,
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
+        trace: TraceSink | None = None,
     ) -> "Router":
         """A local-first fleet: your Ollama models AND the cloud, one score.
 
@@ -452,6 +463,7 @@ class Router:
             pairs=pairs,
             quality_model=quality_model,
             state_store=state_store,
+            trace=trace,
         )
         router._keys = {"anthropic": anthropic_key, "openai": openai_key,
                         "deepseek": None, "gemini": None, "kimi": None}  # type: ignore[attr-defined]
@@ -471,6 +483,8 @@ class Router:
         decision = self.engine_decide(req, session, at_utc=at_utc)
         self._last_decision = decision
         self._last_user_text = req.first_user_text()
+        if self._trace is not None:
+            self._trace.write("decision", decision_fields(req, decision))
         return decision
 
     def engine_decide(self, req: RoutingRequest,
@@ -973,6 +987,16 @@ class Router:
             return  # no session yet: nothing to attribute the counters to
         session.record_usage(usage.cache_read_tokens, usage.cache_write_tokens)
         self.sessions.put(session)
+        if self._trace is not None:
+            card = self.prices.get(session.pinned_model)
+            measured = (
+                card.input_cost(usage.input_tokens)
+                + card.cache_read_cost(usage.cache_read_tokens)
+                + card.cache_write_cost(usage.cache_write_tokens)
+                + card.output_cost(usage.output_tokens)
+            ) if card is not None else None
+            self._trace.write("usage", usage_fields(
+                req.sticky_key(), session.pinned_model, usage, measured))
 
     def note_decision(self, req: RoutingRequest, decision: Decision) -> None:
         """Pin the session for a decision the CALLER executed.
@@ -982,14 +1006,19 @@ class Router:
         every turn scores cold. Usage counters arrive separately via
         `note_usage` on the following turn.
         """
-        self._learn(decision, Usage(), req)
+        self._learn(decision, Usage(), req, emit_usage_trace=False)
 
-    def _learn(self, decision: Decision, usage: Usage, req: RoutingRequest) -> None:
+    def _learn(self, decision: Decision, usage: Usage, req: RoutingRequest,
+               emit_usage_trace: bool = True) -> None:
         """Fold the provider's usage counters back into session state.
 
         The cache lives on the provider's side. Without this the router's
         affinity bonus is a guess and it will systematically overvalue the pair
         it already pinned.
+
+        `emit_usage_trace=False` marks the pure-decision pin (`note_decision`):
+        the session is created but no provider counters exist yet, so tracing
+        a zero-token usage row would be noise, not signal.
         """
         session = self.sessions.get(decision.session_key)
         if session is None:
@@ -1014,14 +1043,19 @@ class Router:
         self.sessions.put(session)
 
         card = self.prices.get(decision.model_id)
+        measured: float | None = None
         if card is not None:
-            self._cost_usd += (
+            measured = (
                 card.input_cost(usage.input_tokens)
                 + card.cache_read_cost(usage.cache_read_tokens)
                 + card.cache_write_cost(usage.cache_write_tokens)
                 + card.output_cost(usage.output_tokens)
             )
+            self._cost_usd += measured
         self._decisions += 1
+        if self._trace is not None and emit_usage_trace:
+            self._trace.write("usage", usage_fields(
+                decision.session_key, decision.model_id, usage, measured))
         if self._state_store is not None:
             self._state_store.tick(self)
 
@@ -1038,6 +1072,12 @@ class Router:
         """Restore a snapshot, rebasing every timestamp onto this process's
         monotonic clock. Returns False when no snapshot exists yet."""
         return self._state_store.load(self) if self._state_store else False
+
+    def close_trace(self) -> None:
+        """Flush and close the trace sink (shutdown hooks, graceful deploys).
+        After this the sink is inert; tracing stops silently."""
+        if self._trace is not None:
+            self._trace.close()
 
     def report_feedback(self, session_id: str, *, misrouted: bool,
                         expected_model: str | None = None) -> None:
@@ -1071,6 +1111,11 @@ class Router:
         else:
             row.update({"model": chosen, "outcome": 0 if misrouted else 1})
         self._feedback.append(row)
+        if self._trace is not None:
+            # Written verbatim in training format: parse_feedback_line ignores
+            # the trace envelope keys (schema/ts/event), so a trace file feeds
+            # `llmrouter train` directly.
+            self._trace.write("feedback", row)
 
     def export_feedback(self, path: str | None = None) -> str:
         """Serialize collected feedback as training JSONL (to `path` if given).

@@ -24,6 +24,7 @@ import { QualityModel } from "./learning.js";
 import { PriceRegistry } from "./pricing.js";
 import { WorkloadResolver } from "./signals.js";
 import { restoreSnapshot, takeSnapshot, type Snapshot } from "./store.js";
+import { decisionFields, TraceSink, usageFields } from "./trace.js";
 import { DeploymentClass, RoutingRequest } from "./types.js";
 import { VERSION } from "./version.js";
 
@@ -36,6 +37,7 @@ export interface Sidecar {
   server: Server;
   engine: PolicyEngine;
   statePath: string | null;
+  trace: TraceSink | null;
 }
 
 export function buildEngine(
@@ -87,6 +89,7 @@ function send(res: ServerResponse, status: number, obj: unknown): void {
 
 function decideOne(
   engine: PolicyEngine, payload: Record<string, any>,
+  trace: TraceSink | null = null,
 ): Record<string, unknown> {
   const decided = RoutingRequest.fromPayload(payload); // throws -> 400 upstream
   // Fold the previous turn's provider counters in FIRST, so this decision
@@ -100,6 +103,21 @@ function decideOne(
         Number(usage.cache_write_tokens ?? 0),
       );
       engine.sessions.put(sess);
+      if (trace) {
+        const card = engine.prices.get(sess.pinnedModel);
+        const measured = card
+          ? card.inputCost(Number(usage.input_tokens ?? 0))
+            + card.cacheReadCost(Number(usage.cache_read_tokens ?? 0))
+            + card.cacheWriteCost(Number(usage.cache_write_tokens ?? 0))
+            + card.outputCost(Number(usage.output_tokens ?? 0))
+          : null;
+        trace.write("usage", usageFields(decided.stickyKey(), sess.pinnedModel, {
+          inputTokens: Number(usage.input_tokens ?? 0),
+          outputTokens: Number(usage.output_tokens ?? 0),
+          cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
+          cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
+        }, measured));
+      }
     }
   }
   const decision = engine.decide(decided); // throws -> 422 upstream
@@ -107,11 +125,13 @@ function decideOne(
     cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
     cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
   } : undefined);
+  if (trace) trace.write("decision", decisionFields(decided, decision));
   return decision.toPayload();
 }
 
 function decideBatch(
   engine: PolicyEngine, payload: Record<string, any>, res: ServerResponse,
+  trace: TraceSink | null = null,
 ): void {
   const requests = payload.requests;
   if (!Array.isArray(requests) || requests.length === 0) {
@@ -126,7 +146,7 @@ function decideBatch(
       if (typeof item !== "object" || item === null || Array.isArray(item)) {
         return send(res, 400, { error: "batch items must be JSON objects" });
       }
-      decisions.push(decideOne(engine, item));
+      decisions.push(decideOne(engine, item, trace));
     }
   } catch (err) {
     // All-or-nothing: a batch is one scoring pass for the caller's fan-out,
@@ -144,6 +164,7 @@ export function createDecideServer(options: {
   token?: string | null;
   qualityModelPath?: string | null;
   statePath?: string | null;
+  tracePath?: string | null;
   engine?: PolicyEngine;
   maxConnections?: number;
 } = {}): Sidecar {
@@ -151,6 +172,7 @@ export function createDecideServer(options: {
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
     : null;
   const engine = options.engine ?? buildEngine(qualityModel);
+  const trace = options.tracePath ? new TraceSink(options.tracePath) : null;
 
   let sidecar: Sidecar; // declared before the handler closes over it
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
@@ -206,7 +228,7 @@ export function createDecideServer(options: {
       // round-trip for gateways scoring a fan-out. Single-request form is
       // unchanged, so existing gateway clients keep working.
       if (Array.isArray(payload.requests)) {
-        return decideBatch(engine, payload, res);
+        return decideBatch(engine, payload, res, trace);
       }
 
       let decided: RoutingRequest;
@@ -226,6 +248,22 @@ export function createDecideServer(options: {
             Number(usage.cache_write_tokens ?? 0),
           );
           engine.sessions.put(sess);
+          if (trace) {
+            const card = engine.prices.get(sess.pinnedModel);
+            const measured = card
+              ? card.inputCost(Number(usage.input_tokens ?? 0))
+                + card.cacheReadCost(Number(usage.cache_read_tokens ?? 0))
+                + card.cacheWriteCost(Number(usage.cache_write_tokens ?? 0))
+                + card.outputCost(Number(usage.output_tokens ?? 0))
+              : null;
+            trace.write("usage", usageFields(
+              decided.stickyKey(), sess.pinnedModel, {
+                inputTokens: Number(usage.input_tokens ?? 0),
+                outputTokens: Number(usage.output_tokens ?? 0),
+                cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
+                cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
+              }, measured));
+          }
         }
       }
       try {
@@ -234,6 +272,7 @@ export function createDecideServer(options: {
           cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
           cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
         } : undefined);
+        if (trace) trace.write("decision", decisionFields(decided, decision));
         if (sidecar?.statePath) {
           saveSnapshotFile(sidecar.statePath, sidecar.engine);
         }
@@ -264,6 +303,7 @@ export function createDecideServer(options: {
   sidecar = {
     server, engine,
     statePath: options.statePath ?? null,
+    trace,
   };
   if (options.statePath) {
     loadSnapshotFile(options.statePath, engine);
@@ -304,16 +344,19 @@ export function serveMain(argv: string[]): number {
     token: get("token") ?? null,
     qualityModelPath: get("quality-model") ?? null,
     statePath: get("state") ?? null,
+    tracePath: get("trace") ?? null,
   });
   sc.server.listen(port, host, () => {
     console.log(
       `llmrouter decide-sidecar on http://${host}:${port}  ` +
         `(POST /decide, GET /stats, GET /healthz)` +
-        (get("token") ? "  [auth: bearer token required]" : ""),
+        (get("token") ? "  [auth: bearer token required]" : "") +
+        (get("trace") ? `  [trace: ${get("trace")}]` : ""),
     );
   });
   const stop = () => {
     if (sc.statePath) saveSnapshotFile(sc.statePath, sc.engine);
+    sc.trace?.close();
     sc.server.close();
     process.exit(0);
   };

@@ -137,6 +137,7 @@ from .signals import (
     infer_structural,
 )
 from .store import FileStateStore, restore_snapshot, take_snapshot
+from .trace import TRACE_FORMAT, TraceSink
 from .types import (
     Candidate,
     Constraints,
@@ -258,6 +259,9 @@ __all__ = [
     "FileStateStore",
     "take_snapshot",
     "restore_snapshot",
+    # trace
+    "TRACE_FORMAT",
+    "TraceSink",
     # local / self-hosted
     "OLLAMA_DEFAULT_URL",
     "gpu_price_card",

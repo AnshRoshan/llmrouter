@@ -1,0 +1,71 @@
+{
+  "feature_names": [
+    "wl_agent",
+    "wl_chat",
+    "wl_rag",
+    "wl_batch",
+    "wl_code",
+    "wl_vision",
+    "has_tools",
+    "has_tool_results",
+    "has_images",
+    "n_tools",
+    "tool_schema_size",
+    "prefix_size",
+    "turn_depth",
+    "is_first_turn",
+    "code_markers",
+    "retrieved_count",
+    "user_text_size"
+  ],
+  "format": "llmrouter-quality-v1",
+  "heads": {
+    "claude-haiku-class": {
+      "bias": 2.228044856290094,
+      "samples": 12,
+      "weights": [
+        0.0,
+        2.172047544598552,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.08688190178394219,
+        2.172047544598552,
+        0.0,
+        0.0,
+        0.6415514482887188
+      ]
+    },
+    "gpt-mini-class": {
+      "bias": -2.2282789139494965,
+      "samples": 12,
+      "weights": [
+        0.0,
+        -2.1722759739017494,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -0.08689103895606994,
+        -2.1722759739017494,
+        0.0,
+        0.0,
+        -0.640292391429122
+      ]
+    }
+  },
+  "shrinkage_k": 20.0
+}

@@ -34,6 +34,7 @@ from typing import Any, Mapping
 from . import __version__
 from .learning import QualityModel
 from .router import Router
+from .trace import TraceSink
 from .types import RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -193,7 +194,8 @@ class _Sidecar(ThreadingHTTPServer):
 
 
 def build_router(quality_model_path: str | None = None,
-                 state_path: str | None = None) -> Router:
+                 state_path: str | None = None,
+                 trace_path: str | None = None) -> Router:
     """Decision-capable router over the bundled defaults (no keys, no network)."""
     quality_model = (QualityModel.load(quality_model_path)
                      if quality_model_path else None)
@@ -203,7 +205,9 @@ def build_router(quality_model_path: str | None = None,
         # autosave every decision: sidecar traffic is low-rate and durable
         # affinity is the entire point of running one.
         state_store = FileStateStore(state_path, autosave_every=1)
-    return Router.pure(quality_model=quality_model, state_store=state_store)
+    trace = TraceSink(trace_path) if trace_path else None
+    return Router.pure(quality_model=quality_model, state_store=state_store,
+                       trace=trace)
 
 
 #: Interfaces that are safe without a token (local-only). Bifrost's
@@ -226,12 +230,13 @@ def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    router = build_router(args.quality_model, args.state)
+    router = build_router(args.quality_model, args.state, args.trace)
     httpd = create_server(router, args.host, args.port, args.token, args.verbose)
     where = f"http://{args.host}:{args.port}"
     print(f"llmrouter decide-sidecar on {where}  "
           f"(POST {where}/decide, GET {where}/stats, GET {where}/healthz)"
-          + ("  [auth: bearer token required]" if args.token else ""))
+          + ("  [auth: bearer token required]" if args.token else "")
+          + (f"  [trace: {args.trace}]" if args.trace else ""))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -239,6 +244,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     finally:
         if args.state:
             router.save_state()
+        router.close_trace()
         httpd.server_close()
     return 0
 
@@ -252,6 +258,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--token", default=None)
     parser.add_argument("--quality-model", default=None)
     parser.add_argument("--state", default=None)
+    parser.add_argument("--trace", default=None,
+                        help="append every decision/usage/feedback event to "
+                             "this JSONL flight-recorder file")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     return cmd_serve(args)

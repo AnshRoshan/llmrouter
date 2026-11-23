@@ -25,6 +25,7 @@ import {
   WorkloadResolver,
   QualityModel,
 } from "../dist/index.js";
+import { evaluateCases, loadCases } from "../dist/cli.js";
 
 // Repo root, resolved from this file — works on any checkout.
 const dir = fileURLToPath(new URL("../../../.tmp_parity/", import.meta.url)).replace(/\/$/, "");
@@ -105,4 +106,58 @@ for (let i = 0; i < Math.max(py.length, js.length); i++) {
 console.log(ok
   ? `PARITY: all ${py.length} decisions identical across runtimes (incl. learned-quality path)`
   : "PARITY FAILED");
+
+// --------------------------------------------------------------------------- //
+// Eval-suite parity: the COMMITTED eval/v0 suites through the TS eval harness
+// (evaluateCases) must produce the same metric reports as Python's
+// evaluate_cases, sans latency (wall-clock is machine-dependent). This locks
+// the whole harness: case loading, inference, assertions, metric math.
+// --------------------------------------------------------------------------- //
+function evalReportsJs() {
+  const evalDir = new URL("../../../llmrouter/eval/v0/", import.meta.url);
+  const evalDirPath = fileURLToPath(evalDir);
+  const plain = new PolicyEngine(prices, backends(), new WorkloadResolver());
+  const checkpoint = JSON.parse(
+    readFileSync(`${evalDirPath}quality-checkpoint.json`, "utf8"),
+  );
+  const learned = new PolicyEngine(
+    prices, backends(), new WorkloadResolver(), undefined, null,
+    QualityModel.fromJson(checkpoint),
+  );
+  const stripLatency = (r) => {
+    const { decision_p50_ms, decision_p95_ms, ...rest } = r;
+    return rest;
+  };
+  return {
+    default: stripLatency(evaluateCases(
+      plain, loadCases(`${evalDirPath}cases.jsonl`), "auto", false,
+    )),
+    learned: stripLatency(evaluateCases(
+      learned, loadCases(`${evalDirPath}cases-learned.jsonl`), "auto", false,
+    )),
+  };
+}
+
+const evalJs = evalReportsJs();
+writeFileSync(`${dir}/eval_js.json`, JSON.stringify(evalJs, null, 1));
+
+const evalPyPath = `${dir}/eval_py.json`;
+if (existsSync(evalPyPath)) {
+  const evalPy = JSON.parse(readFileSync(evalPyPath, "utf8"));
+  let evalOk = true;
+  for (const suite of Object.keys(evalPy)) {
+    for (const k of Object.keys(evalPy[suite])) {
+      if (JSON.stringify(evalPy[suite][k]) !== JSON.stringify(evalJs[suite]?.[k])) {
+        evalOk = false;
+        console.log(`EVAL MISMATCH ${suite}.${k}:`,
+          JSON.stringify(evalJs[suite]?.[k]), "vs",
+          JSON.stringify(evalPy[suite][k]));
+      }
+    }
+  }
+  console.log(evalOk
+    ? "EVAL PARITY: metric reports identical across runtimes (both suites)"
+    : "EVAL PARITY FAILED");
+  ok = ok && evalOk;
+}
 process.exit(ok ? 0 : 1);

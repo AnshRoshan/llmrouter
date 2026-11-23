@@ -300,9 +300,20 @@ python -m llmrouter serve --port 8787   # HTTP decide-sidecar for your gateway
   candidates, scores, TTL choices, and the reason the workload class was chosen.
 - **`eval`** runs a JSONL case file (`{"text": ..., "workload": ...}` per line,
   optionally `expected_model` for a misroute audit) and reports routing mix,
-  estimated cost, average quality, and decision latency. With `--ci` it **exits
-  non-zero** when quality drops below the floor, cases become unroutable, or the
-  decision p50 exceeds 10 ms — the pre-merge gate for any routing change.
+  estimated cost vs the frontier-only baseline, best-selection rate,
+  per-workload quality, robustness on perturbation pairs, and decision
+  latency. Cases can assert `expected_tier` (`strong`/`mid`/`weak` — the
+  quality-prior rank), `expected_workload` (tests the classifier ladder),
+  `expect_reused_session` / `expect_switch` (affinity on session sequences),
+  and `pair_id`+`perturbed` (surface perturbations must not flip the pick).
+  With `--ci` it **exits non-zero** when quality drops below the floor, cases
+  become unroutable, any assertion fails, or the decision p50 exceeds 10 ms —
+  the pre-merge gate for any routing change. `--baseline report.json` adds the
+  **drift gate**: quality, selection rate, savings, and violation counts must
+  not regress against a committed report (`--write-baseline` accepts an
+  intentional change). A versioned engine-contract suite ships in
+  [`eval/v0/`](eval/v0/README.md) — 37 default-config cases + 12
+  learned-checkpoint cases, both parity-checked and gated in CI.
 - **`calibrate`** sweeps the quality floor (`Weights.min_quality`, the router's
   operating point) and reports the value that achieves your target strong-model
   share — the RouteLLM `calibrate_threshold` pattern, generalized past two
@@ -371,6 +382,23 @@ Keep local timeouts aggressive. A 10× spike that saturates a GPU times
 everything out and cascades the whole lot to the cloud at ~100× the cost.
 
 ## Observability
+
+**The trace**: pass a `TraceSink` and every decision, usage report, and
+feedback judgement is appended to one JSONL flight recorder — audit log and
+training corpus in the same file (`llmrouter train` reads it directly):
+
+```python
+from llmrouter import Router, TraceSink
+router = Router.pure(trace=TraceSink("trace.jsonl"))
+```
+
+Each row carries `schema: llmrouter-trace-v1`, a timestamp, and an event
+discriminator (`decision` | `usage` | `feedback`) with the full auditable
+fields of `Decision.to_payload` — the same shapes the TypeScript sidecar
+writes, so either runtime feeds the same parser. A failing sink degrades to
+one stderr warning; it never breaks routing. On the sidecar: `llmrouter serve
+--trace trace.jsonl`. Traces contain prompt text (that is what makes them
+replayable as training data) — point the sink somewhere with sane permissions.
 
 ```python
 router.stats()
@@ -441,9 +469,9 @@ Running your own gateway (LiteLLM, Bifrost, Envoy, your proxy)? Point it at
 `llmrouter serve`: `POST /decide` with a routing-request JSON body answers the
 full Decision (pair, TTLs, candidate scores, reasons); `GET /stats` and
 `GET /healthz` complete the surface. Binds localhost by default, `--token` for
-bearer auth, `--state` to keep affinity durable, and a following request's
-`observed_usage` feeds the provider counters back into the learned hit rate —
-decide with us, execute wherever.
+bearer auth, `--state` to keep affinity durable, `--trace` for the JSONL
+flight recorder, and a following request's `observed_usage` feeds the provider
+counters back into the learned hit rate — decide with us, execute wherever.
 
 ## The laptop is a backend: Ollama and self-hosted fleets
 

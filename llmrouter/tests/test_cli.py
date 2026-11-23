@@ -82,3 +82,175 @@ def test_calibrate_full_table_without_quiet(case_file, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "min_quality" in out and "strong_share" in out
+
+
+# --------------------------------------------------------------------------- #
+# eval v2: metrics, assertions, drift gate
+# --------------------------------------------------------------------------- #
+def _json_docs(text: str) -> list[dict]:
+    """Parse consecutive pretty-printed JSON documents from CLI output
+    (the eval report and, with --ci --json, the appended gate verdict)."""
+    dec = json.JSONDecoder()
+    docs: list[dict] = []
+    idx = text.find("{")
+    while idx != -1:
+        obj, end = dec.raw_decode(text, idx)
+        docs.append(obj)
+        idx = text.find("{", end)
+    return docs
+
+
+def test_eval_report_carries_the_new_metrics(case_file, capsys):
+    rc = main(["eval", "--data", case_file, "--json"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    report = json.loads(out)
+    assert report["schema"] == "llmrouter-eval-v1"
+    for key in ("best_selection_rate", "est_cost_frontier_baseline_usd",
+                "savings_vs_frontier_pct", "per_workload", "stickiness",
+                "robustness", "workload_mismatches", "tier_violations",
+                "decision_p95_ms"):
+        assert key in report
+    assert report["best_selection_rate"] == 1.0
+    assert report["robustness"]["pairs"] == 0  # no pair_id in this file
+
+
+def test_eval_expected_tier_passes_on_strong(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "hi", "workload": "chat",
+                    "expected_tier": "strong"}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "CI gate passed" in out
+
+
+def test_eval_expected_tier_fails_on_wrong_tier(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "hi", "workload": "chat",
+                    "expected_tier": "weak"}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "tier violation" in out
+    assert "gpt-frontier-class" in out  # names the tier members
+
+
+def test_eval_expected_workload_tests_inference(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "fix the failing test",
+                    "tools": [{"name": "grep", "description": "search"}],
+                    "expected_workload": "agent"}) + "\n" +
+        json.dumps({"text": "plain question", "expected_workload": "chat"}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "CI gate passed" in out
+
+
+def test_eval_workload_mismatch_fails_gate(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "fix the failing test",
+                    "tools": [{"name": "grep", "description": "search"}],
+                    "expected_workload": "rag"}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci"])
+    assert rc == 1
+    assert "workload mismatch" in capsys.readouterr().out
+
+
+def test_eval_image_blocks_pass_through_uncoerced(tmp_path, capsys):
+    # has_images() must see content-block arrays through the case loader —
+    # str()-coercing content would silently disable vision inference.
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"messages": [{"role": "user", "content": [
+            {"type": "image"}, {"type": "text", "content": "describe"}]}],
+            "expected_workload": "vision"}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "CI gate passed" in out
+
+
+def test_eval_session_stickiness_sequence(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "remember 42", "workload": "chat",
+                    "session_id": "seq"}) + "\n" +
+        json.dumps({"text": "what was it?", "workload": "chat",
+                    "session_id": "seq",
+                    "expect_reused_session": True}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--json", "--ci"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    report = _json_docs(out)[0]
+    assert report["stickiness"]["asserted_turns"] == 1
+    assert report["stickiness"]["reused"] == 1
+    assert report["stickiness"]["violations"] == []
+
+
+def test_eval_stickiness_violation_fails_gate(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "first turn", "workload": "chat",
+                    "session_id": "seq",
+                    "expect_reused_session": True}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci"])
+    assert rc == 1
+    assert "stickiness violation" in capsys.readouterr().out
+
+
+def test_eval_write_baseline_and_drift_gate(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(
+        json.dumps({"text": "hi", "workload": "chat"}) + "\n",
+        encoding="utf-8")
+    baseline = tmp_path / "baseline.json"
+
+    rc = main(["eval", "--data", str(p), "--json",
+               "--write-baseline", str(baseline)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "baseline written" in out
+    committed = json.loads(baseline.read_text(encoding="utf-8"))
+    assert committed["schema"] == "llmrouter-eval-v1"
+
+    # Same cases vs the committed baseline: pass.
+    rc = main(["eval", "--data", str(p), "--json", "--ci",
+               "--baseline", str(baseline)])
+    assert rc == 0
+
+    # Perturbed case set vs the baseline: named regressions, exit 1.
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text(
+        json.dumps({"text": "hi", "workload": "chat",
+                    "expected_model": "claude-haiku-class"}) + "\n",
+        encoding="utf-8")
+    rc = main(["eval", "--data", str(bad), "--json", "--ci",
+               "--fail-on-misroute", "--baseline", str(baseline)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    gate = _json_docs(out)[-1]
+    assert gate["gate"] == "failed"
+    assert any("misroutes grew" in f or "avg_quality regressed" in f
+               for f in gate["failures"])
+
+
+def test_eval_missing_baseline_file_errors(tmp_path, capsys):
+    p = tmp_path / "cases.jsonl"
+    p.write_text(json.dumps({"text": "hi"}) + "\n", encoding="utf-8")
+    rc = main(["eval", "--data", str(p), "--ci",
+               "--baseline", str(tmp_path / "nope.json")])
+    assert rc == 2
+    assert "cannot read baseline" in capsys.readouterr().err

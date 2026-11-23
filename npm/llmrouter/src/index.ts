@@ -14,10 +14,11 @@ export * from "./signals.js";
 export * from "./policy.js";
 export * from "./learning.js";
 export * from "./store.js";
+export * from "./trace.js";
 export {
   buildEngine, createDecideServer, serveMain,
   saveSnapshotFile, loadSnapshotFile,
 } from "./serve.js";
-export { runCli } from "./cli.js";
+export { runCli, evaluateCases, baselineFailures, loadCases } from "./cli.js";
 
 export { VERSION } from "./version.js";
