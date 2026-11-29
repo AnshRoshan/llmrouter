@@ -25,6 +25,9 @@ import { PriceRegistry } from "./pricing.js";
 import { WorkloadResolver } from "./signals.js";
 import { restoreSnapshot, takeSnapshot, type Snapshot } from "./store.js";
 import { decisionFields, TraceSink, usageFields } from "./trace.js";
+import { DEFAULT_MAX_BYTES as DEFAULT_TRACE_MAX_BYTES } from "./trace.js";
+import { DEFAULT_MAX_FILES as DEFAULT_TRACE_MAX_FILES } from "./trace.js";
+import { metricsText, renderLiveHtml } from "./traceview.js";
 import { DeploymentClass, RoutingRequest } from "./types.js";
 import { VERSION } from "./version.js";
 
@@ -81,10 +84,37 @@ function readBody(req: IncomingMessage): Promise<string> {
   });
 }
 
-function send(res: ServerResponse, status: number, obj: unknown): void {
+function send(res: ServerResponse, status: number, obj: unknown,
+  extraHeaders: Record<string, string> = {}): void {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { "content-type": "application/json" });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    ...extraHeaders,
+  });
   res.end(body);
+}
+
+/** The live telemetry snapshot in the Python stats() wire shape — one source
+ * of truth for /stats, /metrics and /ui (snake_case, mirrored keys). */
+function liveStats(engine: PolicyEngine): Record<string, unknown> {
+  const backends: Record<string, unknown> = {};
+  for (const h of engine.backends.allHealth()) {
+    backends[h.backendId] = {
+      in_flight: h.inFlight, error_rate: h.errorRate,
+      ewma_latency_ms: h.ewmaLatencyMs,
+      consecutive_failures: h.consecutiveFailures,
+      circuit_open: h.openUntil ? 1 : 0,
+    };
+  }
+  return {
+    decisions: engine.decisionCount,
+    estimated_cost_usd: 0, // priced usage accrues on the execution side (Python)
+    misroutes: 0,
+    sessions: engine.sessions.stats(),
+    backends,
+    fingerprints: engine.resolver.fingerprints.size,
+    volatile_clients: engine.resolver.fingerprints.volatileClients(),
+  };
 }
 
 function decideOne(
@@ -92,6 +122,10 @@ function decideOne(
   trace: TraceSink | null = null,
 ): Record<string, unknown> {
   const decided = RoutingRequest.fromPayload(payload); // throws -> 400 upstream
+  // Gateway correlation: an optional top-level request_id rides along on the
+  // trace's decision event (same convention as the Python sidecar).
+  const requestId = payload.request_id;
+  if (trace && requestId) trace.annotate({ request_id: String(requestId) });
   // Fold the previous turn's provider counters in FIRST, so this decision
   // already sees the learned hit rate (same order as the Python sidecar).
   const usage = payload.observed_usage;
@@ -165,6 +199,10 @@ export function createDecideServer(options: {
   qualityModelPath?: string | null;
   statePath?: string | null;
   tracePath?: string | null;
+  traceMaxBytes?: number;
+  traceMaxFiles?: number;
+  traceSampleRate?: number;
+  traceRedact?: boolean;
   engine?: PolicyEngine;
   maxConnections?: number;
 } = {}): Sidecar {
@@ -172,7 +210,11 @@ export function createDecideServer(options: {
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
     : null;
   const engine = options.engine ?? buildEngine(qualityModel);
-  const trace = options.tracePath ? new TraceSink(options.tracePath) : null;
+  const trace = options.tracePath
+    ? new TraceSink(options.tracePath, options.traceMaxBytes
+      ?? DEFAULT_TRACE_MAX_BYTES, options.traceMaxFiles ?? DEFAULT_TRACE_MAX_FILES,
+      options.traceSampleRate ?? 1, options.traceRedact ?? false)
+    : null;
 
   let sidecar: Sidecar; // declared before the handler closes over it
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
@@ -198,19 +240,21 @@ export function createDecideServer(options: {
       });
     }
     if (req.method === "GET" && path === "/stats") {
-      const backends: Record<string, unknown> = {};
-      for (const h of engine.backends.allHealth()) {
-        backends[h.backendId] = {
-          in_flight: h.inFlight, error_rate: h.errorRate,
-          ewma_latency_ms: h.ewmaLatencyMs,
-          consecutive_failures: h.consecutiveFailures,
-          circuit_open: h.openUntil ? 1 : 0,
-        };
-      }
-      return send(res, 200, {
-        sessions: engine.sessions.stats(), backends,
-        fingerprints: engine.resolver.fingerprints.cardinalityByClient(),
-      });
+      return send(res, 200, liveStats(engine));
+    }
+    if (req.method === "GET" && path === "/metrics") {
+      // Prometheus scrape endpoint — the same metric names as the Python
+      // sidecar, from the same snapshot shape.
+      const body = metricsText(liveStats(engine));
+      res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
+      return void res.end(body);
+    }
+    if (req.method === "GET" && path === "/ui") {
+      // Live dashboard: server-rendered from the live snapshot, meta-refresh
+      // 5s, zero JS. Same bearer gate as every other route.
+      const body = renderLiveHtml(liveStats(engine));
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      return void res.end(body);
     }
     if (req.method === "POST" && path === "/decide") {
       let payload: Record<string, any>;
@@ -237,6 +281,11 @@ export function createDecideServer(options: {
       } catch (err) {
         return send(res, 400, { error: err instanceof Error ? err.message : err });
       }
+      // Gateway correlation: an optional top-level request_id rides along on
+      // the trace's decision event and comes back as X-Request-Id.
+      const requestId = typeof payload.request_id === "string"
+        || typeof payload.request_id === "number"
+        ? String(payload.request_id) : null;
       // Fold the previous turn's provider counters in FIRST, so this decision
       // already sees the learned hit rate (same order as the Python sidecar).
       const usage = payload.observed_usage;
@@ -267,6 +316,7 @@ export function createDecideServer(options: {
         }
       }
       try {
+        if (trace && requestId) trace.annotate({ request_id: requestId });
         const decision = engine.decide(decided);
         engine.recordDecision(decided, decision, usage ? {
           cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
@@ -276,7 +326,8 @@ export function createDecideServer(options: {
         if (sidecar?.statePath) {
           saveSnapshotFile(sidecar.statePath, sidecar.engine);
         }
-        return send(res, 200, decision.toPayload());
+        return send(res, 200, decision.toPayload(),
+          requestId ? { "X-Request-Id": requestId } : {});
       } catch (err) {
         return send(res, 422, {
           error: err instanceof Error ? err.message : String(err),
@@ -345,11 +396,16 @@ export function serveMain(argv: string[]): number {
     qualityModelPath: get("quality-model") ?? null,
     statePath: get("state") ?? null,
     tracePath: get("trace") ?? null,
+    traceMaxBytes: get("trace-max-mb")
+      ? Math.round(Number(get("trace-max-mb")) * 1024 * 1024) : undefined,
+    traceMaxFiles: get("trace-files") ? Number(get("trace-files")) : undefined,
+    traceSampleRate: get("trace-sample") ? Number(get("trace-sample")) : undefined,
+    traceRedact: get("trace-redact") !== undefined,
   });
   sc.server.listen(port, host, () => {
     console.log(
       `llmrouter decide-sidecar on http://${host}:${port}  ` +
-        `(POST /decide, GET /stats, GET /healthz)` +
+        `(POST /decide, GET /stats, GET /metrics, GET /ui, GET /healthz)` +
         (get("token") ? "  [auth: bearer token required]" : "") +
         (get("trace") ? `  [trace: ${get("trace")}]` : ""),
     );

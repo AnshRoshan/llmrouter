@@ -16,6 +16,10 @@ export * from "./learning.js";
 export * from "./store.js";
 export * from "./trace.js";
 export {
+  metricsText,
+  renderLiveHtml,
+} from "./traceview.js";
+export {
   buildEngine, createDecideServer, serveMain,
   saveSnapshotFile, loadSnapshotFile,
 } from "./serve.js";

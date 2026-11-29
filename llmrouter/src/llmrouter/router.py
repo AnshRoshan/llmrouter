@@ -603,7 +603,7 @@ class Router:
 
             latency_ms = (time.monotonic() - started) * 1000.0
             health.record_success(latency_ms)
-            self._learn(decision, completion.usage, req)
+            self._learn(decision, completion.usage, req, latency_ms=latency_ms)
             self._last_attempts = attempt + 1
             self._last_decision = replace(
                 decision,
@@ -754,7 +754,8 @@ class Router:
                 continue
             assert completion is not None
             health.record_success(latency_ms)
-            self._learn(decision, completion.usage, req)
+            self._learn(decision, completion.usage, req,
+                        latency_ms=completion.latency_ms)
             self._last_attempts = attempt + 1
             self._last_decision = replace(
                 decision,
@@ -1009,7 +1010,8 @@ class Router:
         self._learn(decision, Usage(), req, emit_usage_trace=False)
 
     def _learn(self, decision: Decision, usage: Usage, req: RoutingRequest,
-               emit_usage_trace: bool = True) -> None:
+               emit_usage_trace: bool = True,
+               latency_ms: float | None = None) -> None:
         """Fold the provider's usage counters back into session state.
 
         The cache lives on the provider's side. Without this the router's
@@ -1055,7 +1057,8 @@ class Router:
         self._decisions += 1
         if self._trace is not None and emit_usage_trace:
             self._trace.write("usage", usage_fields(
-                decision.session_key, decision.model_id, usage, measured))
+                decision.session_key, decision.model_id, usage, measured,
+                latency_ms=latency_ms))
         if self._state_store is not None:
             self._state_store.tick(self)
 

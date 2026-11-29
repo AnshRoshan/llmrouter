@@ -81,7 +81,18 @@ parity-checked across both runtimes, metric report included.
 
 `npx llmrouter serve --trace trace.jsonl` appends every decision/usage event
 to the same JSONL flight-recorder format the Python sidecar writes
-(`llmrouter-trace-v1`).
+(`llmrouter-trace-v1`) — with the same rotation + gzip history
+(`--trace-max-mb`, `--trace-files`), sampling (`--trace-sample N`) and
+redaction (`--trace-redact`), so one inspector reads traces from either
+runtime. The sidecar also serves **`GET /ui`** (live HTML dashboard, 5s
+refresh, zero JS) and **`GET /metrics`** (Prometheus text exposition), and an
+optional top-level `"request_id"` on `POST /decide` is echoed into the trace
+and back as an `X-Request-Id` header.
+
+Storage is local-only and append-only JSONL: ~1 KB per turn raw, ~120–180
+bytes/event once the size-based rotation (default 32 MB) gzips closed
+segments — smaller than CSV while keeping the nested event schema. See the
+Python README's *Where your data lives* section for the full rationale.
 
 ## The 2026 cache-price matrix
 

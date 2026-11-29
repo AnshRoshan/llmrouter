@@ -84,6 +84,9 @@ export interface ScoredCandidate {
 
 export class PolicyEngine {
   readonly sessions: SessionStore;
+  /** Total decisions made since construction — the /metrics decisions counter
+   *  (Python's Router tracks the same counter on its side of the facade). */
+  decisionCount = 0;
   /** Offline-trained quality heads (optional). When set, the quality term is
    *  prior + shrunk learned delta, identical to the Python engine. */
   qualityModel: QualityModel | null = null;
@@ -151,6 +154,7 @@ export class PolicyEngine {
   // ------------------------------------------------------------------ //
   decide(req: RoutingRequest, now: number = nowMonotonic(),
         atUtc: Date | null = null): Decision {
+    this.decisionCount += 1;
     const reasons: string[] = [];
     const w = this.config.weights;
 

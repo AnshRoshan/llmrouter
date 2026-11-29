@@ -4,11 +4,15 @@ Zero dependencies (stdlib `http.server`), single-purpose: a gateway that already
 owns its transport (LiteLLM custom router, Bifrost routing rule, Envoy ext_authz,
 your own proxy) asks *us* which (model, backend) to use and executes the call
 itself. This is the integration surface that lets the engine ride alongside
-production gateways instead of replacing them.
+production gateways instead of replacing it.
 
     POST /decide   {RoutingRequest payload}          -> {Decision payload}
                    {"requests": [payload, ...]}      -> {"decisions": [...]}
+                   optional top-level "request_id"   -> echoed in the trace
+                                                        + X-Request-Id header
     GET  /stats    routing/session/backend telemetry -> {...}
+    GET  /metrics  Prometheus text exposition        -> text/plain
+    GET  /ui       live dashboard (HTML, 5s refresh) -> text/html
     GET  /healthz  liveness for load balancers       -> {"ok": true}
 
 Feedback closes the loop here too: when the caller's *next* request includes
@@ -34,7 +38,8 @@ from typing import Any, Mapping
 from . import __version__
 from .learning import QualityModel
 from .router import Router
-from .trace import TraceSink
+from .trace import DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES, TraceSink
+from .traceview import metrics_text, render_live_html
 from .types import RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
@@ -51,11 +56,16 @@ class _Handler(BaseHTTPRequestHandler):
         if self.server.verbose:
             super().log_message(fmt, *args)
 
-    def _send(self, status: int, obj: Mapping[str, Any]) -> None:
-        body = json.dumps(obj).encode("utf-8")
+    def _send(self, status: int, obj: Mapping[str, Any],
+              extra_headers: Mapping[str, str] | None = None,
+              content_type: str = "application/json") -> None:
+        body = (json.dumps(obj).encode("utf-8")
+                if content_type == "application/json" else str(obj).encode("utf-8"))
         self.send_response(status)
-        self.send_header("content-type", "application/json")
+        self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(body)))
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -82,6 +92,18 @@ class _Handler(BaseHTTPRequestHandler):
             })
         if self.path == "/stats":
             return self._send(200, self.server.router.stats())
+        if self.path == "/metrics":
+            # Prometheus scrape endpoint: the same stats() snapshot in text
+            # exposition format, so Grafana/anything can poll it.
+            return self._send(200, metrics_text(self.server.router.stats()),
+                              content_type="text/plain; version=0.0.4")
+        if self.path == "/ui":
+            # Live dashboard: server-rendered from stats(), meta-refresh 5s,
+            # zero JS. Same bearer gate as every other route.
+            return self._send(
+                200,
+                render_live_html(self.server.router.stats(), __version__),
+                content_type="text/html; charset=utf-8")
         return self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
@@ -123,6 +145,10 @@ class _Handler(BaseHTTPRequestHandler):
             req = RoutingRequest.from_payload(payload)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._send(400, {"error": str(exc)})
+        # Gateway correlation: an optional top-level request_id rides along on
+        # the trace's decision event and comes back as X-Request-Id, so
+        # gateway logs and trace rows join on one key.
+        request_id = payload.get("request_id")
 
         try:
             with self.server.lock:
@@ -140,13 +166,17 @@ class _Handler(BaseHTTPRequestHandler):
                             cache_write_tokens=int(usage.get("cache_write_tokens", 0) or 0),
                         ),
                     )
+                trace = self.server.router._trace
+                if trace is not None and request_id:
+                    trace.annotate(request_id=str(request_id))
                 decision = self.server.router.decide(req)
                 # Pin the session for THIS turn so the next one is sticky —
                 # the caller executes; we keep the affinity memory.
                 self.server.router.note_decision(req, decision)
         except RuntimeError as exc:  # every candidate filtered out
             return self._send(422, {"error": str(exc)})
-        return self._send(200, decision.to_payload())
+        headers = {"X-Request-Id": str(request_id)} if request_id else None
+        return self._send(200, decision.to_payload(), extra_headers=headers)
 
     def _decide_batch(self, payload: Mapping[str, Any]) -> None:
         requests = payload.get("requests")
@@ -164,6 +194,10 @@ class _Handler(BaseHTTPRequestHandler):
                         req = RoutingRequest.from_payload(item)
                     except (ValueError, KeyError, TypeError, AttributeError) as exc:
                         return self._send(400, {"error": str(exc)})
+                    request_id = item.get("request_id")
+                    trace = self.server.router._trace
+                    if trace is not None and request_id:
+                        trace.annotate(request_id=str(request_id))
                     decision = self.server.router.decide(req)
                     self.server.router.note_decision(req, decision)
                     decisions.append(decision.to_payload())
@@ -195,7 +229,11 @@ class _Sidecar(ThreadingHTTPServer):
 
 def build_router(quality_model_path: str | None = None,
                  state_path: str | None = None,
-                 trace_path: str | None = None) -> Router:
+                 trace_path: str | None = None,
+                 trace_max_bytes: int = DEFAULT_MAX_BYTES,
+                 trace_max_files: int = DEFAULT_MAX_FILES,
+                 trace_sample_rate: int = 1,
+                 trace_redact: bool = False) -> Router:
     """Decision-capable router over the bundled defaults (no keys, no network)."""
     quality_model = (QualityModel.load(quality_model_path)
                      if quality_model_path else None)
@@ -205,7 +243,11 @@ def build_router(quality_model_path: str | None = None,
         # autosave every decision: sidecar traffic is low-rate and durable
         # affinity is the entire point of running one.
         state_store = FileStateStore(state_path, autosave_every=1)
-    trace = TraceSink(trace_path) if trace_path else None
+    trace = None
+    if trace_path:
+        trace = TraceSink(trace_path, max_bytes=trace_max_bytes,
+                          max_files=trace_max_files,
+                          sample_rate=trace_sample_rate, redact=trace_redact)
     return Router.pure(quality_model=quality_model, state_store=state_store,
                        trace=trace)
 
@@ -230,11 +272,18 @@ def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    router = build_router(args.quality_model, args.state, args.trace)
+    router = build_router(
+        args.quality_model, args.state, args.trace,
+        trace_max_bytes=int(args.trace_max_mb * 1024 * 1024),
+        trace_max_files=args.trace_files,
+        trace_sample_rate=args.trace_sample,
+        trace_redact=args.trace_redact,
+    )
     httpd = create_server(router, args.host, args.port, args.token, args.verbose)
     where = f"http://{args.host}:{args.port}"
     print(f"llmrouter decide-sidecar on {where}  "
-          f"(POST {where}/decide, GET {where}/stats, GET {where}/healthz)"
+          f"(POST {where}/decide, GET {where}/stats, GET {where}/metrics, "
+          f"GET {where}/ui, GET {where}/healthz)"
           + ("  [auth: bearer token required]" if args.token else "")
           + (f"  [trace: {args.trace}]" if args.trace else ""))
     try:
@@ -261,6 +310,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trace", default=None,
                         help="append every decision/usage/feedback event to "
                              "this JSONL flight-recorder file")
+    parser.add_argument("--trace-max-mb", type=float, default=32.0,
+                        dest="trace_max_mb",
+                        help="rotate the trace past this many MB (default 32)")
+    parser.add_argument("--trace-files", type=int, default=10,
+                        dest="trace_files",
+                        help="gzipped history segments to keep (default 10)")
+    parser.add_argument("--trace-sample", type=int, default=1,
+                        dest="trace_sample",
+                        help="trace every Nth decision when N > 1")
+    parser.add_argument("--trace-redact", action="store_true",
+                        dest="trace_redact",
+                        help="replace prompt text with a sha256 prefix")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     return cmd_serve(args)

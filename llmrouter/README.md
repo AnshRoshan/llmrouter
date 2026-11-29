@@ -383,9 +383,29 @@ everything out and cascades the whole lot to the cloud at ~100× the cost.
 
 ## Observability
 
-**The trace**: pass a `TraceSink` and every decision, usage report, and
-feedback judgement is appended to one JSONL flight recorder — audit log and
-training corpus in the same file (`llmrouter train` reads it directly):
+### Where your data lives
+
+Local only — nothing is pushed anywhere unless you ship the file yourself.
+Pass `--trace trace.jsonl` (or `Router(trace=TraceSink(...))`) and the recorder
+appends to that one file on your disk; skip it and nothing is written (the
+in-memory `stats()` snapshot still works). Committed eval artifacts live in
+`eval/v0/` in the repo; durable session state goes where you point `--state`.
+That is the whole map.
+
+**Storage format**: append-only JSONL — the same choice Stripe and GitHub make
+for audit logs, because nested events (candidates, TTL maps, reasons) don't
+flatten into CSV and schemas evolve. Raw JSONL costs ~1 KB per turn, but the
+repeated keys compress 8–12x, so the sink rotates size-based (default 32 MB)
+and gzips every closed segment (`trace.1.jsonl.gz` … `trace.N.jsonl.gz`,
+oldest dropped): ~120–180 bytes/event effective — *smaller than CSV* while
+keeping the full schema. CSV remains an export format for spreadsheets
+(`llmrouter trace export`).
+
+### The trace
+
+Pass a `TraceSink` and every decision, usage report, and feedback judgement is
+appended to one JSONL flight recorder — audit log and training corpus in the
+same file (`llmrouter train` reads it directly):
 
 ```python
 from llmrouter import Router, TraceSink
@@ -396,9 +416,33 @@ Each row carries `schema: llmrouter-trace-v1`, a timestamp, and an event
 discriminator (`decision` | `usage` | `feedback`) with the full auditable
 fields of `Decision.to_payload` — the same shapes the TypeScript sidecar
 writes, so either runtime feeds the same parser. A failing sink degrades to
-one stderr warning; it never breaks routing. On the sidecar: `llmrouter serve
---trace trace.jsonl`. Traces contain prompt text (that is what makes them
-replayable as training data) — point the sink somewhere with sane permissions.
+one stderr warning; it never breaks routing. On the sidecar:
+`llmrouter serve --trace trace.jsonl`, with `--trace-max-mb` / `--trace-files`
+(rotation), `--trace-sample N` (trace every Nth decision; usage/feedback are
+always recorded) and `--trace-redact` (sha256 the prompt text — privacy at the
+cost of trainability).
+
+### Inspecting it: four ways
+
+```bash
+llmrouter trace summarize trace.jsonl      # mix, hit rate, cost, p50/p95, top reasons
+llmrouter trace tail trace.jsonl --follow  # live stream
+llmrouter trace show trace.jsonl --request-id gw-42
+llmrouter trace export trace.jsonl --out decisions.csv    # spreadsheet rows
+llmrouter trace report trace.jsonl --html report.html --open   # visual dashboard
+```
+
+The sidecar adds two live surfaces: **`GET /ui`** — a server-rendered HTML
+dashboard of `stats()` that refreshes every 5 seconds, zero JS — and
+**`GET /metrics`** — Prometheus text exposition (`llmrouter_decisions_total`,
+`llmrouter_cost_usd_total`, `llmrouter_cache_hit_rate`,
+`llmrouter_backend_circuit_open`, …), so Grafana or any scraper picks it up
+with a plain HTTP check. Gateway correlation: `POST /decide` accepts an
+optional top-level `"request_id"`, echoed into the trace event and back as an
+`X-Request-Id` response header, so gateway logs and trace rows join on one key.
+
+Traces contain prompt text (that is what makes them replayable as training
+data) unless `--trace-redact` — point the sink somewhere with sane permissions.
 
 ```python
 router.stats()

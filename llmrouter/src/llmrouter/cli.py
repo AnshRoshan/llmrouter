@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import sys
 from dataclasses import replace
@@ -46,6 +47,14 @@ from .learning import QualityModel, load_feedback, train_heads
 from .policy import PolicyEngine, RouterConfig, Weights
 from . import __version__
 from .router import Router
+from .traceview import (
+    export_csv,
+    find_event,
+    follow_events,
+    iter_events,
+    render_report_html,
+    summarize,
+)
 from .types import Constraints, Message, RoutingRequest, WorkloadClass
 
 #: Decision-latency alarm (ms). The decision layer is pure arithmetic; if the
@@ -663,6 +672,115 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------- #
+# trace — the flight-recorder inspector
+# --------------------------------------------------------------------------- #
+def cmd_trace(args: argparse.Namespace) -> int:
+    path = args.file
+    if args.action == "summarize":
+        report = summarize(path)
+        if args.json:
+            print(json.dumps(report, indent=2, sort_keys=True))
+        else:
+            events = report["events"]
+            print(f"window: {report['first_ts']} -> {report['last_ts']}")
+            print(f"events: " + "  ".join(
+                f"{k}={v}" for k, v in sorted(events.items())))
+            print(f"routing mix: {json.dumps(report['routing_mix'])}")
+            print(f"workloads:   {json.dumps(report['per_workload'])}")
+            cache = report["cache"]
+            hit = (f"{cache['hit_rate'] * 100:.1f}%"
+                   if cache["hit_rate"] is not None else "n/a")
+            print(f"cache: read={cache['read_tokens']:,} "
+                  f"write={cache['write_tokens']:,} hit={hit}")
+            print(f"cost (usage): ${report['cost_usd']:.6f}")
+            lat = report["latency_ms"]
+            if lat["n"]:
+                print(f"latency (measured): p50={lat['p50']:.1f}ms "
+                      f"p95={lat['p95']:.1f}ms over {lat['n']} usage events")
+            sess = report["sessions"]
+            print(f"sessions: {sess['distinct']} distinct, "
+                  f"{sess['reused_turns']} reused turns, "
+                  f"{sess['switches']} switches")
+            outcomes = report["outcomes"]
+            if outcomes["count"]:
+                print(f"feedback: {outcomes['count']} rows, "
+                      f"mean outcome {outcomes['mean']}")
+            if report["top_reasons"]:
+                print("top reasons:")
+                for r, n in report["top_reasons"][:5]:
+                    print(f"  {n:>6}  {r}")
+        return 0
+
+    if args.action == "tail":
+        n = max(1, args.lines)
+        recent: list[dict] = []
+        if not args.follow:
+            for row in iter_events(path):
+                recent.append(row)
+                if len(recent) > n:
+                    recent.pop(0)
+            for row in recent:
+                print(json.dumps(row, sort_keys=True))
+            return 0
+        # follow: print the existing tail first, then stream live
+        for row in iter_events(path):
+            recent.append(row)
+            if len(recent) > n:
+                recent.pop(0)
+        for row in recent:
+            print(json.dumps(row, sort_keys=True), flush=True)
+        from .traceview import follow_events
+        try:
+            for row in follow_events(path):
+                print(json.dumps(row, sort_keys=True), flush=True)
+        except KeyboardInterrupt:
+            print("\nstopped")
+        return 0
+
+    if args.action == "show":
+        found = find_event(path, line_no=args.line,
+                           request_id=args.request_id)
+        if found is None:
+            needle = (f"line {args.line}" if args.line is not None
+                      else f"request_id {args.request_id}")
+            print(f"no event matches {needle}", file=sys.stderr)
+            return 1
+        global_no, row = found
+        print(f"# event {global_no}")
+        print(json.dumps(row, indent=2, sort_keys=True))
+        return 0
+
+    if args.action == "export":
+        if args.out is None:
+            print("export needs --out PATH", file=sys.stderr)
+            return 2
+        rows = export_csv(path, args.out)
+        print(f"wrote {rows} decision row(s) -> {args.out}")
+        return 0
+
+    if args.action == "report":
+        html = render_report_html(summarize(path))
+        out = args.out or "llmrouter-trace-report.html"
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(html)
+        print(f"report written -> {out}")
+        if args.open:
+            import webbrowser
+            webbrowser.open(f"file://{os.path.abspath(out)}")
+        return 0
+
+    return 2  # argparse constrains action; unreachable
+
+
+def _cmd_trace(args: argparse.Namespace) -> int:
+    try:
+        return cmd_trace(args)
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+# --------------------------------------------------------------------------- #
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m llmrouter",
@@ -755,8 +873,39 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--trace", default=None,
                    help="append every decision/usage/feedback event to "
                         "this JSONL flight-recorder file")
+    p.add_argument("--trace-max-mb", type=float, default=32.0,
+                   dest="trace_max_mb",
+                   help="rotate the trace past this many MB (default 32)")
+    p.add_argument("--trace-files", type=int, default=10, dest="trace_files",
+                   help="gzipped history segments to keep (default 10)")
+    p.add_argument("--trace-sample", type=int, default=1, dest="trace_sample",
+                   help="trace every Nth decision when N > 1")
+    p.add_argument("--trace-redact", action="store_true", dest="trace_redact",
+                   help="replace prompt text with a sha256 prefix")
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(func=_cmd_serve)
+
+    p = sub.add_parser("trace",
+                       help="inspect a JSONL flight-recorder file "
+                            "(written by Router(trace=...) or `serve --trace`)")
+    p.add_argument("action",
+                   choices=["summarize", "tail", "show", "export", "report"])
+    p.add_argument("file")
+    p.add_argument("--lines", type=int, default=20,
+                   help="tail: how many events")
+    p.add_argument("--follow", action="store_true",
+                   help="tail: keep streaming as events arrive (tail -f)")
+    p.add_argument("--line", type=int, default=None,
+                   help="show: physical event number")
+    p.add_argument("--request-id", default=None, dest="request_id",
+                   help="show: the event tagged with this gateway request id")
+    p.add_argument("--out", "--html", default=None, dest="out",
+                   help="export/report: output path")
+    p.add_argument("--open", action="store_true",
+                   help="report: open the HTML in a browser")
+    p.add_argument("--json", action="store_true",
+                   help="summarize: machine-readable report")
+    p.set_defaults(func=_cmd_trace)
 
     args = parser.parse_args(argv)
     try:

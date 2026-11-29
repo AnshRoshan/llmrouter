@@ -138,6 +138,14 @@ from .signals import (
 )
 from .store import FileStateStore, restore_snapshot, take_snapshot
 from .trace import TRACE_FORMAT, TraceSink
+from .traceview import (
+    export_csv,
+    iter_events,
+    metrics_text,
+    render_live_html,
+    render_report_html,
+    summarize,
+)
 from .types import (
     Candidate,
     Constraints,
@@ -262,6 +270,12 @@ __all__ = [
     # trace
     "TRACE_FORMAT",
     "TraceSink",
+    "summarize",
+    "export_csv",
+    "iter_events",
+    "metrics_text",
+    "render_live_html",
+    "render_report_html",
     # local / self-hosted
     "OLLAMA_DEFAULT_URL",
     "gpu_price_card",
