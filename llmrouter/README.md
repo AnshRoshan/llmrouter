@@ -283,7 +283,7 @@ decision = router.decide(RoutingRequest(
 decision.model_id, decision.backend_id, decision.ttl_by_segment
 ```
 
-## The learning layer: `explain` / `calibrate` / `eval` / `train` / `serve`
+## The CLI: `explain` / `calibrate` / `eval` / `train` / `serve` / `trace`
 
 A router you cannot interrogate is a router you cannot trust. The CLI runs the
 pure decision layer — no keys, no network:

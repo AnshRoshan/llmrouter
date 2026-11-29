@@ -1,18 +1,20 @@
 """Command-line surface: the learning layer's minimum viable loop.
 
-Five commands, all running the PURE decision layer (no network, no keys):
+Six commands; the first five run the PURE decision layer (no network, no keys):
 
   explain     route one prompt and print the full auditable decision
   calibrate   sweep the quality floor to hit a target strong-model share
               (the RouteLLM calibrate_threshold pattern, per-workload)
   eval        run a labeled case file, report quality/cost/mix/latency,
               and — with --ci — exit non-zero when quality drops below
-              the floor (the pre-merge gate)
+              the floor (the pre-merge gate); --baseline adds the drift gate
   train       fit logistic quality heads from feedback JSONL and write a
               checkpoint the engines load (the offline half of the loop)
   serve       expose the same decision over HTTP for LiteLLM/Bifrost/custom
               gateways (POST /decide -> Decision JSON; the serve module owns
               this one)
+  trace       inspect a JSONL flight-recorder file: summarize / tail / show /
+              export (CSV) / report (self-contained HTML) — see traceview.py
 
 Case file format: one JSON object per line. Shorthand is `{"text": "..."}`;
 full form is `{"messages": [...], "workload": "chat", "session_id": "s1",
