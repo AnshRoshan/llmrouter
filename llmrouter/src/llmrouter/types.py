@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping, Sequence
 
+from .canonical_identity import (CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig,
+                                 canonical_digest, canonical_encode)
+
 
 # --------------------------------------------------------------------------- #
 # Workload classes (Axis 1)
@@ -153,6 +156,38 @@ class RoutingRequest:
     expected_generation_s: float | None = None
 
     client_id: str | None = None
+    identity: IdentityConfig = DEFAULT_IDENTITY
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.identity, IdentityConfig):
+            raise ValueError("request identity must be operator IdentityConfig")
+        if self.identity.scheme == CANONICAL_V2:
+            # Reject unsupported nested material before a session/registry can
+            # mutate (including explicit IDs, which don't need a context hash).
+            if any(value is not None and type(value) is not str
+                   for value in (self.client_id, self.agent_profile, self.session_id)):
+                raise ValueError("canonical identity IDs must be strings")
+            if any(type(m.role) is not str or type(m.content) not in (str, list, tuple)
+                   for m in self.messages):
+                raise ValueError("canonical identity messages require JSON content")
+            if any(type(block) not in (dict, str)
+                   for m in self.messages if type(m.content) in (list, tuple)
+                   for block in m.content):
+                raise ValueError("canonical identity content blocks require JSON objects or strings")
+            if any(type(tool) is not dict for tool in self.tools):
+                raise ValueError("canonical identity tools require JSON objects")
+            canonical_encode([self.session_id, self.client_id, self.agent_profile,
+                              [[m.role, m.content] for m in self.messages], self.tools])
+            # Validate the actual digest frames as well: extra domain layers
+            # can exceed bounds even if raw structured material fits.
+            self.sticky_key()
+            self.prompt_fingerprint()
+            self.invalidators_fingerprint()
+
+    def _canonical_application(self) -> list[Any]:
+        return [self.identity.namespace, self.agent_profile,
+                [[m.role, m.content] for m in self.messages if m.role in ("system", "developer")],
+                self.tools]
 
     # ---- derived helpers ------------------------------------------------- #
     @property
@@ -192,6 +227,8 @@ class RoutingRequest:
         *application*" — production traffic comes from a handful of distinct
         system prompts.
         """
+        if self.identity.scheme == CANONICAL_V2:
+            return "pf2:" + canonical_digest("prompt", self._canonical_application())
         tool_schemas = json.dumps(
             [dict(t) for t in self.tools], sort_keys=True, separators=(",", ":")
         )
@@ -208,6 +245,9 @@ class RoutingRequest:
         pinned session whose fingerprint drifts must therefore be scored as if
         cold, not rewarded for a cache that no longer exists.
         """
+        if self.identity.scheme == CANONICAL_V2:
+            return "iv2:" + canonical_digest("invalidators", [
+                self._canonical_application(), self.has_images()])
         tool_schemas = json.dumps(
             [dict(t) for t in self.tools], sort_keys=True, separators=(",", ":")
         )
@@ -226,6 +266,12 @@ class RoutingRequest:
         """
         if self.session_id:
             return f"sid:{self.session_id}"
+        if self.identity.scheme == CANONICAL_V2:
+            application = self._canonical_application()
+            first_content = next((m.content for m in self.messages if m.role == "user"), "")
+            if first_content:
+                return "ctx2:" + canonical_digest("context", [application, self.client_id, first_content])
+            return "fp2:" + canonical_digest("fallback", [application, self.client_id])
         first = self.first_user_text()
         if first:
             h = hashlib.blake2b(first.encode("utf-8"), digest_size=16).hexdigest()
@@ -262,10 +308,17 @@ class RoutingRequest:
         }
 
     @classmethod
-    def from_payload(cls, obj: Mapping[str, Any]) -> "RoutingRequest":
+    def from_payload(cls, obj: Mapping[str, Any], *,
+                     identity: IdentityConfig = DEFAULT_IDENTITY) -> "RoutingRequest":
         raw_messages = obj.get("messages") or []
         if not isinstance(raw_messages, Sequence) or not raw_messages:
             raise ValueError("payload needs a non-empty 'messages' array")
+        if identity.scheme == CANONICAL_V2:
+            if any(type(m) is not dict
+                   or ("role" in m and type(m["role"]) is not str)
+                   or ("content" in m and type(m["content"]) not in (str, list, tuple))
+                   for m in raw_messages):
+                raise ValueError("canonical identity messages require JSON roles and content")
         messages = tuple(
             Message(str(m.get("role", "user")), m.get("content", ""))
             for m in raw_messages
@@ -303,6 +356,7 @@ class RoutingRequest:
             expected_gap_s=obj.get("expected_gap_s"),
             expected_generation_s=obj.get("expected_generation_s"),
             client_id=obj.get("client_id"),
+            identity=identity,
         )
 
 
@@ -347,6 +401,8 @@ class Decision:
     cost_usd: float = 0.0
     latency_ms: float = 0.0
     error: str | None = None
+    # Local provenance only; never accepted from or sent on the wire.
+    identity: IdentityConfig = field(default=DEFAULT_IDENTITY, repr=False, compare=False)
 
     def explain(self) -> str:
         head = (

@@ -41,6 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
 
 from .adapters import Usage
+from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig
 
 from . import __version__
 from .learning import QualityModel
@@ -217,7 +218,9 @@ def _parse_request(payload: Mapping[str, Any], router: Router) -> tuple[RoutingR
         if constraints.get("require_tools") is not None and not isinstance(
                 constraints["require_tools"], bool):
             raise ValueError("constraints.require_tools must be boolean")
-    req = RoutingRequest.from_payload(payload)
+    # Request construction validates canonical digest frames before any
+    # batch row mutates. The operator config never comes from payload fields.
+    req = RoutingRequest.from_payload(payload, identity=router.identity)
     router.engine.validate_allowed_pairs(req)
     return (req, _parse_usage(payload.get("observed_usage")),
             _parse_request_id(payload.get("request_id")))
@@ -369,7 +372,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(raw) != length:
             return self._send(400, {"error": "incomplete request body"})
-        strict_v2 = path in STRICT_V2_PATHS
+        strict_v2 = (path in STRICT_V2_PATHS or
+                     (path == "/decide" and self.server.router.identity.scheme == CANONICAL_V2))
         try:
             text = raw.decode("utf-8-sig")
             if strict_v2:
@@ -533,12 +537,14 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             req, usage, request_id = _parse_request(payload, self.server.router)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            return self._send(400, {"error": str(exc)})
+            return self._send(400, {"error": ("invalid request"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         try:
             with self.server.lock:
                 decision = self._apply(req, usage, request_id)
         except RuntimeError as exc:  # every candidate filtered out
-            return self._send(422, {"error": str(exc)})
+            return self._send(422, {"error": ("unroutable"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         headers = {CAPABILITY_HEADER: ",".join(self.server.capabilities)}
         if request_id is not None:
             headers["X-Request-Id"] = request_id
@@ -553,14 +559,16 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             prepared = [_parse_request(item, self.server.router) for item in requests]
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            return self._send(400, {"error": str(exc)})
+            return self._send(400, {"error": ("invalid request"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         try:
             with self.server.lock:
                 decisions = [self._apply(*row) for row in prepared]
         except RuntimeError as exc:
             # No partial response; accepted prefix operations may already
             # have updated state. A batch is not a transaction.
-            return self._send(422, {"error": str(exc)})
+            return self._send(422, {"error": ("unroutable"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         return self._send(200, {"decisions": decisions},
                           extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
 
@@ -581,7 +589,9 @@ class _Sidecar(ThreadingHTTPServer):
         self.token = token
         self.verbose = verbose
         self.outcome_ledger = outcome_ledger
-        self.capabilities = CAPABILITIES + (("outcomes_v2", "outcomes_final_v2") if outcome_ledger is not None else ())
+        self.capabilities = (CAPABILITIES
+            + (("outcomes_v2", "outcomes_final_v2") if outcome_ledger is not None else ())
+            + (("canonical_identity_v2",) if router.identity.scheme == CANONICAL_V2 else ()))
         # SessionStore and BackendHealth are plain dicts — one lock keeps the
         # decide+learn critical section honest under ThreadingHTTPServer.
         self.lock = threading.Lock()
@@ -622,7 +632,8 @@ def build_router(quality_model_path: str | None = None,
                  trace_max_files: int = DEFAULT_MAX_FILES,
                  trace_sample_rate: int = 1,
                  trace_redact: bool = False,
-                 fleet_config_path: str | None = None) -> Router:
+                 fleet_config_path: str | None = None,
+                 identity: IdentityConfig = DEFAULT_IDENTITY) -> Router:
     """Build an optional operator fleet, otherwise the bundled decision defaults."""
     quality_model = (QualityModel.load(quality_model_path)
                      if quality_model_path else None)
@@ -642,9 +653,9 @@ def build_router(quality_model_path: str | None = None,
         prices, backends = load_fleet(fleet_config_path)
         return Router(prices=prices, backends=backends,
                       quality_model=quality_model, state_store=state_store,
-                      trace=trace)
+                      trace=trace, identity=identity)
     return Router.pure(quality_model=quality_model, state_store=state_store,
-                       trace=trace)
+                       trace=trace, identity=identity)
 
 
 #: Interfaces that are safe without a token (local-only). Bifrost's
@@ -685,6 +696,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         trace_sample_rate=args.trace_sample,
         trace_redact=args.trace_redact,
         fleet_config_path=getattr(args, "fleet_config", None),
+        identity=IdentityConfig(getattr(args, "identity_scheme", "legacy-v1"),
+                                getattr(args, "identity_namespace", None)),
     )
     outcome_ledger = (OutcomeLedger(
         ttl_s=args.outcomes_ttl_s, max_decisions=args.outcomes_max_decisions,
@@ -723,6 +736,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quality-model", default=None)
     parser.add_argument("--fleet-config", default=None, metavar="FILE",
                         help="explicit operator fleet JSON (no bundled defaults)")
+    parser.add_argument("--identity-scheme", choices=("legacy-v1", "canonical-v2"),
+                        default="legacy-v1")
+    parser.add_argument("--identity-namespace", default=None,
+                        help="trusted operator namespace for canonical-v2")
     parser.add_argument("--state", default=None)
     parser.add_argument("--trace", default=None,
                         help="append every decision/usage/feedback event to "

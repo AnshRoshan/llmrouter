@@ -39,6 +39,7 @@ from .delegation import (
     infer_phase,
 )
 from .backends import BackendRegistry, BackendSpec
+from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig
 from .economics import emit_breakpoints
 from .learning import QualityModel
 from .policy import PolicyEngine, RouterConfig
@@ -120,7 +121,13 @@ class Router:
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
         trace: TraceSink | None = None,
+        identity: IdentityConfig = DEFAULT_IDENTITY,
     ) -> None:
+        if not isinstance(identity, IdentityConfig):
+            raise ValueError("router identity must be operator IdentityConfig")
+        if identity.scheme == CANONICAL_V2 and sessions is not None:
+            raise ValueError("canonical-v2 requires a new engine-owned session store")
+        self.identity = identity
         self.prices = prices
         self.backends = backends
         self.resolver = resolver if resolver is not None else WorkloadResolver()
@@ -153,6 +160,7 @@ class Router:
             prices, self.backends, self.resolver, self.config,
             pairs=self.pairs, lead_model=self.lead_model,
             quality_model=quality_model,
+            identity=identity,
         )
         self._cost_usd = 0.0
         # Keep availability/coverage process-local. A restored legacy counter
@@ -219,6 +227,7 @@ class Router:
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
         trace: TraceSink | None = None,
+        identity: IdentityConfig = DEFAULT_IDENTITY,
     ) -> "Router":
         """Decision-only router over the bundled defaults: no keys, no network.
 
@@ -252,6 +261,7 @@ class Router:
             quality_model=quality_model,
             state_store=state_store,
             trace=trace,
+            identity=identity,
         )
 
     @classmethod
@@ -276,6 +286,7 @@ class Router:
         quality_model: QualityModel | None = None,
         state_store: FileStateStore | None = None,
         trace: TraceSink | None = None,
+        identity: IdentityConfig = DEFAULT_IDENTITY,
     ) -> "Router":
         """Sensible starting point: the bundled price cards plus one backend per
         provider you supplied a key for. The 2026 cache-economics providers are
@@ -316,6 +327,7 @@ class Router:
             quality_model=quality_model,
             state_store=state_store,
             trace=trace,
+            identity=identity,
         )
         router._keys = {"anthropic": anthropic_key, "openai": openai_key,
                         "deepseek": deepseek_key, "gemini": gemini_key,
@@ -486,6 +498,8 @@ class Router:
         behaviour, or to drive your own HTTP client. A lookup touches session
         activity but does not record a logical turn.
         """
+        if req.identity != self.identity:
+            raise ValueError("request identity does not match configured router")
         session = self.sessions.touch(req.sticky_key())
         decision = self.engine_decide(req, session, at_utc=at_utc)
         self._last_decision = decision
@@ -802,6 +816,7 @@ class Router:
             tags=frozenset(tags),
             tools=tuple(kw.pop("tools", ()) or ()),
             retrieved=tuple(kw.pop("retrieved", ()) or ()),
+            identity=self.identity,
             **kw,
         )
 
@@ -1006,6 +1021,8 @@ class Router:
         `acomplete()` execution layer: decide with us, execute wherever, report
         the counters back on the next turn.
         """
+        if req.identity != self.identity:
+            raise ValueError("request identity does not match configured router")
         session = self.sessions.peek(req.sticky_key())
         if session is None:
             # Unattributable reports are diagnostic coverage only, never
@@ -1100,6 +1117,13 @@ class Router:
         the session is created but no provider counters exist yet, so tracing
         a zero-token usage row would be noise, not signal.
         """
+        if (req.identity != self.identity
+                or getattr(decision, "identity", DEFAULT_IDENTITY) != self.identity):
+            raise ValueError("request/decision identity does not match configured router")
+        if (self.identity.scheme == CANONICAL_V2
+                and (decision.session_key != req.sticky_key()
+                     or decision.sticky_key != decision.session_key)):
+            raise ValueError("decision session identity does not match request")
         session = self.sessions.touch(decision.session_key)
         if session is None:
             session = SessionPolicy(

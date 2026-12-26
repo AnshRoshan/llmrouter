@@ -24,6 +24,7 @@ from typing import Any, Mapping, Sequence
 from . import economics
 from .affinity import SessionPolicy, affinity_prior, pick_backend, rendezvous_pick
 from .backends import BackendRegistry, BackendSpec
+from .canonical_identity import DEFAULT_IDENTITY, IdentityConfig
 from .learning import QualityModel, extract_features
 from .pricing import PriceCard, PriceRegistry
 from .signals import GAP_PRIOR, TURNS_PRIOR, WorkloadResolver
@@ -223,8 +224,10 @@ class PolicyEngine:
         pairs: Any = None,
         lead_model: str | None = None,
         quality_model: QualityModel | None = None,
+        identity: IdentityConfig = DEFAULT_IDENTITY,
     ) -> None:
         self.prices = prices
+        self.identity = identity
         self.backends = backends
         self.resolver = resolver
         self.config = config if config is not None else RouterConfig()
@@ -325,6 +328,8 @@ class PolicyEngine:
         at_utc: datetime | None = None,
         *, stateless: bool = False,
     ) -> Decision:
+        if req.identity != self.identity:
+            raise ValueError("request identity does not match configured engine")
         self.validate_allowed_pairs(req)
         if req.constraints.allowed_pairs is not None and not req.constraints.allowed_pairs:
             raise RuntimeError("allowed_pairs explicitly empty; no eligible routes")
@@ -581,7 +586,7 @@ class PolicyEngine:
                     sticky_key,
                     [b.backend_id for b in self.backends.available_for(session.pinned_model, now)
                      if req.constraints.allows_pair(session.pinned_model, b.backend_id)],
-                    current=session.pinned_backend,
+                    current=session.pinned_backend, identity=self.identity,
                 )
                 stay = next((s for s in stay_options if s.backend.backend_id == stay_id),
                             stay_options[0] if stay_options else None)
@@ -623,7 +628,7 @@ class PolicyEngine:
                     [b.backend_id for b in
                      self.backends.available_for(chosen_model, now)
                      if req.constraints.allows_pair(chosen_model, b.backend_id)],
-                    current=session.pinned_backend,
+                    current=session.pinned_backend, identity=self.identity,
                 ) or chosen_backend
 
         # ---- 6. Resolve the final eligible pair ----------------------- #
@@ -675,6 +680,7 @@ class PolicyEngine:
             ttl_by_segment=ttl_by_segment,
             candidates=ordered,
             reasons=tuple(reasons),
+            identity=self.identity,
         )
 
     # ------------------------------------------------------------------ #

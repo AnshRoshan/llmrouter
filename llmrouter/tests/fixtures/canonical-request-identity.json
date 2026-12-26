@@ -1,0 +1,889 @@
+{
+  "rows": [
+    {
+      "name": "context",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:68335eb08ba7203b99f82d1696273d95",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:50db4e99cc170843e1fd1c7fda63a57d"
+      }
+    },
+    {
+      "name": "continuation",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "okay"
+          },
+          {
+            "role": "user",
+            "content": "next turn"
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:68335eb08ba7203b99f82d1696273d95",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:50db4e99cc170843e1fd1c7fda63a57d"
+      }
+    },
+    {
+      "name": "explicit",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        },
+        "session_id": "opaque-tenant/session-😀"
+      },
+      "expected": {
+        "sticky_key": "sid:opaque-tenant/session-😀",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:50db4e99cc170843e1fd1c7fda63a57d"
+      }
+    },
+    {
+      "name": "explicit-invalidated",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "changed"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        },
+        "session_id": "opaque-tenant/session-😀"
+      },
+      "expected": {
+        "sticky_key": "sid:opaque-tenant/session-😀",
+        "prompt_fingerprint": "pf2:83396c4ad6ced4214298e03765d58810",
+        "invalidators_hash": "iv2:817a21dc5a51b8e5086e86f30cf54552"
+      }
+    },
+    {
+      "name": "client-boundary",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "other-client",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:20ae4ea6a3fa2773553c49612f1b1b9f",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:50db4e99cc170843e1fd1c7fda63a57d"
+      }
+    },
+    {
+      "name": "trusted-namespace-boundary",
+      "namespace": "test-tenant/β-other",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:53b4309dc6659fb556708af1942ebff6",
+        "prompt_fingerprint": "pf2:f7c53273611d092b33c77bbda08f4db4",
+        "invalidators_hash": "iv2:c26a22382d72eac550e4116c3f5b719f"
+      }
+    },
+    {
+      "name": "fallback",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "fp2:6a2c3a69d03df385dae73500269192a6",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:594a48be82adecd736bca1f7012c964f"
+      }
+    },
+    {
+      "name": "nontext-change",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/other"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:9aa1dfe2eb467d4f6f47064cbdb513c6",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:50db4e99cc170843e1fd1c7fda63a57d"
+      }
+    },
+    {
+      "name": "image-presence-change",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "developer",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:35833be56aadeb48ff027e7cd5f36c63",
+        "prompt_fingerprint": "pf2:0c7fec770a15b8be528414a4b68548cd",
+        "invalidators_hash": "iv2:594a48be82adecd736bca1f7012c964f"
+      }
+    },
+    {
+      "name": "control-role-change",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        }
+      },
+      "expected": {
+        "sticky_key": "ctx2:a397695bbc3590300d4f807567b06b2d",
+        "prompt_fingerprint": "pf2:b3b4eb39d44fce0ad89755d91e7639f8",
+        "invalidators_hash": "iv2:f5c8ac0d184d2ed3538c17929409d44a"
+      }
+    },
+    {
+      "name": "explicit-control-role-change",
+      "namespace": "test-tenant/β",
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "Use tools responsibly"
+              }
+            ]
+          },
+          {
+            "role": "system",
+            "content": "应用\u0000😀"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hello"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "https://example.invalid/é"
+                }
+              },
+              {
+                "type": "tool_result",
+                "content": [
+                  {
+                    "2": 2,
+                    "10": 10,
+                    "ok": true
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "required": [
+                "q"
+              ],
+              "properties": {
+                "q": {
+                  "type": "string",
+                  "default": "é"
+                },
+                "2": {
+                  "default": 1.0
+                },
+                "10": {
+                  "default": -0.0
+                }
+              }
+            }
+          }
+        ],
+        "client_id": "client-😀",
+        "agent_profile": "demo",
+        "workload": "chat",
+        "constraints": {
+          "allowed_models": [
+            "gpt-frontier-class"
+          ]
+        },
+        "session_id": "opaque-tenant/session-😀"
+      },
+      "expected": {
+        "sticky_key": "sid:opaque-tenant/session-😀",
+        "prompt_fingerprint": "pf2:b3b4eb39d44fce0ad89755d91e7639f8",
+        "invalidators_hash": "iv2:f5c8ac0d184d2ed3538c17929409d44a"
+      }
+    }
+  ],
+  "rendezvous": {
+    "namespace": "test-tenant/β",
+    "key": "ctx2:68335eb08ba7203b99f82d1696273d95",
+    "nodes": [
+      "node-a",
+      "node-β",
+      "node-😀"
+    ],
+    "rank": [
+      "node-a",
+      "node-😀",
+      "node-β"
+    ]
+  }
+}

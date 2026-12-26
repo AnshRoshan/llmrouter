@@ -7,18 +7,21 @@
 import { nowMonotonic } from "./clock.js";
 import { WorkloadClass } from "./types.js";
 import { hash8Big } from "./hash.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, canonicalDigest } from "./canonical_identity.js";
 export const DEFAULT_IDLE_TTL_S = 3600.0;
 /** Deterministic, orderable rendezvous score for (key, node). */
-function hrw(key, node) {
+function hrw(key, node, identity = DEFAULT_IDENTITY) {
+    if (identity.scheme === CANONICAL_V2)
+        return BigInt("0x" + canonicalDigest("rendezvous", [identity.namespace, key, node]));
     return hash8Big(key + "\x00" + node);
 }
-export function rendezvousPick(key, nodes) {
+export function rendezvousPick(key, nodes, identity = DEFAULT_IDENTITY) {
     if (nodes.length === 0)
         return null;
     let best = nodes[0];
-    let bestScore = hrw(key, nodes[0]);
+    let bestScore = hrw(key, nodes[0], identity);
     for (const n of nodes.slice(1)) {
-        const s = hrw(key, n);
+        const s = hrw(key, n, identity);
         if (s > bestScore) {
             best = n;
             bestScore = s;
@@ -26,7 +29,11 @@ export function rendezvousPick(key, nodes) {
     }
     return best;
 }
-export function rendezvousRank(key, nodes) {
+export function rendezvousRank(key, nodes, identity = DEFAULT_IDENTITY) {
+    if (identity.scheme === CANONICAL_V2) {
+        return [...nodes].map(node => ({ node, score: hrw(key, node, identity) }))
+            .sort((a, b) => a.score === b.score ? 0 : a.score < b.score ? 1 : -1).map(v => v.node);
+    }
     return [...nodes].sort((a, b) => (hrw(key, a) < hrw(key, b) ? 1 : -1));
 }
 /** Mutable per-session routing state. */
@@ -203,10 +210,10 @@ export function affinityPrior(workload, gapS, ttlS = 300.0) {
     return 0.95 - 0.5 * (gapS / ttlS);
 }
 /** Affinity-first backend selection with deterministic overflow. */
-export function pickBackend(key, healthy, current = null) {
+export function pickBackend(key, healthy, current = null, identity = DEFAULT_IDENTITY) {
     if (healthy.length === 0)
         return null;
     if (current !== null && healthy.includes(current))
         return current;
-    return rendezvousPick(key, healthy);
+    return rendezvousPick(key, healthy, identity);
 }

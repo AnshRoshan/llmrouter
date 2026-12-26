@@ -12,6 +12,7 @@
  */
 import { nowMonotonic } from "./clock.js";
 import { affinityPrior, pickBackend, SessionPolicy, SessionStore, } from "./affinity.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig } from "./canonical_identity.js";
 import { chooseTtlBySegment, evaluateSwitch, prefixCost, } from "./economics.js";
 import { extractFeatures } from "./learning.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
@@ -159,14 +160,19 @@ export class PolicyEngine {
     /** Total decisions made since construction — the /metrics decisions counter
      *  (Python's Router tracks the same counter on its side of the facade). */
     decisionCount = 0;
+    identity;
     /** Offline-trained quality heads (optional). When set, the quality term is
      *  prior + shrunk learned delta, identical to the Python engine. */
     qualityModel = null;
-    constructor(prices, backends, resolver = new WorkloadResolver(), config = DEFAULT_CONFIG, sessions = null, qualityModel = null) {
+    constructor(prices, backends, resolver = new WorkloadResolver(), config = DEFAULT_CONFIG, sessions = null, qualityModel = null, identity = DEFAULT_IDENTITY) {
         this.prices = prices;
         this.backends = backends;
         this.resolver = resolver;
         this.config = config;
+        this.identity = identityConfig(identity.scheme, identity.namespace);
+        if (this.identity.scheme === CANONICAL_V2 && sessions !== null) {
+            throw new Error("canonical-v2 requires a new engine-owned session store");
+        }
         this.sessions = sessions ?? new SessionStore();
         this.qualityModel = qualityModel;
     }
@@ -223,6 +229,7 @@ export class PolicyEngine {
     // the decision
     // ------------------------------------------------------------------ //
     decide(req, now = nowMonotonic(), atUtc = null, useSession = true) {
+        this.validateIdentity(req);
         this.validateAllowedPairs(req);
         if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
             throw new Error("allowed_pairs explicitly empty; no eligible routes");
@@ -409,7 +416,7 @@ export class PolicyEngine {
                 const stayId = pickBackend(stickyKey, this.backends
                     .availableFor(session.pinnedModel, now)
                     .filter(b => req.allowsPair(session.pinnedModel, b.backendId))
-                    .map(b => b.backendId), session.pinnedBackend);
+                    .map(b => b.backendId), session.pinnedBackend, this.identity);
                 const stay = stayOptions.find(s => s.backendId === stayId) ?? stayOptions[0];
                 if (!stay) {
                     switched = true;
@@ -443,7 +450,7 @@ export class PolicyEngine {
                     .filter((b) => req.allowsPair(chosenModel, b.backendId))
                     .map((b) => b.backendId);
                 chosenBackend =
-                    pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
+                    pickBackend(stickyKey, healthyIds, session.pinnedBackend, this.identity) ??
                         chosenBackend;
             }
         }
@@ -471,7 +478,7 @@ export class PolicyEngine {
         if (sem.supportsMixedTtl && [...ttlBySegment.values()].includes("1h")) {
             reasons.push("mixed TTL: " + [...ttlBySegment.entries()].map(([k, v]) => k + "=" + v).join(", "));
         }
-        return new Decision(final.modelId, final.backendId, workload, signal.source, signal.confidence, stickyKey, stickyKey, req.isFirstTurn, session !== null, switched, stranded, ttlBySegment, ordered, reasons);
+        return new Decision(final.modelId, final.backendId, workload, signal.source, signal.confidence, stickyKey, stickyKey, req.isFirstTurn, session !== null, switched, stranded, ttlBySegment, ordered, reasons, this.identity);
     }
     /**
      * Execution-layer hook: create or re-pin the session after a call completes,
@@ -482,6 +489,15 @@ export class PolicyEngine {
      * Pass the provider's usage counters when you have them.
      */
     recordDecision(req, d, usage, now = nowMonotonic()) {
+        this.validateIdentity(req);
+        const decisionIdentity = d.identity ?? DEFAULT_IDENTITY;
+        if (decisionIdentity.scheme !== this.identity.scheme || decisionIdentity.namespace !== this.identity.namespace) {
+            throw new Error("request/decision identity does not match configured engine");
+        }
+        if (this.identity.scheme === CANONICAL_V2 &&
+            (d.stickyKey !== req.stickyKey() || d.sessionKey !== d.stickyKey)) {
+            throw new Error("decision session identity does not match request");
+        }
         let session = this.sessions.touch(d.stickyKey, now);
         if (!session) {
             session = new SessionPolicy(d.stickyKey, d.workload, d.workloadSource, d.workloadConfidence, d.modelId, d.backendId, now);
@@ -506,6 +522,11 @@ export class PolicyEngine {
         return session;
     }
     // ------------------------------------------------------------------ //
+    validateIdentity(req) {
+        if (req.identity.scheme !== this.identity.scheme || req.identity.namespace !== this.identity.namespace) {
+            throw new Error("request identity does not match configured engine");
+        }
+    }
     /** Reject unknown exact mappings before any sidecar feedback or scoring. */
     validateAllowedPairs(req) {
         const pairs = req.constraints.allowedPairs;

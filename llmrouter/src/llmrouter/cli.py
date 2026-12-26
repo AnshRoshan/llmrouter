@@ -874,6 +874,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="require Authorization: Bearer <token>")
     p.add_argument("--quality-model", default=None,
                    help="score with trained quality heads from a checkpoint")
+    p.add_argument("--identity-scheme", choices=("legacy-v1", "canonical-v2"),
+                   default="legacy-v1")
+    p.add_argument("--identity-namespace", default=None,
+                   help="trusted operator namespace for canonical-v2")
     p.add_argument("--fleet-config", default=None, metavar="FILE",
                    help="explicit operator fleet JSON (no bundled defaults)")
     p.add_argument("--state", default=None,
