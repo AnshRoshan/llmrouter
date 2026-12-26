@@ -436,9 +436,6 @@ export class PolicyEngine {
             // A cap nothing meets is a preference, not an outage: cheapest wins.
             scored.push(...overBudget);
             budgetFallback = true;
-            const cheapest = scored.reduce((a, b) => a.candidate.costUsd <= b.candidate.costUsd ? a : b);
-            reasons.push(`budget cap $${cap.toFixed(4)} excludes every candidate; ` +
-                `chose the cheapest (${cheapest.candidate.modelId})`);
         }
         if (scored.length === 0) {
             throw new Error(`every candidate was filtered out for workload=${workload}; ` +
@@ -446,7 +443,9 @@ export class PolicyEngine {
                 "and backend health");
         }
         if (budgetFallback) {
-            scored.sort((a, b) => a.candidate.costUsd - b.candidate.costUsd);
+            // A warm pin may break an exact price tie, never the per-turn cost ranking.
+            const notPinned = (s) => Number(s.candidate.modelId !== pinnedModel || s.backendId !== pinnedBackend);
+            scored.sort((a, b) => (a.candidate.costUsd - b.candidate.costUsd) || (notPinned(a) - notPinned(b)));
         }
         else {
             scored.sort((a, b) => b.candidate.score - a.candidate.score);
@@ -457,7 +456,17 @@ export class PolicyEngine {
         let stranded = false;
         let chosenModel = best.candidate.modelId;
         let chosenBackend = best.candidate.backendId;
-        if (session) {
+        if (budgetFallback) {
+            reasons.push(`budget cap $${cap.toFixed(4)} excludes every candidate; ` +
+                `chose the cheapest (${chosenModel}@${chosenBackend})`);
+            if (session && (chosenModel !== pinnedModel || chosenBackend !== pinnedBackend)) {
+                // Re-pin on record. A backend-only move need not lock the model.
+                switched = true;
+                if (chosenModel !== pinnedModel)
+                    session.switchedAt = now;
+            }
+        }
+        else if (session) {
             const pinnedAvailable = req.constraints.allowedPairs !== undefined
                 ? scored.some((s) => s.candidate.modelId === session.pinnedModel)
                 : available(session.pinnedModel).length > 0;

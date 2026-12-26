@@ -601,11 +601,6 @@ class PolicyEngine:
             # there is no honest way to serve the request.)
             scored = over_budget
             budget_fallback = True
-            cheapest = min(scored, key=lambda s: s.candidate.cost_usd)
-            reasons.append(
-                f"budget cap ${req.constraints.max_cost_usd:.4f} excludes every "
-                f"candidate; chose the cheapest ({cheapest.candidate.model_id})"
-            )
 
         if not scored:
             raise RuntimeError(
@@ -615,8 +610,12 @@ class PolicyEngine:
             )
 
         if budget_fallback:
-            # Honor the cap's intent: order by cost, so best = cheapest.
-            scored.sort(key=lambda s: s.candidate.cost_usd)
+            # The cost cap is per turn. A warm pin may break an exact price
+            # tie, but must never override the least expensive eligible pair.
+            scored.sort(key=lambda s: (
+                s.candidate.cost_usd,
+                (s.candidate.model_id, s.candidate.backend_id) != (pinned_model, pinned_backend),
+            ))
         else:
             scored.sort(key=lambda s: s.candidate.score, reverse=True)
         best = scored[0]
@@ -627,7 +626,18 @@ class PolicyEngine:
         chosen_model = best.candidate.model_id
         chosen_backend = best.candidate.backend_id
 
-        if session is not None:
+        if budget_fallback:
+            reasons.append(
+                f"budget cap ${req.constraints.max_cost_usd:.4f} excludes every "
+                f"candidate; chose the cheapest ({chosen_model}@{chosen_backend})"
+            )
+            if session is not None and (chosen_model, chosen_backend) != (pinned_model, pinned_backend):
+                # Re-pin on record, as for a forced failover. A backend-only
+                # move is not a model migration and need not lock the model.
+                switched = True
+                if chosen_model != pinned_model:
+                    session.switched_at = now
+        elif session is not None:
             # Distinguish a COST-DRIVEN migration from a FORCED failover. The
             # no-oscillation lock exists to stop cost-driven ping-pong; it must
             # never block a failover away from a backend that is actually down,
