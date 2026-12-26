@@ -16,8 +16,13 @@ gateway flow is deliberately provider/gateway agnostic:
    (including failures and fallbacks), referencing the original request ID
    and the router-issued decision ID. Retries of the same report must retain
    the same event and attempt IDs and identical normalized content.
-4. Process only a fresh receipt. Replayed receipts are acknowledged but not
-   forwarded a second time.
+4. Process only a fresh attempt receipt. Replayed receipts are acknowledged
+   but not forwarded a second time for per-attempt accounting.
+5. Once the trusted gateway knows the final delivered result, finalize the
+   request. For success, name the already accepted successful attempt that
+   actually supplied the result. A failed or cancelled delivery has no
+   winner. A fresh final receipt is the prerequisite for any future guarded
+   session-affinity update; it is not itself a learning update.
 
 Python:
 
@@ -52,6 +57,53 @@ fields and `replayed` / `should_forward` booleans. The Python receipt's
 `to_payload()` and Node's `feedbackReceiptPayload()` produce
 `{"replayed": false}` or `{"replayed": true}` for a future HTTP adapter.
 
+## Authoritative final-served selection
+
+Two upstream attempts may both report success, for instance with hedged
+requests, but only one may actually serve the request. The opt-in library
+operation `finalize` accepts a trusted gateway's final-result selection, not
+a prediction derived from the attempt records:
+
+```python
+final_receipt = ledger.finalize("trusted-scope", {
+    "request_id": "gw-001",
+    "decision_id": decision.decision_id,
+    "final_event_id": "final-001",
+    "outcome": "succeeded",
+    "served_attempt_id": "attempt-2",
+})
+assert final_receipt.should_forward
+assert final_receipt.served_attempt.actual == fallback
+```
+
+The npm API has the same `ledger.finalize(scope, payload)` call and exports
+`normalizeFinalOutcome` and `finalReceiptPayload`. Required final fields:
+`request_id`, `decision_id`, `final_event_id`, `outcome`
+(`succeeded`, `failed`, or `cancelled`). The `served_attempt_id` must
+be present for success and reference a previously accepted successful
+attempt under this exact decision; omit it for failed/cancelled delivery.
+A final event accepts no new actual route, usage, error, response or prompt
+fields. A successful `FinalReceipt.served_attempt` carries the immutable
+attempt's recorded actual model/backend and optional provider usage. It is
+absent (Node) or `None` (Python) for no-winner delivery.
+
+The final report has a separate ID namespace from attempt events. Identical
+normalized replay returns `{"replayed": true}` and does not forward; the
+same final-event ID with different content or on a different decision in
+the authenticated scope conflicts. A different final event on an already
+finalized scoped request also conflicts, including when a gateway issued
+another decision for that request. If the winning attempt report has not
+arrived yet, finalization is rejected without reserving its ID; retry the
+same report once that successful attempt is accepted. A failed/cancelled
+attempt cannot serve a success. Late approved attempt reports remain
+accepted for per-attempt accounting and cannot change the final result.
+
+The gateway must not claim `succeeded` merely because an upstream attempt
+returned successfully: the claim is about delivery. This module validates
+correlation and eligibility, not the real-world delivery fact. No final
+HTTP route is enabled by this library, and no session, quality, health or
+billing update is performed automatically.
+
 ## Normalized terminal event
 
 - Required: `request_id`, `decision_id`, `event_id`, `attempt_id`,
@@ -66,7 +118,7 @@ fields and `replayed` / `should_forward` booleans. The Python receipt's
   `cache_write_1h_tokens` is an optional subset of writes. Neither is an
   additional billing bucket. The counters and their total must fit JSON's
   safe integer range. Latency must be finite and nonnegative.
-- Scope, request, decision, event and attempt identifiers are opaque URL-safe
+- Scope, request, decision, attempt, event and final-event identifiers are opaque URL-safe
   ASCII IDs (letters, digits, period, underscore, colon, hyphen; 1–128
   characters). Model/backend names are bounded to 256 UTF-8 bytes and may
   not include control characters or surrounding ASCII spaces. Optional
@@ -78,13 +130,17 @@ Stable rejection codes (HTTP status recommendations):
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| 400 | invalid_feedback / invalid_plan | malformed input or invalid plan |
+| 400 | invalid_feedback / invalid_plan / invalid_finalization | malformed input, invalid plan or invalid final selection shape |
 | 404 | decision_not_found | unknown, expired, or different scope |
 | 409 | request_conflict | request ID doesn't match issued decision |
 | 409 | unauthorized_pair | actual pair is not in issued allowlist |
 | 409 | event_conflict | event ID reused with different normalized content or decision |
 | 409 | attempt_conflict | attempt already has a terminal event |
 | 409 | attempt_capacity | too many attempts for a decision |
+| 409 | final_event_conflict | final event ID reused with different content or decision |
+| 409 | request_final_conflict | scoped request already finalized under a different final event |
+| 409 | served_attempt_not_found | terminal attempt not recorded on this decision; may arrive later |
+| 409 | served_attempt_not_successful | referenced attempt did not succeed |
 | 503 | ledger_capacity | all decision slots are still live |
 
 ## Guarantees and limits
@@ -95,7 +151,14 @@ attempts per decision by default. All are configurable. Live entries are
 not evicted under pressure. Expired entries and their replay index are
 removed on ledger operations. An event ID is unique within a scope across
 all live decisions; attempts are unique within each decision. The same
-opaque event ID can be reused in a different scope or after expiry.
+opaque attempt event ID can be reused in a different scope or after expiry.
+At most one final reservation exists per authenticated-scope/request ID
+while any issuance for that request remains live, even if the original
+finalized decision expires first. Reference counts and final IDs are
+removed when the last such decision expires; they are bounded by the
+number of live decisions, not by historical traffic. Feedback replay for
+an expired decision is always rejected even if a sibling decision still
+protects the scoped request's final reservation.
 
 ### Capacity sizing: prototype, not a high-throughput store
 
@@ -137,12 +200,13 @@ against an already authorized set, not against a newly declared gateway
 policy. The gateway and sidecar must authenticate transport, constrain
 loads, and partition state by tenant as appropriate.
 
-Acceptance is committed **before** returning a receipt. Exactly one caller
-within the process can receive a fresh receipt for a live event. A failure
-or crash in downstream application may permanently lose that accepted event;
-retransmission will be acknowledged, not reapplied. A restart loses the
-ledger; feedback for the old decision is rejected. This is not durable
-billing, a cross-process idempotency store, or exactly-once learning.
+Acceptance is committed **before** returning an attempt or final receipt.
+Exactly one caller within the process can receive a fresh receipt for a live
+event. A failure or crash in downstream application may permanently lose
+that accepted event; retransmission will be acknowledged, not reapplied.
+A restart loses the ledger; feedback/finalization for the old decision is
+rejected. This is not durable billing, a cross-process idempotency store,
+or exactly-once learning.
 Use a durable transactional outbox/inbox for stronger guarantees.
 
 No automatic session repinning, learned quality, backend health, or cost
@@ -150,13 +214,12 @@ updates occur in this module. The receipt supplies actual vs planned pair
 and optional trusted learning reference, but upstream success alone does
 not prove which result the gateway delivered (hedged attempts can both
 succeed). For example, the planned pair and authorized fallback may each
-report `succeeded` with distinct attempt/event IDs; both are valid
-receipts, and neither is marked as the request's winner by this ledger.
-A future integration must require an authoritative final-served selection
-bound to the decision, the winning attempt and the current session
-generation before repinning or using that result for session-affinity
-learning. Otherwise leave affinity unchanged, even for a fresh successful
-report. Separate per-attempt billing and health can eventually be applied
-from valid fresh receipts without treating every success as the delivered
-completion. Expired, conflicting or rejected feedback must never update
-routing state.
+report `succeeded` with distinct attempt/event IDs; both are valid attempt
+receipts, and neither is a request winner until the gateway finalizes.
+A future integration must require a fresh successful final receipt and
+validate the current session generation/ordering before using the recorded
+actual served attempt for session-affinity learning or repinning. Otherwise
+leave affinity unchanged, even for a fresh successful attempt report. Do
+not bill the final receipt again: usage belongs to accepted actual attempt
+receipts, including failed/hedged attempts when appropriate. Expired,
+replayed, conflicting or rejected reports must never update routing state.
