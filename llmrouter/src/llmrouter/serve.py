@@ -349,8 +349,9 @@ def build_router(quality_model_path: str | None = None,
                  trace_max_bytes: int = DEFAULT_MAX_BYTES,
                  trace_max_files: int = DEFAULT_MAX_FILES,
                  trace_sample_rate: int = 1,
-                 trace_redact: bool = False) -> Router:
-    """Decision-capable router over the bundled defaults (no keys, no network)."""
+                 trace_redact: bool = False,
+                 fleet_config_path: str | None = None) -> Router:
+    """Build an optional operator fleet, otherwise the bundled decision defaults."""
     quality_model = (QualityModel.load(quality_model_path)
                      if quality_model_path else None)
     state_store = None
@@ -364,6 +365,12 @@ def build_router(quality_model_path: str | None = None,
         trace = TraceSink(trace_path, max_bytes=trace_max_bytes,
                           max_files=trace_max_files,
                           sample_rate=trace_sample_rate, redact=trace_redact)
+    if fleet_config_path is not None:
+        from .fleet_config import load_fleet
+        prices, backends = load_fleet(fleet_config_path)
+        return Router(prices=prices, backends=backends,
+                      quality_model=quality_model, state_store=state_store,
+                      trace=trace)
     return Router.pure(quality_model=quality_model, state_store=state_store,
                        trace=trace)
 
@@ -394,6 +401,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         trace_max_files=args.trace_files,
         trace_sample_rate=args.trace_sample,
         trace_redact=args.trace_redact,
+        fleet_config_path=getattr(args, "fleet_config", None),
     )
     httpd = create_server(router, args.host, args.port, args.token, args.verbose)
     where = f"http://{args.host}:{args.port}"
@@ -422,6 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--token", default=None)
     parser.add_argument("--quality-model", default=None)
+    parser.add_argument("--fleet-config", default=None, metavar="FILE",
+                        help="explicit operator fleet JSON (no bundled defaults)")
     parser.add_argument("--state", default=None)
     parser.add_argument("--trace", default=None,
                         help="append every decision/usage/feedback event to "
