@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -35,10 +36,38 @@ func TestLivePythonSidecar(t *testing.T) {
 	cmd := exec.Command(python, "-u", "-c", `
 from llmrouter.serve import build_router, create_server
 s = create_server(build_router(), port=0, token="dummy-test-secret")
-print(s.server_port, flush=True)
+print("LLMROUTER_TEST_PORT="+str(s.server_port), flush=True)
 s.serve_forever()
 `)
 	cmd.Env = append(os.Environ(), "PYTHONPATH="+src, "PYTHONDONTWRITEBYTECODE=1")
+	testLiveSidecar(t, cmd)
+}
+
+// Optional second-runtime smoke after the Node package has been built locally.
+func TestLiveNodeSidecar(t *testing.T) {
+	serveJS := os.Getenv("LLMROUTER_NODE_SERVE_JS")
+	if serveJS == "" {
+		t.Skip("set LLMROUTER_NODE_SERVE_JS to the built npm/llmrouter/dist/serve.js")
+	}
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveJS, err = filepath.Abs(serveJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, "--input-type=module", "-e", `
+import { pathToFileURL } from "node:url";
+const { createDecideServer } = await import(pathToFileURL(process.argv[2]).href);
+const { server } = createDecideServer({ token: "dummy-test-secret" });
+server.listen(0, "127.0.0.1", () => console.log("LLMROUTER_TEST_PORT="+server.address().port));
+`, "sidecar-test", serveJS)
+	testLiveSidecar(t, cmd)
+}
+
+func testLiveSidecar(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +77,19 @@ s.serve_forever()
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 	port := make(chan string, 1)
-	go func() { line, _ := bufio.NewReader(stdout).ReadString('\n'); port <- strings.TrimSpace(line) }()
+	go func() {
+		scan := bufio.NewScanner(stdout)
+		for scan.Scan() {
+			if candidate, ok := strings.CutPrefix(strings.TrimSpace(scan.Text()), "LLMROUTER_TEST_PORT="); ok {
+				n, err := strconv.Atoi(candidate)
+				if err == nil && n > 0 && n <= 65535 {
+					port <- candidate
+					return
+				}
+			}
+		}
+		port <- ""
+	}()
 	var p string
 	select {
 	case p = <-port:

@@ -5,12 +5,18 @@ on:
     paths:
       - 'integrations/bifrost/**'
       - 'llmrouter/src/**'
+      - 'npm/llmrouter/src/**'
+      - 'npm/llmrouter/package*.json'
+      - 'npm/llmrouter/tsconfig.json'
       - '.github/workflows/bifrost-integration.yml'
   push:
     branches: [main]
     paths:
       - 'integrations/bifrost/**'
       - 'llmrouter/src/**'
+      - 'npm/llmrouter/src/**'
+      - 'npm/llmrouter/package*.json'
+      - 'npm/llmrouter/tsconfig.json'
       - '.github/workflows/bifrost-integration.yml'
   workflow_dispatch:
 
@@ -33,13 +39,22 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build the Node decision sidecar
+        working-directory: npm/llmrouter
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
       - name: Verify pinned module downloads
         run: |
           go mod download
           go mod verify
-      - name: Test hooks, mock provider boundary, and real Python sidecar
+      - name: Test hooks, mock provider boundary, and both real sidecars
         env:
           LLMROUTER_TEST_PYTHON: '1'
+          LLMROUTER_NODE_SERVE_JS: '../../npm/llmrouter/dist/serve.js'
         run: |
           go test -v -mod=readonly ./...
           go vet -mod=readonly ./...
