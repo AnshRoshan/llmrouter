@@ -49,7 +49,8 @@ class GatewayReportTest(unittest.TestCase):
     def test_unknown_is_not_zero_or_success(self):
         [group] = run(
             raw(cost={"source": "fixture", "usd": .02},
-                usage={"source": "fixture", "input_tokens": 200, "cache_read_tokens": 0}),
+                usage={"source": "fixture", "total_input_tokens": 200, "input_tokens": 200,
+                       "cache_read_tokens": 0}),
             raw(case_id="c2", status="failure"),
             raw("sidecar", cost={"source": "fixture", "usd": .01}),
         )
@@ -130,8 +131,13 @@ class GatewayReportTest(unittest.TestCase):
             {"latency_ms": False}, {"latency_ms": 1.2, "ttft_ms": 2},
             {"cost": {"source": "invoice", "usd": 0}},
             {"cost": {"source": "fixture", "usd": "0.2"}},
-            {"usage": {"source": "fixture", "input_tokens": 100, "cache_read_tokens": 90,
-                       "cache_write_tokens": 20}},
+            {"usage": {"source": "fixture", "total_input_tokens": 100, "input_tokens": 30,
+                       "cache_read_tokens": 90, "cache_write_tokens": 20}},
+            {"usage": {"source": "fixture", "input_tokens": 100, "cache_read_tokens": 80,
+                       "cache_write_tokens": 20, "total_input_tokens": 201}},
+            {"usage": {"source": "fixture", "cache_write_tokens": 20, "cache_write_1h_tokens": 21}},
+            {"usage": {"source": "fixture", "total_input_tokens": 10, "cache_read_tokens": 9,
+                       "cache_miss_tokens": 2}},
             {"usage": {"source": "fixture", "input_tokens": True}},
             {"quality": [{"metric": "x", "score": 1.01}]},
             {"quality": [{"metric": "x", "score": 0}, {"metric": "x", "score": 1}]},
@@ -149,6 +155,60 @@ class GatewayReportTest(unittest.TestCase):
             run(raw(), raw(case_id="c2", request_id="native_baseline-c1"))
         with self.assertRaisesRegex(ValueError, "no gateway observations"):
             subject.report([])
+
+    def test_ledger_event_normalization_disjoint_buckets(self):
+        # Fixture of a future ledger-style attempt, not actual traffic.
+        # Gateway exporter collapses attempts and enriches approved provider mapping,
+        # evidence/source, outcome status and evaluation arm before import.
+        ledger = {
+            "request_id": "gw-001", "decision_id": "opaque-router-id",
+            "event_id": "evt-1", "attempt_id": "try-2",
+            "actual": {"model_id": "B", "backend_id": "b"},
+            "outcome": "succeeded",
+            "usage": {"input_tokens": 2000, "output_tokens": 100, "cache_read_tokens": 8000,
+                      "cache_write_tokens": 0, "cache_miss_tokens": 2000, "cache_write_1h_tokens": 0},
+            "latency_ms": 800,
+        }
+        candidate = raw("sidecar", request_id=ledger["request_id"],
+                        selected_route={"provider": "p", "model": "A", "backend": "a"},
+                        served_route={"provider": "p", "model": ledger["actual"]["model_id"],
+                                      "backend": ledger["actual"]["backend_id"]},
+                        fallback=True, latency_ms=ledger["latency_ms"],
+                        usage={"source": "fixture", **ledger["usage"]})
+        normalized = subject.validate(candidate)
+        self.assertEqual(normalized["usage"]["total_input_tokens"], 10000)
+        self.assertEqual(normalized["usage"]["input_tokens"], 2000)
+        self.assertEqual(normalized["usage"]["cache_write_tokens"], 0)
+        self.assertEqual(normalized["usage"]["cache_miss_tokens"], 2000)
+        [group] = run(candidate)
+        side = group["arms"]["sidecar"]
+        u = side["usage"]["by_source"]["fixture"]
+        self.assertEqual(u["total_input_tokens"]["observed_total"], 10000)
+        self.assertEqual(u["cache_read_token_share"]["share"], .8)
+        self.assertEqual(u["explicit_cache_hit_token_rate"]["share"], .8)
+        self.assertEqual(u["cache_write_1h_tokens"]["observed_total"], 0)
+        self.assertEqual(side["served_routes"][0]["model"], "B")
+        self.assertEqual(side["selected_vs_served_match"]["true"], 0)
+        self.assertEqual(side["cost"]["rows_without_cost"], 1)
+        self.assertEqual(side["cost"]["by_source"], {})
+
+    def test_partial_usage_preserves_unknowns_and_explicit_zeroes(self):
+        complete = raw(usage={"source": "fixture", "input_tokens": 100,
+                              "cache_read_tokens": 20, "cache_write_tokens": 30,
+                              "cache_write_1h_tokens": 10, "cache_miss_tokens": 100,
+                              "total_input_tokens": 150})
+        partial = raw(case_id="c2", usage={"source": "fixture", "input_tokens": 100,
+                                           "cache_read_tokens": 0, "cache_write_tokens": None})
+        [group] = run(complete, partial)
+        u = group["arms"]["native_baseline"]["usage"]["by_source"]["fixture"]
+        self.assertEqual(u["total_input_tokens"]["observed"], 1)
+        self.assertEqual(u["total_input_tokens"]["observed_total"], 150)
+        self.assertEqual(u["prefix_cache_read_hit"]["rate"], .5)
+        self.assertEqual(u["cache_read_token_share"]["observed"], 1)
+        self.assertEqual(subject.validate(partial)["usage"], {
+            "source": "fixture", "input_tokens": 100, "cache_read_tokens": 0})
+        self.assertEqual(u["cache_miss_tokens"]["observed"], 1)
+        self.assertEqual(u["cache_write_tokens"]["observed_total"], 30)
 
     def test_nearest_rank_latency_and_success_latency(self):
         obs = [raw(case_id=str(i), latency_ms=i, status="failure" if i == 20 else "success")

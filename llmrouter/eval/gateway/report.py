@@ -13,7 +13,8 @@ SCHEMA = "llmrouter-gateway-observation-v1"
 ARMS = ("native_baseline", "sidecar")
 EVIDENCE = ("actual_provider", "synthetic")
 STATUSES = ("success", "failure", "cancelled")
-TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+TOKEN_FIELDS = ("input_tokens", "total_input_tokens", "output_tokens", "cache_read_tokens",
+                "cache_write_tokens", "cache_miss_tokens", "cache_write_1h_tokens")
 USAGE_SOURCES = ("provider_reported", "gateway_estimate", "fixture")
 COST_SOURCES = ("gateway_estimate", "invoice", "fixture")
 GROUP_FIELDS = ("experiment_id", "gateway", "evidence")
@@ -100,9 +101,29 @@ def validate(value: Any) -> Record:
                 if type(v) is not int or not 0 <= v <= 10**18:
                     raise ValueError(f"usage.{key} must be a nonnegative integer")
                 result[key] = v
-        reads, writes = result.get("cache_read_tokens", 0), result.get("cache_write_tokens", 0)
-        if "input_tokens" in result and reads + writes > result["input_tokens"]:
-            raise ValueError("cache reads and writes cannot exceed normalized total input tokens")
+        # Match Usage's disjoint billing buckets. A complete set allows an
+        # exact total; omitted/null fields never become observed zeros.
+        billing = ("input_tokens", "cache_read_tokens", "cache_write_tokens")
+        known_billing = sum(result.get(k, 0) for k in billing)
+        complete = all(k in result for k in billing)
+        if known_billing > 10**18:
+            raise ValueError("disjoint input total is outside the numeric range")
+        if "total_input_tokens" not in result and complete:
+            result["total_input_tokens"] = known_billing
+        total = result.get("total_input_tokens")
+        if total is not None and (known_billing > total or (complete and known_billing != total)):
+            raise ValueError("total_input_tokens conflicts with disjoint billing buckets")
+        writes_1h = result.get("cache_write_1h_tokens")
+        if writes_1h is not None:
+            if "cache_write_tokens" in result and writes_1h > result["cache_write_tokens"]:
+                raise ValueError("cache_write_1h_tokens is a subset of cache_write_tokens")
+            if total is not None and (result.get("input_tokens", 0)
+                                      + result.get("cache_read_tokens", 0) + writes_1h > total):
+                raise ValueError("cache_write_1h_tokens conflicts with total_input_tokens")
+        # Cache misses are affinity-only. They may overlap ordinary input
+        # and writes; never add them to billing or substitute for writes.
+        if total is not None and result.get("cache_miss_tokens", 0) + result.get("cache_read_tokens", 0) > total:
+            raise ValueError("cache reads and misses cannot exceed total_input_tokens")
         row["usage"] = result
     if raw.get("cost") is not None:
         cost = _object(raw["cost"], "cost")
@@ -175,11 +196,17 @@ def _usage_summary(rows: list[Record]) -> Record:
             values = [r[key] for r in records if key in r]
             metrics[key] = {"observed": len(values), "missing": len(rows) - len(values),
                             "observed_total": sum(values) if values else None}
-        paired = [r for r in records if "input_tokens" in r and "cache_read_tokens" in r]
+        paired = [r for r in records if "total_input_tokens" in r and "cache_read_tokens" in r]
         metrics["cache_read_token_share"] = {
             "observed": len(paired), "missing": len(rows) - len(paired),
             "share": _ratio(sum(r["cache_read_tokens"] for r in paired),
-                            sum(r["input_tokens"] for r in paired)),
+                            sum(r["total_input_tokens"] for r in paired)),
+        }
+        hit_miss = [r for r in records if "cache_read_tokens" in r and "cache_miss_tokens" in r]
+        metrics["explicit_cache_hit_token_rate"] = {
+            "observed": len(hit_miss), "missing": len(rows) - len(hit_miss),
+            "share": _ratio(sum(r["cache_read_tokens"] for r in hit_miss),
+                            sum(r["cache_read_tokens"] + r["cache_miss_tokens"] for r in hit_miss)),
         }
         metrics["prefix_cache_read_hit"] = _boolean_summary(
             [r["cache_read_tokens"] > 0 for r in records if "cache_read_tokens" in r], len(rows))

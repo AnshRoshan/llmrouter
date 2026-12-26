@@ -2,7 +2,7 @@
 
 llmrouter decides; the installed gateway executes and owns its retry chain,
 credentials, policy, logging and billing. This tool aggregates already
-collected, **normalized** observations. It does not install a gateway plugin,
+collected, **normalized logical-request** observations (not task/session ground truth). It does not install a gateway plugin,
 read raw OTLP/vendor exports, contact an evaluator, or invoke any model.
 The separate [v0 engine contract](../v0/README.md) remains the deterministic
 test of routing behavior. Neither its quality priors nor this sample's scores
@@ -48,18 +48,40 @@ Optional:
 | `fallback` | Gateway observed fallback (boolean); absence is not false. |
 | `response_cache_hit` | Gateway response/semantic cache hit (boolean), **not** provider prompt-cache reuse. |
 | `latency_ms`, `ttft_ms`, `decision_latency_ms` | Nonnegative elapsed milliseconds: logical request wall latency, first generated output token/chunk, sidecar decision including its RPC. Keep timing boundaries identical across arms. TTFT is optional even on successful responses. |
-| `usage` | Object with `source` = `provider_reported`, `gateway_estimate`, or `fixture`; optional integer counts `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`. Normalize counts for the actual served inference. Do not double-count attempts or stream totals; keep unknown counts absent. |
+| `usage` | Object with `source` = `provider_reported`, `gateway_estimate`, or `fixture`. Fields are nonnegative integer counters: disjoint ordinary `input_tokens`, `cache_read_tokens`, `cache_write_tokens`; optional inclusive `total_input_tokens`, `output_tokens`, non-additive `cache_miss_tokens` and subset `cache_write_1h_tokens`. Normalize counts for the actual served inference. Do not double-count attempts or stream totals; keep unknown counts absent. |
 | `cost` | Object with `source` = `gateway_estimate`, `invoice`, or `fixture` and nonnegative `usd`: **total logical-request** cost, including incurred costs of failed attempts, fallbacks and any classifier/evaluator-on-hot-path decisions. If some charges are unknown, omit the whole request cost; put infrastructure overhead in the external manifest. Use invoice only for cost attributable to that request. |
 | `quality` | Array of external judgments, each `{"metric":"task-correctness-rubric-v2","score":0.9}` (score 0–1, higher is better, identical rubric/calibration/version across arms). Join offline evaluation results to the observation using experiment/arm/request ID before import. Missing scores are never guessed or treated as zero; report failed-task labels when the rubric defines them. |
 
-Token normalization: total input includes cache-read and cache-write input;
-these are disjoint subsets. If a provider reports only uncached input with
-separate read/write totals, add these to obtain total input. Do not add them
-again when already included. Output includes billed reasoning tokens when
-available. Response-cache hits and upstream prefix-cache tokens are different
-mechanisms. Omit usage values that a gateway cannot verify; never promote an
-estimate to provider-reported. Synthetic rows may use only fixture cost/usage
-sources; actual rows may not use fixture sources.
+Token normalization follows llmrouter's disjoint `Usage` billing buckets:
+`input_tokens` is **ordinary non-cache input** (not inclusive prompt tokens).
+`total_input_tokens` is inclusive, exactly ordinary + read + write when all
+three disjoint counts are known. The reporter derives a total only if all
+three counts are available, or validates a supplied total against them.
+For providers with inclusive prompt usage (e.g. 10,000 prompt tokens, 8,000
+cache reads, zero billed writes), export ordinary input=2,000, read=8,000,
+write=0, total=10,000. If any bucket is unknown, keep it absent/null;
+do not subtract guessed zeros. A provider's cache miss count is an
+affinity-only observation which can overlap ordinary input and writes; it
+is not another billable bucket, and an implicit-cache miss is not a billed
+write. `cache_write_1h_tokens` is a subset of the write count, not another
+charge. Output includes billed reasoning tokens when available. Response-cache
+hits and upstream prefix-cache tokens are different mechanisms. Omit usage
+values that a gateway cannot verify; never promote an estimate to
+provider-reported. Synthetic rows may use only fixture cost/usage sources;
+actual rows may not use fixture sources. Evidence and cost/usage source
+labels are exporter declarations, not independently authenticated by the
+offline tool.
+
+A gateway outcome ledger may report request/decision/event/attempt IDs,
+an actual model/backend, terminal attempt outcome and disjoint usage.
+Collapse its attempts using the logical request ID; map the *actual* model
+and backend into an approved provider identity from gateway configuration.
+Supply evidence, arm, case ID and usage source from the export context;
+only map the final outcome to logical-request status after fallback is
+resolved. Ledger counters alone do not supply request-wide cost, provider
+billing provenance, or an external quality judgment: if unverified, leave
+them absent. The ledger-shaped unit fixture covers a 10k/8k implicit-cache
+fallback observation without inventing cost.
 
 ## Reading the report
 
@@ -74,11 +96,15 @@ refer to the subset with prices of the same source in both arms. Consider
 `full_cohort_comparable`, success counts, label coverage, and missing prices
 before drawing conclusions. Quality comparisons only pair scores with the same
 metric ID; the exporter must guarantee equal rubrics. There is no automatic
-winner or CI quality gate.
+winner or CI quality gate; every success rate and cost-per-success metric is
+request-level, never per-task or per-session. Only an external evaluator with
+complete task/session outcomes can establish task success.
 
 Prefix-cache read rate is the share of rows with known read counts that are
-nonzero; cache-read token share is weighted by total input on rows with both
-counts. Source-specific missing counts use all requests as the denominator.
+nonzero; cache-read token share is weighted by **inclusive** total input on
+rows with both counts. The separate explicit-cache-hit-token rate uses reads
+and affinity-only misses when both are known; it never substitutes billed
+writes for unknown misses. Source-specific missing counts use all requests as the denominator.
 Selected/served matching compares provider/model and backend when both supply
 it; a backend provided on just one side is indeterminate. A route mismatch
 doesn't itself prove a fallback. Percentiles use median for p50 and
@@ -116,7 +142,10 @@ and [evaluation events](https://github.com/open-telemetry/semantic-conventions-g
 as an export reference. Request model and response model differ. The response
 model and actual provider selected by the gateway should feed `served_route`.
 GenAI usage attributes carry provider token counts when reported, including
-cached-input subsets; durations measured in seconds need conversion to ms.
+cached-input subsets. Its inclusive input count belongs in `total_input_tokens`,
+not the reporter's disjoint ordinary `input_tokens`; normalize ordinary input
+only when the remaining billed categories are known. Durations measured in
+seconds need conversion to ms.
 Join by trace/span and response correlation, collapse nested logical/attempt
 spans, and do not sum duplicated parent/child counters. Per-request currency,
 gateway arm, fallback and response-cache status may require gateway attributes;
