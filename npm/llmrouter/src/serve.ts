@@ -21,6 +21,7 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { QualityModel } from "./learning.js";
+import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload } from "./outcomes.js";
 import { PriceRegistry } from "./pricing.js";
 import { loadFleet } from "./fleet_config.js";
 import { WorkloadResolver } from "./signals.js";
@@ -36,6 +37,7 @@ const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
 const CAPABILITIES = ["allowed_pairs_v1"];
 const CAPABILITY_HEADER = "X-LLMRouter-Capabilities";
+const OUTCOME_SCOPE = "authenticated-gateway";
 /** Simultaneous open connections before the server refuses new ones. */
 const MAX_CONNECTIONS = 256;
 
@@ -327,6 +329,7 @@ function decideOne(
 function decideBatch(
   engine: PolicyEngine, payload: Record<string, any>, res: ServerResponse,
   trace: TraceSink | null, statePath: string | null,
+  capabilities: readonly string[],
 ): void {
   const requests = payload.requests;
   if (!Array.isArray(requests) || requests.length === 0) {
@@ -343,10 +346,77 @@ function decideBatch(
   }
   try {
     const decisions = prepared.map((row) => decideOne(engine, row, trace, statePath));
-    return send(res, 200, { decisions }, { [CAPABILITY_HEADER]: CAPABILITIES.join(",") });
+    return send(res, 200, { decisions }, { [CAPABILITY_HEADER]: capabilities.join(",") });
   } catch (err) {
     // No partial response; accepted prefix operations may have updated state.
     return send(res, 422, { error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+function decideV2(
+  engine: PolicyEngine, ledger: OutcomeLedger, payload: Record<string, any>,
+  res: ServerResponse, trace: TraceSink | null, capabilities: readonly string[],
+): void {
+  if (["requests", "observed_usage", "scope"].some((key) => key in payload)) {
+    return send(res, 400, { error: "invalid_plan" });
+  }
+  const rid = payload.request_id;
+  if (typeof rid !== "string" || !rid.length || rid.length > 128
+    || /[^A-Za-z0-9._:-]/.test(rid)) {
+    return send(res, 400, { error: "invalid_plan" });
+  }
+  let prepared: Prepared;
+  try {
+    prepared = prepare(payload, engine);
+    if (prepared.request.constraints.allowedPairs === undefined) {
+      return send(res, 400, { error: "invalid_plan" });
+    }
+  } catch {
+    return send(res, 400, { error: "invalid_plan" });
+  }
+  try {
+    // Session-stateless prototype: a plan is not proof that this route ran.
+    const decision = engine.decide(prepared.request, undefined, null, false);
+    const planned = { model_id: decision.modelId, backend_id: decision.backendId };
+    const issued = ledger.issue(OUTCOME_SCOPE, {
+      request_id: rid, planned,
+      authorized_pairs: decision.candidates.map((candidate) => ({
+        model_id: candidate.modelId, backend_id: candidate.backendId,
+      })),
+    });
+    if (trace) trace.write("outcome_plan", {
+      request_id: rid, decision_id: issued.decision_id, planned,
+      authorized_pair_count: issued.authorized_pairs.length, session_learning: false,
+    });
+    return send(res, 200, {
+      ...decision.toPayload(), request_id: rid, decision_id: issued.decision_id,
+      session_learning: false,
+    }, {
+      "X-Request-Id": rid, [CAPABILITY_HEADER]: capabilities.join(","),
+    });
+  } catch (err) {
+    if (err instanceof OutcomeLedgerError) return send(res, err.status, { error: err.code });
+    return send(res, 422, { error: "unroutable" });
+  }
+}
+
+function feedbackV2(
+  ledger: OutcomeLedger, payload: Record<string, any>, res: ServerResponse,
+  trace: TraceSink | null, capabilities: readonly string[],
+): void {
+  try {
+    const receipt = ledger.record(OUTCOME_SCOPE, payload);
+    if (trace && receipt.should_forward) {
+      trace.write("outcome", {
+        ...receipt.event, planned: receipt.decision.planned, learning_applied: false,
+      });
+    }
+    return send(res, 200, {
+      ...feedbackReceiptPayload(receipt), learning_applied: false,
+    }, { [CAPABILITY_HEADER]: capabilities.join(",") });
+  } catch (err) {
+    if (err instanceof OutcomeLedgerError) return send(res, err.status, { error: err.code });
+    return send(res, 500, { error: "outcome_error" });
   }
 }
 
@@ -364,7 +434,13 @@ export function createDecideServer(options: {
   traceRedact?: boolean;
   engine?: PolicyEngine;
   maxConnections?: number;
+  outcomeLedger?: OutcomeLedger | null;
 } = {}): Sidecar {
+  const outcomeLedger = options.outcomeLedger ?? null;
+  if (outcomeLedger && !options.token) {
+    throw new Error("outcomes v2 requires an authenticated gateway token");
+  }
+  const capabilities = [...CAPABILITIES, ...(outcomeLedger ? ["outcomes_v2"] : [])];
   const qualityModel = options.qualityModelPath
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
     : null;
@@ -399,7 +475,7 @@ export function createDecideServer(options: {
         version: VERSION,
         models: engine.prices.size,
         backends: engine.backends.size,
-        capabilities: CAPABILITIES,
+        capabilities,
       });
     }
     if (req.method === "GET" && path === "/stats") {
@@ -419,7 +495,8 @@ export function createDecideServer(options: {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       return void res.end(body);
     }
-    if (req.method === "POST" && path === "/decide") {
+    if (req.method === "POST" && (path === "/decide" ||
+      (outcomeLedger !== null && (path === "/decide/v2" || path === "/feedback/v2")))) {
       let payload: Record<string, any>;
       try {
         payload = JSON.parse(await readBody(req));
@@ -432,11 +509,17 @@ export function createDecideServer(options: {
           error: `invalid JSON: ${err instanceof Error ? err.message : err}`,
         });
       }
+      if (outcomeLedger && path === "/decide/v2") {
+        return decideV2(engine, outcomeLedger, payload, res, trace, capabilities);
+      }
+      if (outcomeLedger && path === "/feedback/v2") {
+        return feedbackV2(outcomeLedger, payload, res, trace, capabilities);
+      }
       // Batch form: {"requests": [...]} -> {"decisions": [...]} — one
       // round-trip for gateways scoring a fan-out. Single-request form is
       // unchanged, so existing gateway clients keep working.
       if ("requests" in payload) {
-        return decideBatch(engine, payload, res, trace, sidecar.statePath);
+        return decideBatch(engine, payload, res, trace, sidecar.statePath, capabilities);
       }
 
       let prepared: Prepared;
@@ -448,7 +531,7 @@ export function createDecideServer(options: {
       try {
         const decision = decideOne(engine, prepared, trace, sidecar.statePath);
         return send(res, 200, decision, {
-          [CAPABILITY_HEADER]: CAPABILITIES.join(","),
+          [CAPABILITY_HEADER]: capabilities.join(","),
           ...(prepared.requestId !== null ? { "X-Request-Id": prepared.requestId } : {}),
         });
       } catch (err) {
@@ -509,7 +592,8 @@ export function loadSnapshotFile(path: string, engine: PolicyEngine): boolean {
 export function serveMain(argv: string[]): number {
   const get = (flag: string): string | undefined => {
     const i = argv.indexOf(`--${flag}`);
-    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : undefined;
+    if (i < 0 || i + 1 >= argv.length || argv[i + 1].startsWith("--")) return undefined;
+    return argv[i + 1];
   };
   const host = get("host") ?? "127.0.0.1";
   const port = Number(get("port") ?? 8787);
@@ -519,8 +603,22 @@ export function serveMain(argv: string[]): number {
       (!fleetConfigPath || fleetConfigPath.startsWith("--")))) {
     throw new Error("--fleet-config requires one JSON file");
   }
+  const outcomeNumber = (flag: string, fallback: number): number => {
+    const value = get(flag);
+    if (argv.includes(`--${flag}`) && value === undefined) {
+      throw new Error(`missing value for --${flag}`);
+    }
+    return Number(value ?? fallback);
+  };
+  const outcomeLedger = argv.includes("--outcomes-v2") ? new OutcomeLedger({
+    ttl_s: outcomeNumber("outcomes-ttl-s", 3600),
+    max_decisions: outcomeNumber("outcomes-max-decisions", 1024),
+    max_pairs: outcomeNumber("outcomes-max-pairs", 64),
+    max_attempts: outcomeNumber("outcomes-max-attempts", 16),
+  }) : null;
   const sc = createDecideServer({
     host,
+    outcomeLedger,
     token: get("token") ?? null,
     qualityModelPath: get("quality-model") ?? null,
     fleetConfigPath: fleetConfigPath ?? null,
@@ -537,7 +635,8 @@ export function serveMain(argv: string[]): number {
       `llmrouter decide-sidecar on http://${host}:${port}  ` +
         `(POST /decide, GET /stats, GET /metrics, GET /ui, GET /healthz)` +
         (get("token") ? "  [auth: bearer token required]" : "") +
-        (get("trace") ? `  [trace: ${get("trace")}]` : ""),
+        (get("trace") ? `  [trace: ${get("trace")}]` : "") +
+        (outcomeLedger ? "  [outcomes v2: /decide/v2, /feedback/v2; stateless]" : ""),
     );
   });
   const stop = () => {

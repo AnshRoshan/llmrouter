@@ -199,6 +199,7 @@ class PolicyEngine:
         session: SessionPolicy | None = None,
         now: float | None = None,
         at_utc: datetime | None = None,
+        *, stateless: bool = False,
     ) -> Decision:
         self.validate_allowed_pairs(req)
         if req.constraints.allowed_pairs is not None and not req.constraints.allowed_pairs:
@@ -208,7 +209,10 @@ class PolicyEngine:
         w = self.config.weights
 
         # ---- 1. workload class (Path A then Path B) -------------------- #
-        signal = self.resolver.resolve(req)
+        if stateless:
+            session = None
+        signal = (self.resolver.resolve(req, remember=False)
+                  if stateless else self.resolver.resolve(req))
         workload = signal.workload
         reasons.append(f"workload={workload.value} via {signal.source.value}: {signal.reason}")
 

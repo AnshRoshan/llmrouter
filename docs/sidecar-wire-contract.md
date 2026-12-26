@@ -94,14 +94,57 @@ digest algorithms; old snapshots cannot be blindly re-keyed. Keep a session on
 its original sidecar runtime until the opt-in identity migration in #8 is
 designed. Distributed routing and state synchronization are separate work.
 
-## Proposed explicit outcome feedback v2 (not a served HTTP endpoint yet)
+## Opt-in explicit outcome feedback v2 (session-stateless prototype)
 
 The v1 feedback convention is too weak for provider failover, hedges,
-out-of-order requests, late completion and retries. The following is an
-explicit opt-in contract for a future sidecar integration. Existing /decide
-clients must not assume it is implemented.
+out-of-order requests, late completion and retries. The initial v2 HTTP
+prototype validates per-attempt outcomes through the bounded ledger in
+`GATEWAY-OUTCOMES.md`. It is deliberately **off by default**, and is not a
+production replacement for v1 cache affinity.
 
-1. After a version-negotiated decision, the router returns an opaque
+Start a private, authenticated single-gateway instance: for either CLI,
+`llmrouter serve --token <gateway-secret> --outcomes-v2` (Python invocation
+may use `python -m llmrouter serve`). The bearer token is required even on
+loopback when v2 is enabled. Terminate protected transport at the deploying
+gateway/network boundary; use one process/trust domain and do not share the
+credential with untrusted tenants. The ledger scope derives from server
+authentication, never a caller-supplied scope or tenant field.
+
+When enabled, both health and same-response capability header advertise
+`outcomes_v2`. Use `POST /decide/v2` (single routing payload, explicit
+`constraints.allowed_pairs`, 1–128 character opaque string `request_id`
+containing only ASCII letters, digits, period, underscore, colon and hyphen).
+No batch, legacy `observed_usage`, or client-controlled scope may be included.
+The server replies with the normal plan plus a router-generated `decision_id`,
+`request_id`, and `session_learning: false`. It uses only the actually returned
+candidate pairs as the ledger's authorized set; do not execute a filtered-out
+pair even if it appeared in the submitted constraint. Empty or impossible sets
+are unroutable (422). Nonempty valid plans may still fail on ledger capacity
+(503); never interpret that as permission to dispatch an untracked route.
+
+This prototype is session-stateless: v2 scoring does not read or pin v1
+session affinity or fingerprint history, or write v1 session/fingerprint state,
+cache EWMA, health or cost. V1
+routing/learning is unchanged. Do not replace v1 with v2 for sticky session
+traffic until a trusted final-served outcome and session-generation guard
+provide an explicit learning path. The ledger stores only its bounded opaque
+plan and terminal attempt records. Opt-in trace rows for v2 contain minimal
+`outcome_plan` and `outcome` fields (no prompts or credentials); trace
+persistence is best-effort, not durable settlement.
+
+Operator flags on both runtimes: `--outcomes-ttl-s` (default 3600),
+`--outcomes-max-decisions` (1024), `--outcomes-max-pairs` (64), and
+`--outcomes-max-attempts` (16). Issued decisions remain resident for the full
+TTL, so the default sustains only about 0.284 new decisions/sec at steady state
+even if every attempt rapidly completes. Size retention for peak new decision
+rate times TTL plus burst margin; include retransmissions of the plan call.
+Capacity limits are operational, not performance claims. Re-issuance of a
+decision request is not idempotent: retain the returned decision ID instead
+of blindly replaying the plan call. See the ledger documentation before
+increasing capacity, and deploy a durable shared transaction for stronger
+guarantees.
+
+1. After an opt-in v2 decision, the router returns an opaque
    `decision_id` to the gateway and stores, within the authenticated scope,
    its `request_id`, planned pair, allowed exact pairs, expiry, and a minimal
    learning reference. Do not store the supplied prompt, authorization header
@@ -144,15 +187,16 @@ proves which result reached the client. Do not re-pin session affinity or train
 quality from success alone; final-served attribution and a session-order guard
 require authoritative gateway evidence in a subsequent version.
 
-An accepted unique gateway event returns 200 with `replayed: false`;
+An accepted unique gateway event returns 200 with `replayed: false` and
+`learning_applied: false`;
 identical event retransmission in the same scope returns 200 with
-`replayed: true` and must not learn or charge again. Repeated event/attempt IDs
+`replayed: true`, `learning_applied: false` and does not emit a second attempt trace row. Repeated event/attempt IDs
 with conflicting content, unauthorized actual pairs, or request-ID mismatch
 return 409. Malformed payloads return 400; unknown, expired or wrong-scope IDs
 return 404 without exposing another tenant's state. A bounded ledger must
 reject new decisions with 503 at capacity instead of evicting unsettled
 decisions silently. Idempotence is only as durable as the ledger: the initial
-in-process implementation has a fixed retention TTL and loses outstanding
+in-process ledger has a fixed retention TTL and loses outstanding
 decisions/deduplication on restart (reject IDs not known in the new process).
 Production exactly-once settlement across replicas/restarts requires an
 explicit durable transaction, not a claim made by this contract.

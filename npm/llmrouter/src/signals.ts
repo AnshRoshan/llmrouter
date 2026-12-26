@@ -177,7 +177,7 @@ export class WorkloadResolver {
     this.profiles.set(profile.name, profile);
   }
 
-  resolve(req: RoutingRequest): WorkloadSignal {
+  resolve(req: RoutingRequest, remember = true): WorkloadSignal {
     // ---- PATH A: declared ---------------------------------------------
     if (req.agentProfile) {
       const profile = this.profiles.get(req.agentProfile);
@@ -200,10 +200,10 @@ export class WorkloadResolver {
     }
 
     // ---- PATH B: inferred ----------------------------------------------
-    const fp = req.promptFingerprint();
-    this.fingerprints.observe(fp, req.clientId);
+    const fp = remember ? req.promptFingerprint() : null;
+    if (fp !== null) this.fingerprints.observe(fp, req.clientId);
 
-    const hit = this.fingerprints.get(fp);
+    const hit = fp !== null ? this.fingerprints.get(fp) : null;
     if (hit) {
       return {
         workload: hit.workload, source: WorkloadSource.Fingerprint,
@@ -213,14 +213,14 @@ export class WorkloadResolver {
 
     const structural = inferStructural(req);
     if (structural) {
-      this.fingerprints.put(fp, structural);
+      if (fp !== null) this.fingerprints.put(fp, structural);
       return structural;
     }
 
     if (this.classifier && req.isFirstTurn) {
       const got = this.classifier.classify(req);
       if (got) {
-        this.fingerprints.put(fp, got);
+        if (fp !== null) this.fingerprints.put(fp, got);
         return got;
       }
     }
@@ -230,7 +230,7 @@ export class WorkloadResolver {
       confidence: 0.3,
       reason: `no signal; using default ${this.defaultWorkload}`,
     };
-    this.fingerprints.put(fp, fallback);
+    if (fp !== null) this.fingerprints.put(fp, fallback);
     return fallback;
   }
 }

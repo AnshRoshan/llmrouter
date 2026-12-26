@@ -188,7 +188,7 @@ class WorkloadResolver:
     def add_profile(self, profile: AgentProfile) -> None:
         self.profiles[profile.name] = profile
 
-    def resolve(self, req: RoutingRequest) -> WorkloadSignal:
+    def resolve(self, req: RoutingRequest, *, remember: bool = True) -> WorkloadSignal:
         # ---- PATH A: declared ------------------------------------------- #
         if req.agent_profile:
             profile = self.profiles.get(req.agent_profile)
@@ -208,10 +208,11 @@ class WorkloadResolver:
                                   "caller declared workload")
 
         # ---- PATH B: inferred ------------------------------------------- #
-        fp = req.prompt_fingerprint()
-        self.fingerprints.observe(fp, req.client_id)
+        fp = req.prompt_fingerprint() if remember else None
+        if fp is not None:
+            self.fingerprints.observe(fp, req.client_id)
 
-        hit = self.fingerprints.get(fp)
+        hit = self.fingerprints.get(fp) if fp is not None else None
         if hit is not None:
             return WorkloadSignal(hit.workload, WorkloadSource.FINGERPRINT, 1.0,
                                   "prompt fingerprint matched a known application")
@@ -219,21 +220,24 @@ class WorkloadResolver:
         structural = infer_structural(req)
         if structural is not None:
             # Learn it, so the next request with this prompt is a free exact hit.
-            self.fingerprints.put(fp, structural)
+            if fp is not None:
+                self.fingerprints.put(fp, structural)
             return structural
 
         # Only abstain here — and only on turn 1 — do we pay for a classifier.
         if self.classifier is not None and req.is_first_turn:
             got = self.classifier.classify(req)
             if got is not None:
-                self.fingerprints.put(fp, got)
+                if fp is not None:
+                    self.fingerprints.put(fp, got)
                 return got
 
         fallback = WorkloadSignal(
             self.default_workload, WorkloadSource.DEFAULT, 0.3,
             f"no signal; using default {self.default_workload.value}",
         )
-        self.fingerprints.put(fp, fallback)
+        if fp is not None:
+            self.fingerprints.put(fp, fallback)
         return fallback
 
 
