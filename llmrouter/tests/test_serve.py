@@ -1,5 +1,6 @@
 """Tests for the HTTP decide-sidecar: routes, auth, wire format, feedback."""
 import json
+import socket
 import threading
 import urllib.error
 import urllib.request
@@ -178,6 +179,54 @@ def test_deeply_nested_json_is_400_not_crash(sidecar):
     assert status == 400 and "invalid JSON" in obj["error"]
     # the sidecar is still alive afterwards
     assert call(base, "GET", "/healthz")[0] == 200
+
+
+def test_json_depth_bound_is_quote_aware_and_preflight_only(sidecar):
+    base, router = sidecar
+
+    def body(array_levels, session_id):
+        ignored = 0
+        for _ in range(array_levels):
+            ignored = [ignored]
+        return {"messages": [{"role": "user", "content": '[{"escaped": "\\\"[]}"}]' * 150}],
+                "session_id": session_id, "ignored_nested_metadata": ignored}
+
+    # The root object is one level, plus 127 nested arrays. Brackets and
+    # escaped quotes inside the prompt are text, not structural nesting.
+    assert call(base, body=body(127, "depth-boundary"))[0] == 200
+    session = router.sessions.peek("sid:depth-boundary")
+    before = (session.turns_seen, session.observed_cache_hit_rate)
+    too_deep = {**body(128, "depth-boundary"),
+                "observed_usage": {"cache_read_tokens": 100, "cache_write_tokens": 50}}
+    status, error = call(base, body=too_deep)
+    assert status == 400 and "invalid JSON" in error["error"]
+    assert (session.turns_seen, session.observed_cache_hit_rate) == before
+    assert call(base, body=body(128, "depth-new"))[0] == 400
+    assert router.sessions.peek("sid:depth-new") is None
+    assert call(base, "GET", "/healthz")[0] == 200
+    assert call(base, body=body(127, "depth-new"))[0] == 200
+    assert router.sessions.peek("sid:depth-new") is not None
+
+
+def test_sidecar_numeric_bind_needs_no_reverse_dns(monkeypatch):
+    def unavailable_reverse_lookup(_host):
+        raise AssertionError("sidecar must not block on a reverse-DNS lookup")
+
+    with monkeypatch.context() as m:
+        m.setattr(socket, "getfqdn", unavailable_reverse_lookup)
+        httpd = create_server(build_router(), "127.0.0.1", 0, token="test-token")
+    assert httpd.server_name == "127.0.0.1"
+    assert httpd.server_port == httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{httpd.server_port}"
+        assert call(base, "GET", "/healthz")[0] == 401
+        assert call(base, "GET", "/healthz", token="test-token")[0] == 200
+    finally:
+        httpd.shutdown()
+        thread.join(timeout=5)
+        httpd.server_close()
 
 
 def test_wrong_token_rejected():

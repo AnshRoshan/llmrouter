@@ -7,8 +7,15 @@ on:
       - '.github/workflows/release-validation.yml'
       - '.github/workflows/test.yml'
       - 'llmrouter/pyproject.toml'
+      - 'llmrouter/README.md'
+      - 'llmrouter/LICENSE'
       - 'npm/llmrouter/package*.json'
+      - 'npm/llmrouter/tsconfig.json'
+      - 'npm/llmrouter/README.md'
+      - 'npm/llmrouter/LICENSE'
       - 'scripts/package_smoke.py'
+      - 'scripts/test_package_smoke.py'
+      - 'docs/fleet-config.example.json'
 
 permissions:
   contents: read
@@ -23,15 +30,29 @@ jobs:
   package-smoke:
     needs: test
     if: ${{ always() && !cancelled() && (needs.test.result == 'success' || (github.event_name == 'pull_request' && needs.test.result == 'skipped')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
+      # Four meaningful pairs, not a Cartesian OS/version matrix. Core Linux
+      # unit suites separately cover every supported version on every PR.
       matrix:
         include:
-          - python: "3.10"
+          - os: ubuntu-latest
+            python: "3.10"
             node: "20"
-          - python: "3.13"
+          - os: ubuntu-latest
+            python: "3.14"
             node: "24"
+          - os: windows-latest
+            python: "3.12"
+            node: "22"
+          - os: macos-latest
+            python: "3.13"
+            node: "24"
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,21 +63,26 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
+      - name: Smoke-script unit contracts
+        run: python -B -m unittest discover -s scripts -p test_package_smoke.py -v
       - run: python -m pip install build
-      - run: python -m build --wheel --sdist --outdir "${{ runner.temp }}/package-smoke/python"
+      - name: Build sdist and wheel from that sdist (not publish)
+        env:
+          ARTIFACT_ROOT: ${{ runner.temp }}/package-smoke
+        run: python -m build --outdir "$ARTIFACT_ROOT/python"
         working-directory: llmrouter
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
         working-directory: npm/llmrouter
       - run: npm run build
         working-directory: npm/llmrouter
       - name: Pack npm artifact (not publish)
         working-directory: npm/llmrouter
+        env:
+          ARTIFACT_ROOT: ${{ runner.temp }}/package-smoke
         run: |
-          mkdir -p "${{ runner.temp }}/package-smoke/node"
-          npm pack --pack-destination "${{ runner.temp }}/package-smoke/node"
-      - name: Install local artifacts and test CLI
-        run: |
-          python scripts/package_smoke.py \
-            --wheel "${{ runner.temp }}"/package-smoke/python/*.whl \
-            --npm-package "${{ runner.temp }}"/package-smoke/node/*.tgz \
-            --fleet docs/fleet-config.example.json
+          python -c 'import os; from pathlib import Path; (Path(os.environ["ARTIFACT_ROOT"]) / "node").mkdir(parents=True, exist_ok=True)'
+          npm pack --pack-destination "$ARTIFACT_ROOT/node"
+      - name: Install local artifacts and exercise offline public CLI
+        env:
+          ARTIFACT_ROOT: ${{ runner.temp }}/package-smoke
+        run: python scripts/package_smoke.py --artifact-root "$ARTIFACT_ROOT" --fleet docs/fleet-config.example.json

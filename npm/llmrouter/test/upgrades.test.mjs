@@ -268,6 +268,38 @@ test("sidecar: healthz, decide, 400 and 404", async () => {
   });
 });
 
+test("sidecar: common JSON depth cap is quote-aware and preflights state", async () => {
+  await withServer({}, async (base, sc) => {
+    function body(arrayLevels, sessionId) {
+      let ignored = 0;
+      for (let i = 0; i < arrayLevels; i++) ignored = [ignored];
+      return { messages: [{ role: "user", content: '[{"escaped": "\\\"[]}"}]'.repeat(150) }],
+        session_id: sessionId, ignored_nested_metadata: ignored };
+    }
+    async function post(payload) {
+      return fetch(`${base}/decide`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
+    // Top-level object + 127 nested arrays = 128. Escaped quoted delimiters
+    // are prompt data and must not count toward the bound.
+    assert.equal((await post(body(127, "depth-boundary"))).status, 200);
+    const session = sc.engine.sessions.peek("sid:depth-boundary");
+    const before = [session.turnsSeen, session.observedCacheHitRate];
+    const rejected = await post({...body(128, "depth-boundary"),
+      observed_usage: {cache_read_tokens: 100, cache_write_tokens: 50}});
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).error, "invalid JSON or request body");
+    assert.deepEqual([session.turnsSeen, session.observedCacheHitRate], before);
+    assert.equal((await post(body(128, "depth-new"))).status, 400);
+    assert.equal(sc.engine.sessions.peek("sid:depth-new"), null);
+    assert.equal((await fetch(`${base}/healthz`)).status, 200);
+    assert.equal((await post(body(127, "depth-new"))).status, 200);
+    assert.ok(sc.engine.sessions.peek("sid:depth-new"));
+  });
+});
+
 test("sidecar: bearer token gate", async () => {
   await withServer({ token: "pw" }, async (base) => {
     assert.equal((await fetch(`${base}/healthz`)).status, 401);

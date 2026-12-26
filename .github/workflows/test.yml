@@ -12,55 +12,82 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.10", "3.13"]
+        # Keep in sync with the supported classifiers in llmrouter/pyproject.toml.
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -e "llmrouter[dev]"
+      - run: python -m pip install -e "llmrouter[dev]"
       - run: python -m pytest
         working-directory: llmrouter
+      - name: Python CLI default and learned eval baseline gates
+        working-directory: llmrouter
+        run: |
+          python -m llmrouter eval --data eval/v0/cases.jsonl --ci --json --baseline eval/v0/baseline.json
+          python -m llmrouter eval --data eval/v0/cases-learned.jsonl --quality-model eval/v0/quality-checkpoint.json --ci --json --baseline eval/v0/baseline-learned.json
 
   node:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
-        node: ["20", "24"]
+        # Preserve the package's Node 20 minimum and test the newer 22/24 lines.
+        node: ["20", "22", "24"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
         working-directory: npm/llmrouter
       - run: npm test
         working-directory: npm/llmrouter
+      - name: Node CLI default and learned eval baseline gates
+        working-directory: npm/llmrouter
+        run: |
+          node dist/cli.js eval --data ../../llmrouter/eval/v0/cases.jsonl --ci --json --baseline ../../llmrouter/eval/v0/baseline.json
+          node dist/cli.js eval --data ../../llmrouter/eval/v0/cases-learned.jsonl --quality-model ../../llmrouter/eval/v0/quality-checkpoint.json --ci --json --baseline ../../llmrouter/eval/v0/baseline-learned.json
+      - name: Issue self-claim workflow mock contracts
+        if: matrix.node == '24'
+        run: node --test scripts/issue-claim.test.mjs
 
   parity:
     runs-on: ubuntu-latest
     needs: [python, node]
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: pip install -e "llmrouter[dev]"
-      - run: python -m pytest
-        working-directory: llmrouter
-      - run: npm install --no-audit --no-fund
+      # The full unit suites and baseline gates already ran on each version.
+      - run: python -m pip install -e llmrouter
+      - run: npm ci --no-audit --no-fund
         working-directory: npm/llmrouter
       - run: npm run build
         working-directory: npm/llmrouter
       - name: cross-runtime parity
         run: |
           cd llmrouter && python scripts/parity_bundle.py
-          cd ../npm/llmrouter && node scripts/parity.mjs && node scripts/parity.mjs
+          cd ../npm/llmrouter && node scripts/parity.mjs
+      - name: Portable learned checkpoint CLI and sidecar parity
+        run: python llmrouter/scripts/sidecar_portable_quality.py
       - name: cross-runtime HTTP sidecar parity
         run: |
           python llmrouter/scripts/sidecar_http_parity.py
@@ -80,8 +107,3 @@ jobs:
           git diff --exit-code -- website/assets/engine website/assets/llmrouter-demo.js
           test -z "$(git status --porcelain -- website/assets/engine website/assets/llmrouter-demo.js)"
           node --test website/tests/*.test.mjs
-      - name: eval suite drift gate
-        run: |
-          cd llmrouter
-          python -m llmrouter eval --data eval/v0/cases.jsonl --ci --json --baseline eval/v0/baseline.json
-          python -m llmrouter eval --data eval/v0/cases-learned.jsonl --quality-model eval/v0/quality-checkpoint.json --ci --json --baseline eval/v0/baseline-learned.json

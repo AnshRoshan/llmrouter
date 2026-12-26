@@ -38,7 +38,7 @@ import { VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
-const MAX_V2_JSON_DEPTH = 128;
+const MAX_JSON_DEPTH = 128;
 const STRICT_V2_PATHS = new Set(["/decide/v2", "/feedback/v2", "/feedback/v2/final"]);
 const AFFINITY_PATHS = new Set(["/decide/v2/affinity", "/feedback/v2/affinity", "/feedback/v2/affinity/final"]);
 const AFFINITY_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1"]);
@@ -216,7 +216,7 @@ function isObject(value: unknown): value is Record<string, any> {
 }
 
 /** Bound nesting before JSON.parse and the duplicate-key scanner allocate. */
-function checkV2Depth(text: string): void {
+function checkJsonDepth(text: string): void {
   let depth = 0, quoted = false, escaped = false;
   for (let i = 0; i < text.length; i++) {
     const char = text[i];
@@ -226,7 +226,7 @@ function checkV2Depth(text: string): void {
       else if (char === '"') quoted = false;
     } else if (char === '"') quoted = true;
     else if (char === "{" || char === "[") {
-      if (++depth > MAX_V2_JSON_DEPTH) throw new Error("payload JSON nesting exceeds limit");
+      if (++depth > MAX_JSON_DEPTH) throw new Error("payload JSON nesting exceeds limit");
     } else if (char === "}" || char === "]") depth--;
   }
   // JSON.parse still validates syntax, structure and escapes.
@@ -770,7 +770,9 @@ export function createDecideServer(options: {
         const strictV2 = STRICT_V2_PATHS.has(path) || AFFINITY_PATHS.has(path)
           || (path === "/decide" && engine.identity.scheme === CANONICAL_V2);
         const text = await readBody(req);
-        if (strictV2) checkV2Depth(text);
+        // Match the common HTTP nesting bound before allocating the JSON tree,
+        // including when using the legacy duplicate-key/numeric parser rules.
+        checkJsonDepth(text);
         payload = JSON.parse(text);
         // JSON.parse has already checked syntax, but silently accepts
         // duplicate keys. Reuse our strict raw-key scanner before any v2

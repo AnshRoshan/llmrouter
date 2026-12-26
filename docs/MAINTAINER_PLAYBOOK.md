@@ -61,7 +61,8 @@ current owner.
 To test workflow changes locally, run
 `node --test scripts/issue-claim.test.mjs` from the repository root. It
 exercises the actual script against mocked GitHub APIs without a token or
-network. The live `issue_comment` workflow is activated only once its
+network. The regular Node 24 CI lane runs these same mock contracts. The
+live `issue_comment` workflow is activated only once its
 definition is on the default branch; a draft PR cannot demonstrate a live
 claim. Review the script and pinned official action before merging.
 
@@ -99,8 +100,20 @@ of their check jobs finish successfully on the reviewed revision:
 
 | Workflow | Check names |
 | --- | --- |
-| test | `python (3.10)`, `python (3.13)`, `node (20)`, `node (24)`, `parity` |
-| gateway observation eval | `gateway-observation-report (3.10)`, `gateway-observation-report (3.13)` |
+| test | `python (3.10)`, `python (3.11)`, `python (3.12)`, `python (3.13)`, `python (3.14)`, `node (20)`, `node (22)`, `node (24)`, `parity` |
+| gateway observation eval | `gateway-observation-report (3.10)`, `gateway-observation-report (3.13)`, `gateway-observation-report (3.14)` |
+
+These are independent Linux version lanes, not a Cartesian matrix. The Python
+versions match the package's declared classifiers; Node 20 remains the package
+minimum and 22/24 are additional tested lines. Every core lane runs its full
+unit suite and the default and learned offline CLI baseline gates. The single
+parity lane checks cross-runtime decisions/eval reports, an actually trained
+portable v2 checkpoint loaded by both CLIs and loopback sidecars, and the
+generated browser engine without repeating full unit suites. The portable
+checkpoint check compares selected routes and learned quality on the shared
+synthetic fixtures, not the legacy modeled prompt-cost differences.
+The gateway reporter uses standard-library synthetic fixtures, not realized
+provider quality, billing or savings evidence.
 
 Also require every applicable path-filtered check to succeed:
 [LiteLLM SDK](../.github/workflows/litellm-integration.yml),
@@ -108,8 +121,16 @@ Also require every applicable path-filtered check to succeed:
 [Bifrost full host](../.github/workflows/bifrost-host-smoke.yml),
 [Agentgateway](../.github/workflows/agentgateway-integration.yml) and
 [no-publish release validation](../.github/workflows/release-validation.yml).
-Inspect the workflow path filters and the change itself. If a relevant
-integration was not covered by CI, run the documented validation separately.
+The no-publish artifact validation runs for relevant packaging/test-workflow
+changes or on explicit manual dispatch. It builds a wheel from its sdist and
+packs npm artifacts, then installs both locally without dependencies or a
+registry and tests offline CLI stdin and authenticated loopback outcome receipts
+outside the checkout. Its four OS/version pairs are Linux 3.10/20 and 3.14/24,
+Windows 3.12/22 and macOS 3.13/24. On Windows the expected npm shim must exist;
+the installed CLI JS entry runs directly through Node for process cleanup.
+This does not exercise live providers or imply every OS/version combination
+has been tested. Inspect the workflow path filters and the change itself. If a
+relevant integration was not covered by CI, run the documented validation separately.
 An absent, skipped, cancelled or awaiting-approval check is not a successful
 test. Rerun transient infrastructure failures; investigate regressions rather
 than waiving the gate.
@@ -192,7 +213,7 @@ this document does not activate or assert any settings.
   Avoid broad bypass privileges. A maintainer cannot approve their own PR;
   a single-owner project needs a second trusted reviewer for owner-authored
   changes if independent reviews are mandatory.
-- Use the seven always-running check job names above, selecting the expected
+- Use the twelve always-running check job names above, selecting the expected
   GitHub Actions source where available. Reconfirm the names when editing CI.
   Do not make path-filtered jobs unconditional required checks: an irrelevant
   path filter can leave them indefinitely pending. Keep relevant integration
