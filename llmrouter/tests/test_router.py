@@ -1,6 +1,9 @@
 """The facade: async execution, failover, learning, and the adapters."""
 from __future__ import annotations
 
+import asyncio
+import json
+
 import pytest
 
 from llmrouter import (
@@ -106,6 +109,32 @@ class TestDecisionOnly:
 
 
 class TestAsyncExecution:
+    @pytest.mark.asyncio
+    async def test_out_of_order_completions_keep_feedback_provenance(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        class DelayedFirst(FakeTransport):
+            async def post(self, url, **kw):
+                if not entered.is_set():
+                    entered.set()
+                    await release.wait()
+                return await super().post(url, **kw)
+
+        router = make_router(DelayedFirst())
+        first = asyncio.create_task(router.acomplete(
+            [Message("user", "first task")], session_id="first", workload="chat"))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        try:
+            await router.acomplete([Message("user", "second task")],
+                                   session_id="second", workload="chat")
+        finally:
+            release.set()
+        await first
+        router.report_feedback("first", misrouted=False)
+        row = json.loads(router.export_feedback())
+        assert (row["session_id"], row["text"], row["model"]) == (
+            "first", "first task", router.last_decision.model_id)
+
     @pytest.mark.asyncio
     async def test_round_trip_and_learning(self):
         transport = FakeTransport()

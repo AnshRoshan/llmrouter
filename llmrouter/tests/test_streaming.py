@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
-from llmrouter import Message, Router, StreamChunk
+from llmrouter import Message, Router, RoutingRequest, StreamChunk
 from llmrouter.adapters import OpenAIAdapter, AnthropicAdapter, parse_sse_line
 
 
@@ -120,6 +120,23 @@ def test_anthropic_stream_yields_and_learns():
     assert sess.pinned_model == router.last_decision.model_id
     assert sess.turns_seen == 1
     assert sess.observed_cache_hit_rate == pytest.approx(4000 / 4200)
+
+
+def test_stream_completion_remembers_its_own_feedback_context():
+    router = Router.with_defaults(anthropic_key="k", transport=FakeStreamingClient(ANTHROPIC_LINES))
+
+    async def interleave():
+        stream = router.astream([Message("user", "stream fixture")], session_id="stream")
+        await anext(stream)
+        router.decide(RoutingRequest(messages=(Message("user", "other fixture"),),
+                                     session_id="other"))
+        await _collect(stream)
+
+    asyncio.run(interleave())
+    router.report_feedback("stream", misrouted=False)
+    row = json.loads(router.export_feedback())
+    assert (row["session_id"], row["text"], row["model"]) == (
+        "stream", "stream fixture", router.last_decision.model_id)
 
 
 def test_openai_stream_adds_usage_and_parses():
