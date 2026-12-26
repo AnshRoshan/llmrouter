@@ -157,12 +157,62 @@ export function feedbackReceiptPayload(receipt: FeedbackReceipt): { replayed: bo
   return { replayed: receipt.replayed };
 }
 
+export interface FinalOutcome {
+  readonly request_id: string;
+  readonly decision_id: string;
+  readonly final_event_id: string;
+  readonly outcome: FeedbackOutcome;
+  readonly served_attempt_id?: string;
+}
+
+export function normalizeFinalOutcome(payload: unknown): FinalOutcome {
+  try {
+    const obj = shape(payload, ["request_id", "decision_id", "final_event_id", "outcome"],
+                      ["served_attempt_id"]);
+    if (typeof obj.outcome !== "string" || !OUTCOMES.has(obj.outcome)
+        || Object.hasOwn(obj, "served_attempt_id") !== (obj.outcome === "succeeded")) {
+      throw bad();
+    }
+    return Object.freeze({
+      request_id: opaque(obj.request_id),
+      decision_id: opaque(obj.decision_id),
+      final_event_id: opaque(obj.final_event_id),
+      outcome: obj.outcome as FeedbackOutcome,
+      ...(Object.hasOwn(obj, "served_attempt_id") ? { served_attempt_id: opaque(obj.served_attempt_id) } : {}),
+    });
+  } catch (error) {
+    if (error instanceof OutcomeLedgerError) throw bad("invalid_finalization");
+    throw error;
+  }
+}
+
+export interface FinalReceipt {
+  readonly decision: IssuedDecision;
+  readonly final: FinalOutcome;
+  /** Recorded actual attempt/usage; absent for failed/cancelled delivery. */
+  readonly served_attempt?: FeedbackEvent;
+  readonly replayed: boolean;
+  readonly should_forward: boolean;
+}
+
+export function finalReceiptPayload(receipt: FinalReceipt): { replayed: boolean } {
+  return { replayed: receipt.replayed };
+}
+
+interface RequestBinding {
+  refs: number;
+  finalDecisionId?: string;
+  finalEventId?: string;
+}
+
 interface Entry {
   readonly issued: IssuedDecision;
   readonly scopeTag: string;
   readonly expiresAt: number;
   readonly events: Map<string, FeedbackEvent>;
   readonly attempts: Set<string>;
+  final?: FinalOutcome;
+  servedAttempt?: FeedbackEvent;
 }
 
 export interface OutcomeLedgerOptions {
@@ -197,6 +247,9 @@ export class OutcomeLedger {
   private readonly scopeSecret = randomBytes(32);
   private readonly entries = new Map<string, Entry>();
   private readonly eventIndex = new Map<string, string>();
+  private readonly requests = new Map<string, RequestBinding>();
+  // Final event IDs occupy a separate namespace from attempt event IDs.
+  private readonly finalEventIndex = new Map<string, string>();
 
   constructor(options: OutcomeLedgerOptions = {}) {
     this.ttlS = nonNegative(options.ttl_s ?? DEFAULT_TTL_S);
@@ -243,6 +296,15 @@ export class OutcomeLedger {
       for (const eventId of entry.events.keys()) {
         this.eventIndex.delete(this.indexKey(entry.scopeTag, eventId));
       }
+      const requestKey = this.indexKey(entry.scopeTag, entry.issued.request_id);
+      const binding = this.requests.get(requestKey)!;
+      binding.refs -= 1;
+      if (binding.refs === 0) {
+        if (binding.finalEventId !== undefined) {
+          this.finalEventIndex.delete(this.indexKey(entry.scopeTag, binding.finalEventId));
+        }
+        this.requests.delete(requestKey);
+      }
     }
   }
 
@@ -283,6 +345,10 @@ export class OutcomeLedger {
       issued, scopeTag, expiresAt: now + this.ttlS,
       events: new Map(), attempts: new Set(),
     });
+    const requestKey = this.indexKey(scopeTag, requestId);
+    const binding = this.requests.get(requestKey) ?? { refs: 0 };
+    binding.refs += 1;
+    this.requests.set(requestKey, binding);
     return issued;
   }
 
@@ -319,5 +385,68 @@ export class OutcomeLedger {
     entry.attempts.add(event.attempt_id);
     this.eventIndex.set(index, event.decision_id);
     return Object.freeze({ decision: issued, event, replayed: false, should_forward: true });
+  }
+
+  /**
+   * Accept one authoritative terminal request result. Success must reference
+   * an accepted successful attempt belonging to the decision. This accepts
+   * the trusted gateway's final-served attribution; it does not infer a
+   * winner or mutate session state. Late attempts cannot change the result.
+   */
+  finalize(scope: string, payload: unknown): FinalReceipt {
+    const scopeTag = this.scopeTag(scope);
+    const result = normalizeFinalOutcome(payload);
+    this.prune(this.readClock());
+    const entry = this.entries.get(result.decision_id);
+    if (entry === undefined || !timingSafeEqual(Buffer.from(entry.scopeTag, "hex"), Buffer.from(scopeTag, "hex"))) {
+      throw new OutcomeLedgerError(404, "decision_not_found");
+    }
+    const issued = entry.issued;
+    if (result.request_id !== issued.request_id) throw new OutcomeLedgerError(409, "request_conflict");
+
+    const eventKey = this.indexKey(scopeTag, result.final_event_id);
+    const previously = this.finalEventIndex.get(eventKey);
+    if (previously !== undefined) {
+      if (previously !== result.decision_id || entry.final === undefined
+          || JSON.stringify(entry.final) !== JSON.stringify(result)) {
+        throw new OutcomeLedgerError(409, "final_event_conflict");
+      }
+      return Object.freeze({
+        decision: issued, final: entry.final,
+        ...(entry.servedAttempt === undefined ? {} : { served_attempt: entry.servedAttempt }),
+        replayed: true, should_forward: false,
+      });
+    }
+    const binding = this.requests.get(this.indexKey(scopeTag, result.request_id))!;
+    if (binding.finalDecisionId !== undefined) throw new OutcomeLedgerError(409, "request_final_conflict");
+
+    let servedAttempt: FeedbackEvent | undefined;
+    if (result.served_attempt_id !== undefined) {
+      for (const event of entry.events.values()) {
+        if (event.attempt_id === result.served_attempt_id) {
+          servedAttempt = event;
+          break;
+        }
+      }
+      if (servedAttempt === undefined) {
+        // Reordered delivery: no final ID is reserved if the attempt is missing.
+        throw new OutcomeLedgerError(409, "served_attempt_not_found");
+      }
+      if (servedAttempt.outcome !== "succeeded") {
+        throw new OutcomeLedgerError(409, "served_attempt_not_successful");
+      }
+    }
+
+    // Commit acceptance before a caller can attempt external application.
+    entry.final = result;
+    entry.servedAttempt = servedAttempt;
+    binding.finalDecisionId = result.decision_id;
+    binding.finalEventId = result.final_event_id;
+    this.finalEventIndex.set(eventKey, result.decision_id);
+    return Object.freeze({
+      decision: issued, final: result,
+      ...(servedAttempt === undefined ? {} : { served_attempt: servedAttempt }),
+      replayed: false, should_forward: true,
+    });
   }
 }

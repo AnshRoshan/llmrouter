@@ -40,6 +40,7 @@ from .adapters import Usage
 
 from . import __version__
 from .learning import QualityModel
+from .outcomes import OutcomeLedger, OutcomeLedgerError, RoutePair
 from .router import Router
 from .trace import DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES, TraceSink
 from .traceview import metrics_text, render_live_html
@@ -49,6 +50,10 @@ MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
 CAPABILITIES = ("allowed_pairs_v1",)
 CAPABILITY_HEADER = "X-LLMRouter-Capabilities"
+# A server instance authenticates one gateway trust domain via its bearer
+# token. Never accept a tenant or scope from an untrusted request field.
+_OUTCOME_SCOPE = "authenticated-gateway"
+_OUTCOME_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}", re.ASCII)
 MAX_SAFE_INTEGER = (1 << 53) - 1
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens",
                    "cache_write_tokens")
@@ -212,7 +217,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "version": __version__,
                 "models": len(self.server.router.prices),
                 "backends": len(self.server.router.backends),
-                "capabilities": list(CAPABILITIES),
+                "capabilities": list(self.server.capabilities),
             })
         if self.path.split("?", 1)[0] == "/stats":
             return self._send(200, self.server.router.stats())
@@ -233,16 +238,20 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
-        if self.path.split("?", 1)[0] != "/decide":
+        path = self.path.split("?", 1)[0]
+        if path != "/decide" and not (
+            self.server.outcome_ledger is not None
+            and path in ("/decide/v2", "/feedback/v2")
+        ):
             return self._send(404, {"error": "not found"})
         if not self.server.slots.acquire(blocking=False):
             return self._send(503, {"error": "sidecar saturated; retry shortly"})
         try:
-            return self._decide()
+            return self._decide(path)
         finally:
             self.server.slots.release()
 
-    def _decide(self) -> None:
+    def _decide(self, path: str) -> None:
         try:
             length = int(self.headers.get("content-length") or 0)
             if length <= 0 or length > MAX_BODY_BYTES:
@@ -256,6 +265,11 @@ class _Handler(BaseHTTPRequestHandler):
             # handler thread with an unhandled 500.
             return self._send(400, {"error": f"invalid JSON: {exc}"})
 
+        if path == "/decide/v2":
+            return self._decide_v2(payload)
+        if path == "/feedback/v2":
+            return self._feedback_v2(payload)
+
         # Batch form: {"requests": [RoutingRequest, ...]} -> {"decisions":
         # [Decision, ...]}. One round-trip for gateways scoring a fan-out
         # (retry probes, A/B shards, the eval harness). Single-request form
@@ -264,6 +278,74 @@ class _Handler(BaseHTTPRequestHandler):
             return self._decide_batch(payload)
 
         return self._decide_one(payload)
+
+    def _decide_v2(self, payload: Mapping[str, Any]) -> None:
+        ledger = self.server.outcome_ledger
+        assert ledger is not None
+        # A v2 plan is not an execution or v1 usage update. Keep it single,
+        # explicitly allowlisted, authenticated and session-stateless.
+        if any(key in payload for key in ("requests", "observed_usage", "scope")):
+            return self._send(400, {"error": "invalid_plan"})
+        rid = payload.get("request_id")
+        if not isinstance(rid, str) or not _OUTCOME_ID.fullmatch(rid):
+            return self._send(400, {"error": "invalid_plan"})
+        try:
+            req, _, _ = _parse_request(payload, self.server.router)
+            if req.constraints.allowed_pairs is None:
+                return self._send(400, {"error": "invalid_plan"})
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return self._send(400, {"error": "invalid_plan"})
+        try:
+            with self.server.lock:
+                router = self.server.router
+                # Do not read/pin session affinity or persist a planned route.
+                # Outcome reports alone do not identify the final served result.
+                decision = router.engine.decide(req, session=None, stateless=True)
+                planned = RoutePair(decision.model_id, decision.backend_id)
+                issued = ledger.issue(
+                    _OUTCOME_SCOPE, request_id=rid, planned=planned,
+                    authorized_pairs=[
+                        RoutePair(c.model_id, c.backend_id) for c in decision.candidates
+                    ],
+                )
+                if router._trace is not None:
+                    router._trace.write("outcome_plan", {
+                        "request_id": rid, "decision_id": issued.decision_id,
+                        "planned": planned.to_payload(),
+                        "authorized_pair_count": len(issued.authorized_pairs),
+                        "session_learning": False,
+                    })
+        except OutcomeLedgerError as exc:
+            return self._send(exc.status, {"error": exc.code})
+        except RuntimeError:
+            return self._send(422, {"error": "unroutable"})
+        return self._send(200, {
+            **decision.to_payload(), "request_id": rid,
+            "decision_id": issued.decision_id, "session_learning": False,
+        }, extra_headers={
+            "X-Request-Id": rid, CAPABILITY_HEADER: ",".join(self.server.capabilities),
+        })
+
+    def _feedback_v2(self, payload: Mapping[str, Any]) -> None:
+        ledger = self.server.outcome_ledger
+        assert ledger is not None
+        try:
+            # Protect trace serialization from interleaving with legacy
+            # decisions; ledger acceptance itself is atomic under its lock.
+            with self.server.lock:
+                receipt = ledger.record(_OUTCOME_SCOPE, payload)
+                trace = self.server.router._trace
+                if trace is not None and receipt.should_forward:
+                    trace.write("outcome", {
+                        **receipt.event.to_payload(),
+                        "planned": receipt.decision.planned.to_payload(),
+                        "learning_applied": False,
+                    })
+        except OutcomeLedgerError as exc:
+            return self._send(exc.status, {"error": exc.code})
+        # Never imply durable or final-served learning from a single attempt.
+        return self._send(200, {**receipt.to_payload(), "learning_applied": False},
+                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
 
     def _apply(self, req: RoutingRequest, usage: Usage | None,
                request_id: str | None) -> Mapping[str, Any]:
@@ -299,7 +381,7 @@ class _Handler(BaseHTTPRequestHandler):
                 decision = self._apply(req, usage, request_id)
         except RuntimeError as exc:  # every candidate filtered out
             return self._send(422, {"error": str(exc)})
-        headers = {CAPABILITY_HEADER: ",".join(CAPABILITIES)}
+        headers = {CAPABILITY_HEADER: ",".join(self.server.capabilities)}
         if request_id is not None:
             headers["X-Request-Id"] = request_id
         return self._send(200, decision, extra_headers=headers)
@@ -322,7 +404,7 @@ class _Handler(BaseHTTPRequestHandler):
             # have updated state. A batch is not a transaction.
             return self._send(422, {"error": str(exc)})
         return self._send(200, {"decisions": decisions},
-                          extra_headers={CAPABILITY_HEADER: ",".join(CAPABILITIES)})
+                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
 
 
 class _Sidecar(ThreadingHTTPServer):
@@ -330,11 +412,14 @@ class _Sidecar(ThreadingHTTPServer):
 
     def __init__(self, router: Router, host: str, port: int,
                  token: str | None, verbose: bool,
-                 max_concurrent: int = MAX_CONCURRENT_REQUESTS) -> None:
+                 max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+                 outcome_ledger: OutcomeLedger | None = None) -> None:
         super().__init__((host, port), _Handler)
         self.router = router
         self.token = token
         self.verbose = verbose
+        self.outcome_ledger = outcome_ledger
+        self.capabilities = CAPABILITIES + (("outcomes_v2",) if outcome_ledger is not None else ())
         # SessionStore and BackendHealth are plain dicts — one lock keeps the
         # decide+learn critical section honest under ThreadingHTTPServer.
         self.lock = threading.Lock()
@@ -384,7 +469,10 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
                   token: str | None = None, verbose: bool = False,
-                  max_concurrent: int = MAX_CONCURRENT_REQUESTS) -> _Sidecar:
+                  max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+                  outcome_ledger: OutcomeLedger | None = None) -> _Sidecar:
+    if outcome_ledger is not None and not token:
+        raise ValueError("outcomes v2 requires an authenticated gateway token")
     if host not in LOOPBACK_HOSTS and not token:
         raise ValueError(
             f"refusing to bind {host!r} without --token: an unauthenticated "
@@ -392,7 +480,7 @@ def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
             "API (the Bifrost CVE-2026-90898 class). Bind 127.0.0.1 or pass "
             "a token."
         )
-    return _Sidecar(router, host, port, token, verbose, max_concurrent)
+    return _Sidecar(router, host, port, token, verbose, max_concurrent, outcome_ledger)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -404,13 +492,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         trace_redact=args.trace_redact,
         fleet_config_path=getattr(args, "fleet_config", None),
     )
-    httpd = create_server(router, args.host, args.port, args.token, args.verbose)
+    outcome_ledger = (OutcomeLedger(
+        ttl_s=args.outcomes_ttl_s, max_decisions=args.outcomes_max_decisions,
+        max_pairs=args.outcomes_max_pairs, max_attempts=args.outcomes_max_attempts,
+    ) if getattr(args, "outcomes_v2", False) else None)
+    httpd = create_server(router, args.host, args.port, args.token, args.verbose,
+                          outcome_ledger=outcome_ledger)
     where = f"http://{args.host}:{args.port}"
     print(f"llmrouter decide-sidecar on {where}  "
           f"(POST {where}/decide, GET {where}/stats, GET {where}/metrics, "
           f"GET {where}/ui, GET {where}/healthz)"
           + ("  [auth: bearer token required]" if args.token else "")
-          + (f"  [trace: {args.trace}]" if args.trace else ""))
+          + (f"  [trace: {args.trace}]" if args.trace else "")
+          + ("  [outcomes v2: /decide/v2, /feedback/v2; stateless]" if outcome_ledger else ""))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -449,6 +543,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trace-redact", action="store_true",
                         dest="trace_redact",
                         help="replace prompt text with a sha256 prefix")
+    parser.add_argument("--outcomes-v2", action="store_true",
+                        help="enable authenticated stateless decision/attempt feedback v2")
+    parser.add_argument("--outcomes-ttl-s", type=float, default=3600)
+    parser.add_argument("--outcomes-max-decisions", type=int, default=1024)
+    parser.add_argument("--outcomes-max-pairs", type=int, default=64)
+    parser.add_argument("--outcomes-max-attempts", type=int, default=16)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     return cmd_serve(args)

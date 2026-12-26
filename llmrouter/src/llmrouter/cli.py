@@ -890,6 +890,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="trace every Nth decision when N > 1")
     p.add_argument("--trace-redact", action="store_true", dest="trace_redact",
                    help="replace prompt text with a sha256 prefix")
+    p.add_argument("--outcomes-v2", action="store_true",
+                   help="enable authenticated stateless decision/attempt feedback v2")
+    p.add_argument("--outcomes-ttl-s", type=float, default=3600)
+    p.add_argument("--outcomes-max-decisions", type=int, default=1024)
+    p.add_argument("--outcomes-max-pairs", type=int, default=64)
+    p.add_argument("--outcomes-max-attempts", type=int, default=16)
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(func=_cmd_serve)
 

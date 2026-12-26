@@ -208,6 +208,75 @@ class FeedbackReceipt:
         return {"replayed": self.replayed}
 
 
+@dataclass(frozen=True)
+class FinalOutcome:
+    """The gateway's authoritative final delivered result for a request."""
+
+    request_id: str
+    decision_id: str
+    final_event_id: str
+    outcome: str
+    served_attempt_id: str | None = None
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> FinalOutcome:
+        try:
+            obj = _shape(payload, ("request_id", "decision_id", "final_event_id", "outcome"),
+                         ("served_attempt_id",))
+            outcome = obj["outcome"]
+            if not isinstance(outcome, str) or outcome not in _OUTCOMES:
+                raise _bad()
+            # A final success names a known attempt. Failed/cancelled delivery
+            # has no winner, even if an upstream hedge completed successfully.
+            if ("served_attempt_id" in obj) != (outcome == "succeeded"):
+                raise _bad()
+            return cls(
+                request_id=_opaque(obj["request_id"]),
+                decision_id=_opaque(obj["decision_id"]),
+                final_event_id=_opaque(obj["final_event_id"]),
+                outcome=outcome,
+                served_attempt_id=(_opaque(obj["served_attempt_id"])
+                                   if "served_attempt_id" in obj else None),
+            )
+        except OutcomeLedgerError:
+            raise _bad("invalid_finalization") from None
+
+    def to_payload(self) -> dict[str, Any]:
+        result = {
+            "request_id": self.request_id, "decision_id": self.decision_id,
+            "final_event_id": self.final_event_id, "outcome": self.outcome,
+        }
+        if self.served_attempt_id is not None:
+            result["served_attempt_id"] = self.served_attempt_id
+        return result
+
+
+@dataclass(frozen=True)
+class FinalReceipt:
+    decision: IssuedDecision
+    final: FinalOutcome
+    # The recorded attempt, not new usage/route data trusted from the final
+    # event. Only future generation-guarded learning should consume this.
+    served_attempt: FeedbackEvent | None
+    replayed: bool
+
+    @property
+    def should_forward(self) -> bool:
+        return not self.replayed
+
+    def to_payload(self) -> dict[str, bool]:
+        return {"replayed": self.replayed}
+
+
+@dataclass
+class _RequestBinding:
+    # One binding per scope+request with at least one live decision; retain
+    # the final reservation until all decisions for the request expire.
+    refs: int = 0
+    final_decision_id: str | None = None
+    final_event_id: str | None = None
+
+
 @dataclass
 class _Entry:
     issued: IssuedDecision
@@ -215,6 +284,8 @@ class _Entry:
     expires_at: float
     events: dict[str, FeedbackEvent] = field(default_factory=dict)
     attempts: set[str] = field(default_factory=set)
+    final: FinalOutcome | None = None
+    served_attempt: FeedbackEvent | None = None
 
 
 class OutcomeLedger:
@@ -247,6 +318,9 @@ class OutcomeLedger:
         # Event IDs are unique within their authenticated scope for all live
         # decisions. Remove their index entries when the decision expires.
         self._event_index: dict[tuple[bytes, str], str] = {}
+        self._requests: dict[tuple[bytes, str], _RequestBinding] = {}
+        # A separate ID namespace for request-final events, not attempt events.
+        self._final_event_index: dict[tuple[bytes, str], str] = {}
         self._lock = threading.Lock()
 
     def _scope_tag(self, scope: str) -> bytes:
@@ -284,6 +358,13 @@ class OutcomeLedger:
             self._entries.pop(decision_id)
             for event_id in entry.events:
                 self._event_index.pop((entry.scope_tag, event_id), None)
+            request_key = (entry.scope_tag, entry.issued.request_id)
+            binding = self._requests[request_key]
+            binding.refs -= 1
+            if binding.refs == 0:
+                if binding.final_event_id is not None:
+                    self._final_event_index.pop((entry.scope_tag, binding.final_event_id), None)
+                del self._requests[request_key]
 
     def issue(self, scope: str, *, request_id: str, planned: RoutePair,
               authorized_pairs: Sequence[RoutePair],
@@ -326,6 +407,8 @@ class OutcomeLedger:
             self._entries[decision_id] = _Entry(
                 issued=issued, scope_tag=scope_tag, expires_at=now + self._ttl_s,
             )
+            binding = self._requests.setdefault((scope_tag, request_id), _RequestBinding())
+            binding.refs += 1
             return issued
 
     def record(self, scope: str,
@@ -373,5 +456,58 @@ class OutcomeLedger:
             return FeedbackReceipt(issued, event, replayed=False)
 
 
+    def finalize(self, scope: str,
+                 final: FinalOutcome | Mapping[str, Any]) -> FinalReceipt:
+        """Record an authoritative terminal request result, once per scope/request.
+
+        A success references an already accepted successful attempt on the
+        decision. Late attempts remain valid but cannot change a final winner.
+        This operation is still process-local acceptance, not a durable or
+        generation-guarded session update. Only the surrounding trusted gateway
+        knows which successful completion was ultimately served.
+        """
+        scope_tag = self._scope_tag(scope)
+        obj = final.to_payload() if isinstance(final, FinalOutcome) else final
+        result = FinalOutcome.from_payload(obj)
+        with self._lock:
+            self._prune(self._read_clock())
+            entry = self._entries.get(result.decision_id)
+            if entry is None or not hmac.compare_digest(entry.scope_tag, scope_tag):
+                raise OutcomeLedgerError(404, "decision_not_found")
+            issued = entry.issued
+            if result.request_id != issued.request_id:
+                raise OutcomeLedgerError(409, "request_conflict")
+            event_key = (scope_tag, result.final_event_id)
+            previously = self._final_event_index.get(event_key)
+            if previously is not None:
+                if previously != result.decision_id or entry.final != result:
+                    raise OutcomeLedgerError(409, "final_event_conflict")
+                return FinalReceipt(issued, entry.final, entry.served_attempt, replayed=True)
+            binding = self._requests[(scope_tag, result.request_id)]
+            if binding.final_decision_id is not None:
+                raise OutcomeLedgerError(409, "request_final_conflict")
+
+            served_attempt = None
+            if result.served_attempt_id is not None:
+                served_attempt = next((event for event in entry.events.values()
+                                       if event.attempt_id == result.served_attempt_id), None)
+                if served_attempt is None:
+                    # Feedback may be reordered; do not reserve the final event
+                    # until the upstream terminal report can be validated.
+                    raise OutcomeLedgerError(409, "served_attempt_not_found")
+                if served_attempt.outcome != "succeeded":
+                    raise OutcomeLedgerError(409, "served_attempt_not_successful")
+
+            # No callback/await before this in-memory commitment. Replays are
+            # not forwarded if later learning application fails or crashes.
+            entry.final = result
+            entry.served_attempt = served_attempt
+            binding.final_decision_id = result.decision_id
+            binding.final_event_id = result.final_event_id
+            self._final_event_index[event_key] = result.decision_id
+            return FinalReceipt(issued, result, served_attempt, replayed=False)
+
+
 __all__ = ["RoutePair", "FeedbackUsage", "FeedbackEvent", "IssuedDecision",
-           "FeedbackReceipt", "OutcomeLedger", "OutcomeLedgerError"]
+           "FeedbackReceipt", "FinalOutcome", "FinalReceipt", "OutcomeLedger",
+           "OutcomeLedgerError"]
