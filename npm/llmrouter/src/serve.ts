@@ -22,6 +22,7 @@ import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { QualityModel } from "./learning.js";
 import { PriceRegistry } from "./pricing.js";
+import { loadFleet } from "./fleet_config.js";
 import { WorkloadResolver } from "./signals.js";
 import { restoreSnapshot, takeSnapshot, type Snapshot } from "./store.js";
 import { decisionFields, TraceSink, usageFields } from "./trace.js";
@@ -45,7 +46,15 @@ export interface Sidecar {
 
 export function buildEngine(
   qualityModel: QualityModel | null = null, config?: RouterConfig,
+  fleetConfigPath?: string | null,
 ): PolicyEngine {
+  if (fleetConfigPath != null) {
+    const { prices, backends } = loadFleet(fleetConfigPath);
+    return new PolicyEngine(
+      prices, backends, new WorkloadResolver(), config ?? DEFAULT_CONFIG,
+      null, qualityModel,
+    );
+  }
   const prices = new PriceRegistry();
   const ids = prices.ids();
   const backends = new BackendRegistry([
@@ -197,6 +206,7 @@ export function createDecideServer(options: {
   port?: number;
   token?: string | null;
   qualityModelPath?: string | null;
+  fleetConfigPath?: string | null;
   statePath?: string | null;
   tracePath?: string | null;
   traceMaxBytes?: number;
@@ -209,7 +219,10 @@ export function createDecideServer(options: {
   const qualityModel = options.qualityModelPath
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
     : null;
-  const engine = options.engine ?? buildEngine(qualityModel);
+  if (options.engine && options.fleetConfigPath != null) {
+    throw new Error("choose either an explicit engine or fleetConfigPath, not both");
+  }
+  const engine = options.engine ?? buildEngine(qualityModel, undefined, options.fleetConfigPath);
   const trace = options.tracePath
     ? new TraceSink(options.tracePath, options.traceMaxBytes
       ?? DEFAULT_TRACE_MAX_BYTES, options.traceMaxFiles ?? DEFAULT_TRACE_MAX_FILES,
@@ -390,10 +403,17 @@ export function serveMain(argv: string[]): number {
   };
   const host = get("host") ?? "127.0.0.1";
   const port = Number(get("port") ?? 8787);
+  const fleetFlags = argv.filter(arg => arg === "--fleet-config");
+  const fleetConfigPath = get("fleet-config");
+  if (fleetFlags.length > 1 || (fleetFlags.length === 1 &&
+      (!fleetConfigPath || fleetConfigPath.startsWith("--")))) {
+    throw new Error("--fleet-config requires one JSON file");
+  }
   const sc = createDecideServer({
     host,
     token: get("token") ?? null,
     qualityModelPath: get("quality-model") ?? null,
+    fleetConfigPath: fleetConfigPath ?? null,
     statePath: get("state") ?? null,
     tracePath: get("trace") ?? null,
     traceMaxBytes: get("trace-max-mb")

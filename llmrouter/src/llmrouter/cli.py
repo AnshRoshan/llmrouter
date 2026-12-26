@@ -870,6 +870,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="require Authorization: Bearer <token>")
     p.add_argument("--quality-model", default=None,
                    help="score with trained quality heads from a checkpoint")
+    p.add_argument("--fleet-config", default=None, metavar="FILE",
+                   help="explicit operator fleet JSON (no bundled defaults)")
     p.add_argument("--state", default=None,
                    help="JSON file for durable session/health state")
     p.add_argument("--trace", default=None,

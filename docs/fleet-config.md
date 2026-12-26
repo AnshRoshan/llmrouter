@@ -12,8 +12,7 @@ credential selection, and actual billing remain authoritative.
 The [example](fleet-config.example.json) uses **invented** model/backend IDs,
 rates, priors and latency. Replace all of them with your approved deployment
 mappings and calibrated assumptions. This is optional; default constructors
-and the existing default sidecar remain unchanged. CLI/HTTP wiring is tracked
-separately in the integration epic.
+and the existing default sidecar remain unchanged. The HTTP sidecar can load the same file in both runtimes (see below).
 
 ## JSON input
 
@@ -95,8 +94,7 @@ const { prices, backends } = loadFleet("docs/fleet-config.example.json");
 const engine = new PolicyEngine(prices, backends);
 ```
 
-The Node module is an internal integration entry point for now; a future
-package-level export and CLI flags can use the same function. Both runtimes
+The Node loader is also exported from the package as `loadFleet`. Both runtimes
 expose a pure parsed-object constructor and strict text parser in their
 respective modules (`parse_fleet` / `parseFleet`,
 `parse_fleet_json` / `parseFleetJson`). Use the file/text parser for JSON
@@ -105,3 +103,27 @@ because externally parsed objects may already have lost duplicate keys.
 The same example is consumed by both test suites through their actual decision
 engines, checking explicit selected routes, cache price arithmetic, capability
 filters, and config rejection; no billed provider calls are made.
+
+## Run the sidecar with an explicit fleet
+
+From the repository root, using the invented example only for local testing:
+
+```bash
+python -m llmrouter serve --host 127.0.0.1 --port 8787 --fleet-config docs/fleet-config.example.json
+# OR, with the Node package installed:
+npx llmrouter serve --host 127.0.0.1 --port 8787 --fleet-config docs/fleet-config.example.json
+```
+
+The standalone Node entrypoint (`node npm/llmrouter/dist/serve.js`) accepts
+the same flag after building. The server will reject invalid or unreadable
+configuration before listening; it will not fall back to bundled prices if
+an explicit fleet was requested. Without the flag, bundled behavior is
+unchanged. Use a distinct `--state` file and calibrated quality checkpoint
+for each configured fleet; never reuse a state file across unrelated fleets
+or share one writable state file between sidecar processes.
+
+Probe `/healthz` and `POST /decide` using the private authenticated
+gateway-to-sidecar connection. Map exact configured symbolic pairs to actual
+gateway provider deployments and revalidate them through gateway policy.
+The sample's IDs and rates are illustrative, not executable provider
+identifiers or current prices.

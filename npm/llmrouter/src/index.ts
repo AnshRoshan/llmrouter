@@ -7,6 +7,7 @@
 export * from "./types.js";
 export * from "./hash.js";
 export * from "./pricing.js";
+export { loadFleet, parseFleet, parseFleetJson } from "./fleet_config.js";
 export * from "./economics.js";
 export * from "./affinity.js";
 export * from "./backends.js";
