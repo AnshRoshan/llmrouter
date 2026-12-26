@@ -966,7 +966,7 @@ class Router:
         return DelegationResult(
             brief=brief,
             output=completion.text,
-            tokens_used=(completion.usage.input_tokens
+            tokens_used=(completion.usage.total_input_tokens
                          + completion.usage.output_tokens),
             attempts=self._last_attempts,
             needs_review=True,   # the lead always reviews
@@ -986,16 +986,11 @@ class Router:
         session = self.sessions.peek(req.sticky_key())
         if session is None:
             return  # no session yet: nothing to attribute the counters to
-        session.record_usage(usage.cache_read_tokens, usage.cache_write_tokens)
+        session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
         self.sessions.put(session)
         if self._trace is not None:
             card = self.prices.get(session.pinned_model)
-            measured = (
-                card.input_cost(usage.input_tokens)
-                + card.cache_read_cost(usage.cache_read_tokens)
-                + card.cache_write_cost(usage.cache_write_tokens)
-                + card.output_cost(usage.output_tokens)
-            ) if card is not None else None
+            measured = card.usage_cost(usage) if card is not None else None
             self._trace.write("usage", usage_fields(
                 req.sticky_key(), session.pinned_model, usage, measured))
 
@@ -1041,18 +1036,13 @@ class Router:
             if decision.switched:
                 session.pinned_model = decision.model_id
                 session.pinned_backend = decision.backend_id
-        session.record_usage(usage.cache_read_tokens, usage.cache_write_tokens)
+        session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
         self.sessions.put(session)
 
         card = self.prices.get(decision.model_id)
         measured: float | None = None
         if card is not None:
-            measured = (
-                card.input_cost(usage.input_tokens)
-                + card.cache_read_cost(usage.cache_read_tokens)
-                + card.cache_write_cost(usage.cache_write_tokens)
-                + card.output_cost(usage.output_tokens)
-            )
+            measured = card.usage_cost(usage)
             self._cost_usd += measured
         self._decisions += 1
         if self._trace is not None and emit_usage_trace:

@@ -317,8 +317,11 @@ class TestOpenAIAdapter:
             "usage": {"prompt_tokens": 1000, "completion_tokens": 20,
                       "prompt_tokens_details": {"cached_tokens": 900}},
         }, model="m", backend_id="b", latency_ms=5.0)
+        assert c.usage.input_tokens == 100
         assert c.usage.cache_read_tokens == 900
-        assert c.usage.cache_write_tokens == 100
+        assert c.usage.cache_write_tokens == 0
+        assert c.usage.learning_miss_tokens == 100
+        assert c.usage.total_input_tokens == 1000
         assert c.usage.hit_rate == pytest.approx(0.9)
 
 
