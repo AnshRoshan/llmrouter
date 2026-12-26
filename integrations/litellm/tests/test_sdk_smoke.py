@@ -108,6 +108,71 @@ class SDKSmoke(unittest.IsolatedAsyncioTestCase):
             server.server_close()
             thread.join(timeout=2)
 
+    async def test_live_exact_pair_sidecar_capability_and_selection(self):
+        from llmrouter import Router, serve
+        from llmrouter.backends import BackendRegistry, BackendSpec
+        from llmrouter.pricing import PriceRegistry
+        from bridge import Route
+
+        # The integration must retain compatibility with legacy v1 servers;
+        # exercise this test when the exact-pair server feature is present.
+        if "allowed_pairs_v1" not in getattr(serve, "CAPABILITIES", ()):
+            self.skipTest("core sidecar does not yet implement allowed_pairs_v1")
+
+        # Two backends serving the same model ID. The legacy model-only
+        # allowlist cannot express that the caller approves only the more
+        # expensive backend. The negotiated extension must narrow it.
+        alternative = Route(A.model_id, "alternate", "openai/gpt-4o")
+        card = PriceRegistry().require(A.model_id)
+        prices = PriceRegistry({A.model_id: card})
+        backends = BackendRegistry([
+            BackendSpec(A.backend_id, models=(A.model_id,), cost_factor=0.01),
+            BackendSpec(alternative.backend_id, models=(A.model_id,), cost_factor=10),
+        ])
+        router = Router(prices=prices, backends=backends)
+        server = serve.create_server(router, host="127.0.0.1", port=0,
+                                     token="fake-sidecar-token")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            endpoint = f"http://127.0.0.1:{server.server_port}/decide"
+            client = SidecarClient(endpoint, token="fake-sidecar-token", deadline_s=2)
+            model_list = [
+                {"model_name": MODEL, "litellm_params": {
+                    "model": route.deployment_model, "api_key": "fake-provider-key",
+                    "mock_response": route.backend_id,
+                }, "model_info": {"id": f"fake-{route.backend_id}"}}
+                for route in (A, alternative)
+            ]
+
+            def make_bridge(sidecar):
+                return LiteLLMBridge(
+                    virtual_model=MODEL, routes=[A, alternative],
+                    model_list=model_list, namespace_key=KEY, sidecar=sidecar,
+                )
+
+            # A naive model-only decision prefers the inexpensive backend.
+            # Verify that decision directly before testing adapter rejection.
+            self.assertEqual(await client.decide({
+                "messages": MESSAGES,
+                "constraints": {"allowed_models": [A.model_id]},
+            }), A.pair)
+            # The adapter must still deny it even on this newer server.
+            with self.assertRaises(Exception):
+                await self.call(make_bridge(client), [alternative.pair])
+
+            # The actual HTTP health/capability header and selector must now
+            # admit the exact authorized pair. LiteLLM executes only its
+            # unique configured mock provider route.
+            negotiated = await client.with_exact_pairs()
+            result = await self.call(make_bridge(negotiated), [alternative.pair])
+            self.assertEqual(result.choices[0].message.content, alternative.backend_id)
+            self.assertEqual(result._hidden_params.get("model_id"), "fake-alternate")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

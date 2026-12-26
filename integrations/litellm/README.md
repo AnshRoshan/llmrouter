@@ -30,6 +30,8 @@ real SDK smoke tests before upgrading. Testing uses synthetic inputs, mocked
 sidecar responses, one actual loopback HTTP sidecar, and LiteLLM's mocked providers, not paid model calls.
 The dedicated integration workflow runs these tests on relevant pull requests
 and main-branch pushes with a read-only token and no provider credentials.
+A live negotiated exact-pair smoke test runs when the core sidecar supports
+`allowed_pairs_v1`; on earlier cores it is explicitly skipped.
 
 Run the llmrouter sidecar separately (loopback is the default). Keep the
 sidecar private, turn **off** prompt-bearing traces, and use an authenticated
