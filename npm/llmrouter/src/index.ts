@@ -26,3 +26,6 @@ export {
 export { runCli, evaluateCases, baselineFailures, loadCases } from "./cli.js";
 
 export { VERSION } from "./version.js";
+
+// Opt-in gateway outcome protocol; the HTTP endpoint is not enabled.
+export * from "./outcomes.js";
