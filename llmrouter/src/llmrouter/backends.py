@@ -13,8 +13,9 @@ Two operational facts that shape this module:
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from .types import DeploymentClass
 
@@ -80,6 +81,26 @@ class BackendHealth:
     def is_half_open(self, now: float | None = None) -> bool:
         now = now if now is not None else time.monotonic()
         return 0 < self.open_until <= now
+
+    @contextmanager
+    def active_attempt(self) -> Iterator[None]:
+        """Own capacity only while executing, including preparation and streaming.
+
+        Closing a stream, a cancellation, or a local configuration error is not
+        an upstream result; release the canary without closing the circuit.
+        """
+        probe_epoch = self.open_until if self.is_half_open() else None
+        if probe_epoch is not None:
+            self.half_open_probes += 1
+        self.in_flight += 1
+        try:
+            yield
+        finally:
+            self.in_flight -= 1
+            # A newer circuit epoch may own this counter after another call's
+            # outcome. Never release that newer probe on the old one's exit.
+            if probe_epoch is not None and self.open_until == probe_epoch:
+                self.half_open_probes -= 1
 
     def record_success(self, latency_ms: float, now: float | None = None) -> None:
         now = now if now is not None else time.monotonic()

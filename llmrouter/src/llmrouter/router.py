@@ -579,18 +579,13 @@ class Router:
                 break
 
             health = self.backends.health(backend.backend_id)
-            # Claim a canary slot if this backend is HALF_OPEN: exactly one
-            # request may probe it while the circuit recovers.
-            if health.is_half_open():
-                health.half_open_probes += 1
-            health.in_flight += 1
             started = time.monotonic()
             try:
-                completion = await self._call(
-                    backend, decision, req, breakpoints, max_tokens, kwargs
-                )
+                with health.active_attempt():
+                    completion = await self._call(
+                        backend, decision, req, breakpoints, max_tokens, kwargs
+                    )
             except ConfigurationError:
-                health.in_flight -= 1
                 raise
             except Exception as exc:  # noqa: BLE001 — we re-raise after the chain
                 last_error = exc
@@ -624,11 +619,6 @@ class Router:
                         self.retry.max_backoff_s)
                 )
                 continue
-            finally:
-                # Exactly one decrement per increment. The `except` branch used
-                # to decrement as well, which drove in_flight negative and made
-                # the saturation check meaningless under load.
-                health.in_flight = max(0, health.in_flight - 1)
 
             latency_ms = (time.monotonic() - started) * 1000.0
             health.record_success(latency_ms)
@@ -706,20 +696,16 @@ class Router:
                 attempts.append(f"{decision.backend_id}: no such backend")
                 break
             health = self.backends.health(backend.backend_id)
-            if health.is_half_open():
-                health.half_open_probes += 1
-            health.in_flight += 1
             yielded = False
             parts: list[str] = []
             usage: Usage | None = None
             started = time.monotonic()
             try:
-                adapter, url, headers, body = self._prepare_call(
-                    backend, decision, req, breakpoints, max_tokens, kwargs,
-                    stream=True,
-                )
-                completion: Completion | None = None
-                try:
+                with health.active_attempt():
+                    adapter, url, headers, body = self._prepare_call(
+                        backend, decision, req, breakpoints, max_tokens, kwargs,
+                        stream=True,
+                    )
                     ctx = self.transport.stream(
                         "POST", url, headers=headers, json=dict(body),
                         timeout=backend.timeout_s,
@@ -739,8 +725,6 @@ class Router:
                                 yielded = True
                                 parts.append(se.text_delta)
                                 yield StreamChunk(text=se.text_delta)
-                finally:
-                    health.in_flight = max(0, health.in_flight - 1)
                 latency_ms = (time.monotonic() - started) * 1000.0
                 usage = usage or Usage()
                 completion = Completion(
@@ -783,7 +767,6 @@ class Router:
                         self.retry.max_backoff_s)
                 )
                 continue
-            assert completion is not None
             health.record_success(latency_ms)
             self._learn(decision, completion.usage, req,
                         latency_ms=completion.latency_ms)
