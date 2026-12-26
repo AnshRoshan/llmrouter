@@ -1,0 +1,9 @@
+name: LLM Router source analysis
+
+# These files are generated copies/bundles of tracked source, including a
+# bundled upstream library. Analyze the project's handwritten source instead;
+# review bundled dependencies and generated changes separately.
+paths-ignore:
+  - 'website/assets/engine/**'
+  - 'website/assets/llmrouter-demo.js'
+  - 'website/assets/hero/hero-bundle.js'
