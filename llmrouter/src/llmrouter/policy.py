@@ -48,36 +48,126 @@ def _tool_chars(tool: Mapping[str, Any]) -> int:
     return len(json.dumps(tool, separators=(",", ":"), ensure_ascii=False))
 
 
-def _estimate_text(message: Message) -> str:
-    """Text used by the char/token heuristic, not modality token accounting.
+_TEXT_BLOCK_TYPES = frozenset(("text", "input_text", "output_text"))
+_TOOL_CALL_TYPES = frozenset(("tool_use", "tool_call", "function_call", "function"))
+_TOOL_RESULT_TYPES = frozenset(("tool_result", "tool_output", "function_call_output"))
+_NON_TEXT_BLOCK_TYPES = frozenset((
+    "image", "image_url", "input_image", "audio", "input_audio", "audio_url",
+    "video", "input_video", "document", "file", "input_file", "binary",
+))
+_KNOWN_BLOCK_TYPES = (_TEXT_BLOCK_TYPES | _TOOL_CALL_TYPES
+                      | _TOOL_RESULT_TYPES | _NON_TEXT_BLOCK_TYPES)
+_CONTROL_ROLES = frozenset(("system", "developer"))
+_INPUT_ROLES = frozenset(("user", "tool", "function"))
 
-    Include text and tool-result content; skip image and other non-text
-    blocks rather than pricing their string representation as model input.
-    Structured tool output is estimated from compact JSON. The gateway's
-    actual usage remains authoritative for modality-specific token costs.
+
+def _compact_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _is_content_array(values: Sequence[Any]) -> bool:
+    """Distinguish a typed tool-result block array from literal JSON output."""
+    pending = list(values)
+    while pending:
+        value = pending.pop()
+        if isinstance(value, Mapping):
+            kind = value.get("type")
+            if isinstance(kind, str) and kind in _KNOWN_BLOCK_TYPES:
+                return True
+        if isinstance(value, (list, tuple)):
+            pending.extend(value)
+    return False
+
+
+def _estimate_text(message: Message) -> str:
+    """Text-only char/token heuristic, not a modality tokenizer.
+
+    Count known textual tool-call names/arguments and known text in nested
+    typed tool-result blocks. Skip multimodal/unknown content block encodings.
+    Plain structured tool results and call arguments are approximated as
+    compact JSON text, not as upstream provider usage. The gateway's actual
+    reported usage remains authoritative.
     """
     content = message.content
     if isinstance(content, str):
         return content
     parts: list[str] = []
-    for block in content:
-        if isinstance(block, Mapping):
-            kind = block.get("type")
-            if kind == "text":
-                value = block.get("text")
-            elif kind == "tool_result":
-                value = block.get("content")
-            else:
-                continue
-        else:
-            value = block
+    # Use a worklist for nested typed result blocks rather than recursively
+    # walking arbitrarily deep provider-shaped content.
+    pending = [(block, "block") for block in reversed(content)]
+    while pending:
+        value, mode = pending.pop()
         if value is None:
-            parts.append("")
-        elif isinstance(value, str):
-            parts.append(value)
-        else:
-            parts.append(json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str))
+            continue
+        if isinstance(value, str):
+            if value:
+                parts.append(value)
+            continue
+        if isinstance(value, (list, tuple)):
+            if mode == "result_block" or _is_content_array(value):
+                pending.extend((item, "result_block") for item in reversed(value))
+            else:
+                parts.append(_compact_text(value))
+            continue
+        if not isinstance(value, Mapping):
+            parts.append(_compact_text(value))
+            continue
+        kind = value.get("type")
+        # Unknown block types and native modality representations are not
+        # evidence of billable text. A plain tool-result object, however,
+        # represents textual structured data when not a typed content block.
+        if isinstance(kind, str) and kind in _TEXT_BLOCK_TYPES:
+            text = value.get("text")
+            if isinstance(text, str) and text:
+                parts.append(text)
+        elif isinstance(kind, str) and kind in _TOOL_CALL_TYPES:
+            function = value.get("function")
+            function = function if isinstance(function, Mapping) else {}
+            name = value.get("name") or function.get("name")
+            if isinstance(name, str) and name:
+                parts.append(name)
+            # Provider-shaped calls use input (Anthropic) or arguments
+            # (OpenAI); the latter can already be a JSON string.
+            args = value.get("input", value.get("arguments", function.get("arguments")))
+            if args is not None:
+                text = _compact_text(args)
+                if text:
+                    parts.append(text)
+        elif isinstance(kind, str) and kind in _TOOL_RESULT_TYPES:
+            pending.append((value.get("content", value.get("output")), "result"))
+        elif isinstance(kind, str) and kind in _NON_TEXT_BLOCK_TYPES:
+            continue
+        elif mode == "result" or (mode == "result_block" and kind is None):
+            parts.append(_compact_text(value))
     return "\n".join(parts)
+
+
+def _prefix_boundary(messages: Sequence[Message]) -> int:
+    """Conservative contiguous prefix before the newest input group.
+
+    Leading system/developer instructions may be stable. Controls appended
+    with/after the latest user or tool input are not assumed reusable merely
+    because they have a system role.
+    """
+    leading = 0
+    while leading < len(messages) and messages[leading].role in _CONTROL_ROLES:
+        leading += 1
+    for i in range(len(messages) - 1, leading - 1, -1):
+        role = messages[i].role
+        if role in _CONTROL_ROLES:
+            continue
+        boundary = i
+        if role in _INPUT_ROLES:
+            while (boundary > leading
+                   and (messages[boundary - 1].role in _INPUT_ROLES
+                        or messages[boundary - 1].role in _CONTROL_ROLES)):
+                boundary -= 1
+        return boundary
+    return leading
 
 
 @dataclass(frozen=True)
@@ -170,23 +260,14 @@ class PolicyEngine:
     # feature estimation
     # ------------------------------------------------------------------ #
     def estimate_prefix_tokens(self, req: RoutingRequest) -> int:
-        """Estimate reusable system, tools and history, not the new input.
+        """Estimate the eligible reusable text prefix, not the newest input.
 
-        Exclude the latest non-system message and any consecutive user/tool
-        inputs preceding it (e.g. a batch of tool results). They are part of
-        the full prompt but have not yet been sent as this turn's input.
+        External tool schemas/retrieval metadata retain the existing
+        modeled-prefix assumption. Ordered messages are counted only before
+        the newest input group; inclusion does not establish an actual cache hit.
         """
-        boundary = len(req.messages)
-        input_roles = ("user", "tool", "function")
-        for i in range(len(req.messages) - 1, -1, -1):
-            if req.messages[i].role != "system":
-                boundary = i
-                if req.messages[i].role in input_roles:
-                    while boundary and req.messages[boundary - 1].role in input_roles:
-                        boundary -= 1
-                break
-        chars = sum(len(_estimate_text(m)) for i, m in enumerate(req.messages)
-                    if m.role == "system" or i < boundary)
+        boundary = _prefix_boundary(req.messages)
+        chars = sum(len(_estimate_text(m)) for m in req.messages[:boundary])
         for t in req.tools:
             chars += _tool_chars(t)
         for r in req.retrieved:
@@ -195,11 +276,11 @@ class PolicyEngine:
         return est if est > 0 else 0
 
     def estimate_total_tokens(self, req: RoutingRequest) -> int:
-        """Estimate the FULL prompt, including the current user turn.
+        """Estimate the FULL textual prompt, including current input.
 
-        The cacheable prefix excludes the turn being sent (it is not cacheable
-        yet), but the provider's context window does not — the pre-call window
-        check must count everything.
+        A pre-call context estimate includes all known textual input, not just
+        the reusable prefix. Modality tokens and provider rendering remain
+        unknown without actual provider counters/tokenization.
         """
         chars = sum(len(_estimate_text(m)) for m in req.messages)
         chars += sum(_tool_chars(t) for t in req.tools)
@@ -649,7 +730,10 @@ class PolicyEngine:
         def toks(s: str) -> int:
             return int(len(s) * self.config.est_tokens_per_char)
 
-        sys_t = toks("\n".join(_estimate_text(m) for m in req.messages if m.role == "system"))
+        boundary = _prefix_boundary(req.messages)
+        sys_chars = sum(len(_estimate_text(m)) for m in req.messages[:boundary]
+                        if m.role in _CONTROL_ROLES)
+        sys_t = int(sys_chars * self.config.est_tokens_per_char)
         tools_t = sum(int(_tool_chars(t) * self.config.est_tokens_per_char)
                       for t in req.tools)
         retr_t = sum(toks(r) for r in req.retrieved)
