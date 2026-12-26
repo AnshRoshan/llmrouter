@@ -11,7 +11,8 @@
 - **Action wanted**: `pip install llmrouter` / `npm install llmrouter`, open
   the playground, read the source.
 - **Proof that exists**: paired test suites and covered cross-runtime parity
-  fixtures, tested formula examples (R*=4.75, E*=0.652), local engine demo
+  fixtures, tested formula examples (R*=4.75 subsequent turns, 6 total
+  Sonnet-to-Haiku requests at equal read multipliers; E*=0.652), local engine demo
   with simulated session affinity. These do not establish universal parity,
   measured provider quality, latency SLAs, or a live customer savings rate.
   A 30–40% savings figure at at most 2% quality loss is a research target,
@@ -25,7 +26,13 @@
 - **Assets**: no photography available; hero visual is an honest SVG console
   labeled "illustrative fleet, synthetic scores".
 
-- **Playground regression check**: run `node --test website/tests/demo.test.mjs`
+- **Playground engine refresh**: after changing shared TypeScript routing
+  logic, run `npm run build`, `node scripts/sync-engine.mjs`, and
+  `npm run build:demo` from `npm/llmrouter`. Commit the generated
+  `website/assets/engine/` modules and `website/assets/llmrouter-demo.js`
+  together rather than editing them by hand. CI regenerates and rejects a
+  stale asset diff.
+- **Playground regression check**: run `node --test website/tests/*.test.mjs`
   from the repository root; it exercises the deployed demo script using its
   real bundled routing engine and Route button callback, with a minimal DOM
   stub. This is a functional check, not a browser-layout or provider test.

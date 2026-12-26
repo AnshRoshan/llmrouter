@@ -48,7 +48,7 @@
     },
     {
       title: "Decide",
-      desc: "Sessions are sticky by default — rendezvous hashing survives backend changes. A migration must pay back the cache it destroys inside the turns remaining; if it cannot, the session stays put and a stranded counter increments where the operator can see it.",
+      desc: "Sessions are sticky by default — rendezvous hashing survives backend changes. A migration must pay back the cache it destroys within the remaining requests (including the migration); if it cannot, the session stays put and a stranded counter increments where the operator can see it.",
       facts: ["R* amortization test", "No-oscillation lock", "Mixed TTL per breakpoint"],
     },
     {

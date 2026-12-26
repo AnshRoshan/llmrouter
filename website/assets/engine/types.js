@@ -102,6 +102,7 @@ export class RoutingRequest {
         this.tags =
             tags instanceof Set ? tags : new Set(tags);
         this.constraints = constraints;
+        validateAllowedPairShape(this.constraints.allowedPairs);
     }
     /** Number of prior user turns. 1 == first turn of a conversation. */
     get turnIndex() {
@@ -149,6 +150,11 @@ export class RoutingRequest {
             return `ctx:${hash16(first)}`;
         return `fp:${this.promptFingerprint()}:${this.clientId ?? "anon"}`;
     }
+    allowsPair(modelId, backendId) {
+        const pairs = this.constraints.allowedPairs;
+        return pairs === undefined
+            || pairs.some((p) => p.modelId === modelId && p.backendId === backendId);
+    }
     /** Wire form for the HTTP decide endpoint — snake_case, mirrors Python
      *  RoutingRequest.from_payload exactly. */
     static fromPayload(obj) {
@@ -166,9 +172,41 @@ export class RoutingRequest {
             residencyTags: new Set((c.residency_tags ?? []).map(String)),
             requireTools: !!c.require_tools,
             allowedModels: new Set((c.allowed_models ?? []).map(String)),
+            ...("allowed_pairs" in c
+                ? { allowedPairs: allowedPairsFromPayload(c.allowed_pairs) } : {}),
         };
         return new RoutingRequest(messages, workload, obj.session_id ?? null, obj.agent_profile ?? null, (obj.tools ?? []).map((t) => t), (obj.retrieved ?? []).map(String), new Set((obj.tags ?? []).map(String)), constraints, obj.expected_turns ?? null, obj.expected_gap_s ?? null, obj.expected_generation_s ?? null, obj.client_id ?? null);
     }
+}
+function validPairId(value) {
+    return typeof value === "string" && [...value].length > 0 && [...value].length <= 256
+        && !/[\x00-\x1f\x7f]/.test(value)
+        && ![...value].some((ch) => ch.codePointAt(0) >= 0xd800 && ch.codePointAt(0) <= 0xdfff);
+}
+export function validateAllowedPairShape(value) {
+    if (value === undefined)
+        return;
+    if (!Array.isArray(value))
+        throw new Error("constraints.allowed_pairs must be an array");
+    for (const pair of value) {
+        if (!pair || typeof pair !== "object" || Array.isArray(pair)
+            || !validPairId(pair.modelId) || !validPairId(pair.backendId)) {
+            throw new Error("allowed_pairs must contain non-empty model/backend IDs");
+        }
+    }
+}
+function allowedPairsFromPayload(raw) {
+    if (!Array.isArray(raw))
+        throw new Error("constraints.allowed_pairs must be an array");
+    const pairs = raw.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)
+            || Object.keys(item).length !== 2 || !("model_id" in item) || !("backend_id" in item)) {
+            throw new Error("allowed_pairs items must contain model_id and backend_id");
+        }
+        return { modelId: item.model_id, backendId: item.backend_id };
+    });
+    validateAllowedPairShape(pairs);
+    return pairs;
 }
 function workloadFromName(value) {
     if (typeof value !== "string" || value.length === 0)
