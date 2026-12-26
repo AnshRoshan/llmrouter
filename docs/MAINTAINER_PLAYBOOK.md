@@ -98,10 +98,22 @@ The ordinary PR pipelines are [test](../.github/workflows/test.yml) and
 [gateway observation eval](../.github/workflows/gateway-eval.yml). Confirm all
 of their check jobs finish successfully on the reviewed revision:
 
-| Workflow | Check names |
+| Workflow | Stable gate / check names |
 | --- | --- |
-| test | `python (3.10)`, `python (3.11)`, `python (3.12)`, `python (3.13)`, `python (3.14)`, `node (20)`, `node (22)`, `node (24)`, `parity` |
+| test | `core-ci` (stable aggregate of all Python, Node and parity jobs) |
 | gateway observation eval | `gateway-observation-report (3.10)`, `gateway-observation-report (3.13)`, `gateway-observation-report (3.14)` |
+
+The `core-ci` job always evaluates the results of its core dependencies, so
+a failure, skip or cancellation is not mistaken for a successful gate.
+It also requires distinct completion witnesses from every expected matrix
+leg and from parity, produced only after the required test steps succeed.
+The matrix witnesses include the actual matrix size to catch missing or
+unsynchronized version lanes. The individual checks (five Python versions,
+three Node versions and parity) remain visible for diagnostics.
+The aggregate runs without repository permissions, checkout or secrets.
+It works in the normal PR/push pipeline and in the existing reusable test
+workflow for manual package validation and tag-only publishing. A held,
+cancelled or missing workflow is not evidence of successful testing.
 
 These are independent Linux version lanes, not a Cartesian matrix. The Python
 versions match the package's declared classifiers; Node 20 remains the package
@@ -213,12 +225,20 @@ this document does not activate or assert any settings.
   Avoid broad bypass privileges. A maintainer cannot approve their own PR;
   a single-owner project needs a second trusted reviewer for owner-authored
   changes if independent reviews are mandatory.
-- Use the twelve always-running check job names above, selecting the expected
-  GitHub Actions source where available. Reconfirm the names when editing CI.
-  Do not make path-filtered jobs unconditional required checks: an irrelevant
-  path filter can leave them indefinitely pending. Keep relevant integration
-  and package smoke checks as maintainer gates; don't arm automatic merging
-  until all applicable ones have succeeded.
+- After the new `core-ci` check has been emitted successfully on an ordinary
+  PR, a repository administrator can select that stable check name from the
+  `test` workflow as the required core status, selecting GitHub Actions as
+  its expected source where available. There is no need to separately
+  require each core runtime-version name. Keep the always-running gateway
+  observation report jobs above as separate required checks. When changing
+  a matrix, update the matching completion witnesses and expectations in
+  the workflow together; the required core check name stays unchanged.
+  This documentation does not activate branch protection.
+  Do not make path-filtered integrations or package validation unconditional
+  required checks: an irrelevant path filter can leave them indefinitely
+  pending. Keep relevant integration, security scanning and package smoke
+  checks as maintainer gates; don't arm automatic merging until all
+  applicable ones have succeeded.
 - Enable the repository's **Allow auto-merge** option only after establishing
   the branch rules. Opt in per reviewed PR; it is not blanket permission to
   merge arbitrary contributions. If the head changes, repeat review and
