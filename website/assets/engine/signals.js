@@ -136,7 +136,7 @@ export class WorkloadResolver {
     addProfile(profile) {
         this.profiles.set(profile.name, profile);
     }
-    resolve(req, remember = true) {
+    resolve(req, remember = true, allowClassifier = true) {
         // ---- PATH A: declared ---------------------------------------------
         if (req.agentProfile) {
             const profile = this.profiles.get(req.agentProfile);
@@ -174,7 +174,7 @@ export class WorkloadResolver {
                 this.fingerprints.put(fp, structural);
             return structural;
         }
-        if (this.classifier && req.isFirstTurn) {
+        if (allowClassifier && this.classifier && req.isFirstTurn) {
             const got = this.classifier.classify(req);
             if (got) {
                 if (fp !== null)

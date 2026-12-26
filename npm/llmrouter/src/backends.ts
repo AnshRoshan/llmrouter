@@ -169,6 +169,11 @@ export class BackendRegistry {
     return h;
   }
 
+  /** Existing health only: never create a row during detached scoring. */
+  peekHealth(backendId: string): BackendHealth | undefined {
+    return this.healthMap.get(backendId);
+  }
+
   /** Read-only view for state snapshots (see store.ts). */
   allHealth(): IterableIterator<BackendHealth> {
     return this.healthMap.values();
@@ -179,10 +184,10 @@ export class BackendRegistry {
   }
 
   /** Healthy, non-saturated backends serving this model, by priority. */
-  availableFor(modelId: string, now: number = nowMonotonic()): BackendSpec[] {
+  availableFor(modelId: string, now: number = nowMonotonic(), readOnly = false): BackendSpec[] {
     const out = this.candidatesFor(modelId).filter((b) => {
-      const h = this.health(b.backendId);
-      if (!h.isAvailable(now) || h.saturating(b)) return false;
+      const h = readOnly ? this.peekHealth(b.backendId) : this.health(b.backendId);
+      if (!h || !h.isAvailable(now) || h.saturating(b)) return false;
       // HALF_OPEN: admit only while a canary slot is free.
       if (h.isHalfOpen(now) && h.halfOpenProbes >= HALF_OPEN_PROBE_LIMIT) return false;
       return true;

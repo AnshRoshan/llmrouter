@@ -158,10 +158,15 @@ class BackendRegistry:
             self._health[backend_id] = h
         return h
 
+    def peek_health(self, backend_id: str) -> BackendHealth | None:
+        """Read existing health without lazily registering an unknown backend."""
+        return self._health.get(backend_id)
+
     def candidates_for(self, model_id: str) -> tuple[BackendSpec, ...]:
         return tuple(b for b in self._specs.values() if b.supports(model_id))
 
-    def available_for(self, model_id: str, now: float | None = None) -> tuple[BackendSpec, ...]:
+    def available_for(self, model_id: str, now: float | None = None,
+                      *, read_only: bool = False) -> tuple[BackendSpec, ...]:
         """Healthy, non-saturated backends that serve this model, by priority.
 
         A HALF_OPEN backend is admitted only while a canary slot is free: full
@@ -170,8 +175,8 @@ class BackendRegistry:
         now = now if now is not None else time.monotonic()
         out = []
         for b in self.candidates_for(model_id):
-            h = self.health(b.backend_id)
-            if not h.is_available(now) or h.saturating(b):
+            h = self.peek_health(b.backend_id) if read_only else self.health(b.backend_id)
+            if h is None or not h.is_available(now) or h.saturating(b):
                 continue
             if h.is_half_open(now) and h.half_open_probes >= HALF_OPEN_PROBE_LIMIT:
                 continue

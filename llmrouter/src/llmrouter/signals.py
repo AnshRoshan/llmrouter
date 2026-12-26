@@ -188,7 +188,8 @@ class WorkloadResolver:
     def add_profile(self, profile: AgentProfile) -> None:
         self.profiles[profile.name] = profile
 
-    def resolve(self, req: RoutingRequest, *, remember: bool = True) -> WorkloadSignal:
+    def resolve(self, req: RoutingRequest, *, remember: bool = True,
+                allow_classifier: bool = True) -> WorkloadSignal:
         # ---- PATH A: declared ------------------------------------------- #
         if req.agent_profile:
             profile = self.profiles.get(req.agent_profile)
@@ -225,7 +226,7 @@ class WorkloadResolver:
             return structural
 
         # Only abstain here — and only on turn 1 — do we pay for a classifier.
-        if self.classifier is not None and req.is_first_turn:
+        if allow_classifier and self.classifier is not None and req.is_first_turn:
             got = self.classifier.classify(req)
             if got is not None:
                 if fp is not None:
