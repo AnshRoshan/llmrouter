@@ -1,4 +1,4 @@
-# <img src="website/assets/brand/readme-hero.svg" alt="LLM Router: cache-aware routing for your gateway" width="100%">
+# <picture><source media="(max-width: 600px)" srcset="website/assets/brand/readme-hero-compact.svg"><img src="website/assets/brand/readme-hero.svg" alt="LLM Router: cache-aware routing for your gateway" width="100%"></picture>
 
 [![Test status](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml) [![Gateway observation eval](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml) [![License: Apache 2.0](website/assets/brand/license.svg)](LICENSE)
 

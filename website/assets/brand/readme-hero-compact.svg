@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="260" viewBox="0 0 640 260" role="img" aria-labelledby="compact-title compact-desc">
+  <title id="compact-title">LLM Router</title>
+  <desc id="compact-desc">Cache-aware routing for your gateway. A highlighted route leads to one selected endpoint.</desc>
+  <defs>
+    <linearGradient id="base"><stop stop-color="#14171f"/><stop offset="1" stop-color="#101621"/></linearGradient>
+    <pattern id="grid" width="30" height="30" patternUnits="userSpaceOnUse"><path d="M30 0H0v30" stroke="#8495b2" stroke-opacity=".13" fill="none"/></pattern>
+    <clipPath id="clip"><rect x="1" y="1" width="638" height="258" rx="18"/></clipPath>
+  </defs>
+  <g clip-path="url(#clip)">
+    <rect width="640" height="260" fill="url(#base)"/>
+    <path d="M482 0h158v260H354z" fill="url(#grid)"/>
+    <g transform="translate(28 26) scale(.58)">
+      <rect x="1" y="1" width="62" height="62" rx="15" fill="#111318" stroke="#313640" stroke-width="2"/>
+      <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 33h13c5 0 8 2 11 6l5 7h10" stroke="#526076" stroke-width="5"/>
+        <path d="M12 33h38" stroke="#738198" stroke-width="5"/>
+        <path d="M12 33h10c5 0 8-2 11-6l7-9h11" stroke="#7096ff" stroke-width="7"/>
+      </g><rect x="46.5" y="13.5" width="9" height="9" rx="2" fill="#51dfb6"/>
+    </g>
+    <g font-family="Arial, Helvetica, sans-serif"><text x="78" y="50" font-size="15" font-weight="700" letter-spacing="2" fill="#acbad7">OPEN SOURCE</text>
+      <text x="25" y="137" font-size="74" font-weight="700" letter-spacing="-4.5" fill="#f6f7fb">LLM Router</text>
+      <text x="29" y="188" font-size="30" letter-spacing="-.5" fill="#c7d0df">Cache-aware routing</text>
+      <text x="29" y="225" font-size="30" letter-spacing="-.5" fill="#c7d0df">for your gateway.</text>
+    </g>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M431 136h173M431 136h20c18 0 29 8 41 25l10 13c13 18 26 25 48 25h54" stroke="#52637d" stroke-width="4"/>
+      <path d="M431 136h15c17 0 29-7 42-26l15-22c13-19 27-27 47-27h54" stroke="#3b6bff" stroke-opacity=".15" stroke-width="16"/>
+      <path d="M431 136h15c17 0 29-7 42-26l15-22c13-19 27-27 47-27h54" stroke="#7299ff" stroke-width="6"/>
+    </g>
+    <circle cx="431" cy="136" r="6" fill="#111621" stroke="#7fa2ff" stroke-width="3"/>
+    <rect x="597" y="54" width="14" height="14" rx="3" fill="#51dfb6"/>
+    <g fill="#1b2230" stroke="#738299" stroke-width="2"><circle cx="604" cy="136" r="4"/><circle cx="604" cy="199" r="4"/></g>
+  </g>
+  <rect x="1" y="1" width="638" height="258" rx="18" fill="none" stroke="#313744" stroke-width="2"/>
+</svg>
