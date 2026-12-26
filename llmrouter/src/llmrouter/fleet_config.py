@@ -1,0 +1,237 @@
+"""Strict, operator-owned model/deployment registry for decision-only routing.
+
+No network traffic, provider credentials, URLs, registry discovery, or bundled
+fallback cards. Rates and performance values are operator estimates.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import re
+from typing import Any
+
+from .backends import BackendRegistry, BackendSpec
+from .pricing import CacheSemantics, PriceCard, PriceRegistry
+from .types import DeploymentClass, WorkloadClass
+
+FLEET_SCHEMA = "llmrouter-fleet-v1"
+MAX_CONFIG_BYTES = 1024 * 1024
+_MAX_NUMBER = 1_000_000_000
+_MAX_INT = 2_147_483_647
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+~%-]{0,127}")
+_MODEL_REQUIRED = (
+    "model_id", "input_per_mtok", "output_per_mtok", "context_window",
+    "supports_tools", "supports_vision", "quality_prior", "p50_latency_ms", "cache",
+)
+_CACHE_REQUIRED = (
+    "read_mult", "write_mult_5m", "write_mult_1h", "min_cacheable_tokens",
+    "ttl_options", "ttl_refreshes_on_hit", "supports_mixed_ttl", "max_breakpoints",
+)
+_BACKEND_REQUIRED = ("backend_id", "models", "deployment")
+_BACKEND_OPTIONAL = (
+    "priority", "timeout_s", "max_concurrency", "cold_start_risk", "cost_factor",
+    "capacity_rps",
+)
+_WORKLOADS = tuple(w.value for w in WorkloadClass)
+_DEPLOYMENTS = tuple(d.value for d in DeploymentClass)
+
+
+def _obj(value: Any, field: str, required: tuple[str, ...],
+         optional: tuple[str, ...] = ()) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{field}: expected an object")
+    if set(value) - set(required) - set(optional):
+        raise ValueError(f"{field}: unknown fields")
+    for key in required:
+        if key not in value:
+            raise ValueError(f"{field}.{key}: required")
+    return value
+
+
+def _arr(value: Any, field: str, *, nonempty: bool = False) -> list[Any]:
+    if not isinstance(value, list) or (nonempty and not value):
+        raise ValueError(f"{field}: expected {'a nonempty' if nonempty else 'an'} array")
+    return value
+
+
+def _choice(value: Any, field: str, options: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in options:
+        raise ValueError(f"{field}: expected one of {', '.join(options)}")
+    return value
+
+
+def _id(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise ValueError(f"{field}: expected non-sensitive identifier (1-128 ASCII characters)")
+    return value
+
+
+def _ids(value: Any, field: str, *, nonempty: bool = False) -> tuple[str, ...]:
+    result = tuple(_id(v, f"{field}[{i}]")
+                   for i, v in enumerate(_arr(value, field, nonempty=nonempty)))
+    if len(set(result)) != len(result):
+        raise ValueError(f"{field}: duplicate identifiers")
+    return result
+
+
+def _num(value: Any, field: str, *, maximum: float = _MAX_NUMBER,
+         positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field}: expected a number")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError(f"{field}: number out of range") from None
+    if (not math.isfinite(number) or not 0 <= number <= maximum
+            or (positive and number == 0)):
+        raise ValueError(f"{field}: number out of range")
+    return number
+
+
+def _int(value: Any, field: str, *, minimum: int = 0,
+         maximum: int = _MAX_INT) -> int:
+    # JS has one JSON number type; accept 1.0 as the same integral value.
+    number = _num(value, field, maximum=maximum)
+    if number < minimum or not number.is_integer():
+        raise ValueError(f"{field}: expected an integer in range")
+    return int(number)
+
+
+def _bool(value: Any, field: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field}: expected a boolean")
+    return value
+
+
+def _cache(value: Any, field: str) -> CacheSemantics:
+    obj = _obj(value, field, _CACHE_REQUIRED)
+    ttls = tuple(_choice(v, f"{field}.ttl_options[{i}]", ("5m", "1h"))
+                 for i, v in enumerate(_arr(obj["ttl_options"], f"{field}.ttl_options")))
+    if len(set(ttls)) != len(ttls):
+        raise ValueError(f"{field}.ttl_options: duplicate TTL")
+    mixed = _bool(obj["supports_mixed_ttl"], f"{field}.supports_mixed_ttl")
+    breakpoints = _int(obj["max_breakpoints"], f"{field}.max_breakpoints")
+    if mixed and (set(ttls) != {"5m", "1h"} or breakpoints < 2):
+        raise ValueError(f"{field}: mixed TTL requires both tiers and at least two breakpoints")
+    if not ttls and breakpoints:
+        raise ValueError(f"{field}: breakpoints require a TTL tier")
+    return CacheSemantics(
+        read_mult=_num(obj["read_mult"], f"{field}.read_mult"),
+        write_mult_5m=_num(obj["write_mult_5m"], f"{field}.write_mult_5m"),
+        write_mult_1h=_num(obj["write_mult_1h"], f"{field}.write_mult_1h"),
+        min_cacheable_tokens=_int(obj["min_cacheable_tokens"], f"{field}.min_cacheable_tokens"),
+        ttl_options=ttls,
+        ttl_refreshes_on_hit=_bool(obj["ttl_refreshes_on_hit"], f"{field}.ttl_refreshes_on_hit"),
+        supports_mixed_ttl=mixed,
+        max_breakpoints=breakpoints,
+    )
+
+
+def _model(value: Any, field: str) -> PriceCard:
+    obj = _obj(value, field, _MODEL_REQUIRED, ("residency_tags", "deployment"))
+    prior = _obj(obj["quality_prior"], f"{field}.quality_prior", _WORKLOADS)
+    return PriceCard(
+        model_id=_id(obj["model_id"], f"{field}.model_id"),
+        input_per_mtok=_num(obj["input_per_mtok"], f"{field}.input_per_mtok"),
+        output_per_mtok=_num(obj["output_per_mtok"], f"{field}.output_per_mtok"),
+        cache=_cache(obj["cache"], f"{field}.cache"),
+        context_window=_int(obj["context_window"], f"{field}.context_window", minimum=1),
+        supports_tools=_bool(obj["supports_tools"], f"{field}.supports_tools"),
+        supports_vision=_bool(obj["supports_vision"], f"{field}.supports_vision"),
+        deployment=DeploymentClass(_choice(obj.get("deployment", "api"), f"{field}.deployment", _DEPLOYMENTS)),
+        residency_tags=frozenset(_ids(obj.get("residency_tags", []), f"{field}.residency_tags")),
+        quality_prior={k: _num(prior[k], f"{field}.quality_prior.{k}", maximum=1) for k in _WORKLOADS},
+        p50_latency_ms=_num(obj["p50_latency_ms"], f"{field}.p50_latency_ms"),
+    )
+
+
+def _backend(value: Any, field: str) -> BackendSpec:
+    obj = _obj(value, field, _BACKEND_REQUIRED, _BACKEND_OPTIONAL)
+    cap = obj.get("capacity_rps")
+    return BackendSpec(
+        backend_id=_id(obj["backend_id"], f"{field}.backend_id"),
+        deployment=DeploymentClass(_choice(obj["deployment"], f"{field}.deployment", _DEPLOYMENTS)),
+        models=_ids(obj["models"], f"{field}.models", nonempty=True),
+        priority=_int(obj.get("priority", 0), f"{field}.priority"),
+        timeout_s=_num(obj.get("timeout_s", 60), f"{field}.timeout_s", positive=True),
+        max_concurrency=_int(obj.get("max_concurrency", 64), f"{field}.max_concurrency", minimum=1),
+        cold_start_risk=_num(obj.get("cold_start_risk", 0), f"{field}.cold_start_risk", maximum=1),
+        cost_factor=_num(obj.get("cost_factor", 1), f"{field}.cost_factor"),
+        capacity_rps=None if cap is None else _num(cap, f"{field}.capacity_rps", positive=True),
+    )
+
+
+def parse_fleet(value: Any) -> tuple[PriceRegistry, BackendRegistry]:
+    """Validate a parsed JSON value and construct independent registries.
+
+    Use parse_fleet_json or load_fleet for files; they also reject duplicate
+    JSON object keys that a general-purpose JSON parser may discard.
+    """
+    cfg = _obj(value, "fleet", ("schema", "models", "backends"))
+    _choice(cfg["schema"], "fleet.schema", (FLEET_SCHEMA,))
+    cards: dict[str, PriceCard] = {}
+    for i, value in enumerate(_arr(cfg["models"], "fleet.models", nonempty=True)):
+        card = _model(value, f"fleet.models[{i}]")
+        if card.model_id in cards:
+            raise ValueError("fleet.models: duplicate model ID")
+        cards[card.model_id] = card
+    backends: list[BackendSpec] = []
+    backend_ids: set[str] = set()
+    covered: set[str] = set()
+    for i, value in enumerate(_arr(cfg["backends"], "fleet.backends", nonempty=True)):
+        backend = _backend(value, f"fleet.backends[{i}]")
+        if backend.backend_id in backend_ids:
+            raise ValueError("fleet.backends: duplicate backend ID")
+        if set(backend.models) - cards.keys():
+            raise ValueError(f"fleet.backends[{i}].models: unknown model ID")
+        backend_ids.add(backend.backend_id)
+        covered.update(backend.models)
+        backends.append(backend)
+    if cards.keys() - covered:
+        raise ValueError("fleet.models: each model must have an explicit backend")
+    # Passing an explicit mapping is intentional: do not reintroduce bundled
+    # defaults or implicit wildcard backend membership.
+    return PriceRegistry(cards), BackendRegistry(backends)
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("fleet: duplicate JSON object field")
+        result[key] = value
+    return result
+
+
+def _nonfinite(_value: str) -> None:
+    raise ValueError("fleet: invalid JSON numeric constant")
+
+
+def parse_fleet_json(text: str) -> tuple[PriceRegistry, BackendRegistry]:
+    if not isinstance(text, str):
+        raise ValueError("fleet: expected JSON text")
+    if len(text.encode("utf-8")) > MAX_CONFIG_BYTES:
+        raise ValueError("fleet: JSON exceeds 1 MiB")
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_nonfinite)
+    except (json.JSONDecodeError, RecursionError):
+        # Do not echo malformed config contents (which may include credentials).
+        raise ValueError("fleet: invalid JSON") from None
+    return parse_fleet(data)
+
+
+def load_fleet(path: str | Path) -> tuple[PriceRegistry, BackendRegistry]:
+    """Read and validate an operator-owned UTF-8 JSON file."""
+    with open(path, "rb") as stream:
+        raw = stream.read(MAX_CONFIG_BYTES + 1)
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ValueError("fleet: JSON exceeds 1 MiB")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        raise ValueError("fleet: invalid UTF-8") from None
+    return parse_fleet_json(text)
+
+
+__all__ = ["FLEET_SCHEMA", "load_fleet", "parse_fleet", "parse_fleet_json"]

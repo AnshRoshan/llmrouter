@@ -1,0 +1,107 @@
+# Explicit gateway fleet configuration
+
+A gateway deployment knows the actual model IDs, deployment IDs, eligible
+capabilities and negotiated pricing. The optional `llmrouter-fleet-v1` loader
+lets an operator supply those facts to the decision engine, instead of mapping
+arbitrary upstream models to bundled GPT/Claude price classes. It constructs
+**only** the registries in the file and makes no network requests. No provider
+credentials, upstream URLs, transport, automated discovery, or live price
+synchronization are accepted or supplied. Gateway execution, policy checks,
+credential selection, and actual billing remain authoritative.
+
+The [example](fleet-config.example.json) uses **invented** model/backend IDs,
+rates, priors and latency. Replace all of them with your approved deployment
+mappings and calibrated assumptions. This is optional; default constructors
+and the existing default sidecar remain unchanged. CLI/HTTP wiring is tracked
+separately in the integration epic.
+
+## JSON input
+
+- Root: `schema: "llmrouter-fleet-v1"`, nonempty `models`, nonempty `backends`.
+  Each object key is checked; duplicate raw JSON object keys (including
+  escaped spellings), unknown fields and duplicate identifiers are errors.
+- Model required: `model_id`, `input_per_mtok`, `output_per_mtok`
+  (USD per **million** tokens), `context_window` (tokens), `supports_tools`,
+  `supports_vision`, `quality_prior`, `p50_latency_ms`, `cache`.
+  Model `deployment` optionally describes where it runs (default `api`);
+  `residency_tags` optionally lists model-level tags (default empty).
+  The prior map must explicitly supply all seven workloads: `agent`, `chat`,
+  `rag`, `batch`, `code`, `vision`, `unknown`; each number is 0–1
+  and is a prior, **not** an actual quality score.
+- Cache required: `read_mult`, `write_mult_5m`, `write_mult_1h`
+  multiply ordinary input USD/Mtok (e.g. 0.1 read = 90% discount).
+  Also `min_cacheable_tokens`, `ttl_options` (distinct supported tiers
+  drawn from `"5m"`, `"1h"`), `ttl_refreshes_on_hit`,
+  `supports_mixed_ttl`, and `max_breakpoints`.
+  Mixed TTL needs both tiers and at least 2 breakpoints. Empty TTL tiers
+  require 0 breakpoints; for no cache discount, explicitly use neutral
+  read/write multipliers of 1. Implicit cache discounts can still be
+  represented with zero explicit breakpoints. TTL is a recommendation,
+  not a gateway-applied provider cache marker; this loader does not change
+  the engine's cache eligibility/affinity algorithms.
+- Backend required: `backend_id`, nonempty explicit `models` list of
+  known model IDs, and `deployment` (one of `api`, `self_hosted`,
+  `serverless`, `edge`; same enum for model metadata). Every configured
+  model must appear in at least one backend. A model may have multiple
+  backends. Empty/wildcard membership is rejected.
+- Optional backend fields: `priority` (0; lower first),
+  `timeout_s` (60), `max_concurrency` (64), `cold_start_risk` (0,
+  unit interval), `cost_factor` (1, multiplier applied to model price)
+  and `capacity_rps` (null, or positive). These are decision-engine
+  assumptions; the gateway is responsible for real capacity and timeout
+  enforcement. Do not set a shared model's price to one backend's contract
+  and also apply that same discount in `cost_factor`.
+- IDs and tags are 1–128 identifier-shaped ASCII characters. They must
+  designate non-sensitive configuration identifiers accepted by the gateway,
+  **never** secrets. Shape validation alone is not a credential scanner.
+  Counts and context values are integral, numeric quantities finite and
+  nonnegative (integers up to 2,147,483,647; general float estimates up to
+  1,000,000,000; unit intervals where specified). Context and concurrency,
+  timeout and provided rate cap must be positive. Prices may be explicitly
+  zero. File loaders enforce valid UTF-8, JSON and a 1 MiB input limit.
+- v1 intentionally does not load dynamic pricing schedules, token efficiency
+  factors, provider-specific cache keys, transport credentials, or arbitrary
+  metadata. The default neutral task-cost/fixed-list pricing behavior is used;
+  model-level residency tags are an estimate/control hint, not an access grant.
+
+Correct source of rates: the operator's provider contract, pricing tables and
+invoices at a recorded timestamp; recalibrate quality/latency priors with
+authorized external evaluations. Do not load an unknown/missing model as a
+cheap default; fail before starting the custom router if the config is invalid.
+A tenant's request cannot extend the configured fleet. The gateway must still
+check its authenticated tenant/deployment allowlist and map only exact approved
+recommendations to real provider destinations, including on fallback.
+
+## Use the loader
+
+Python (package source or installed package):
+
+```python
+from llmrouter import Router
+from llmrouter.fleet_config import load_fleet
+
+prices, backends = load_fleet("docs/fleet-config.example.json")
+router = Router(prices=prices, backends=backends)  # decision-only, no transport
+# router.decide(request) chooses an exact configured model/backend pair
+```
+
+Node, from a repository checkout after building `npm/llmrouter`:
+
+```js
+import { loadFleet } from "./npm/llmrouter/dist/fleet_config.js";
+import { PolicyEngine } from "./npm/llmrouter/dist/index.js";
+
+const { prices, backends } = loadFleet("docs/fleet-config.example.json");
+const engine = new PolicyEngine(prices, backends);
+```
+
+The Node module is an internal integration entry point for now; a future
+package-level export and CLI flags can use the same function. Both runtimes
+expose a pure parsed-object constructor and strict text parser in their
+respective modules (`parse_fleet` / `parseFleet`,
+`parse_fleet_json` / `parseFleetJson`). Use the file/text parser for JSON
+because externally parsed objects may already have lost duplicate keys.
+
+The same example is consumed by both test suites through their actual decision
+engines, checking explicit selected routes, cache price arithmetic, capability
+filters, and config rejection; no billed provider calls are made.
