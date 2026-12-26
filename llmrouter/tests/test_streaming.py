@@ -129,7 +129,10 @@ def test_openai_stream_adds_usage_and_parses():
     assert "".join(deltas) == "Hi there" == final.text
     u = final.usage
     assert (u.input_tokens, u.output_tokens, u.cache_read_tokens,
-            u.cache_write_tokens) == (20, 4, 15, 5)
+            u.cache_write_tokens) == (5, 4, 15, 0)
+    assert u.total_input_tokens == 20
+    assert u.learning_miss_tokens == 5
+    assert u.hit_rate == pytest.approx(0.75)
     assert client.bodies[0]["stream_options"] == {"include_usage": True}
 
 

@@ -21,9 +21,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Mapping
+from typing import Mapping, TYPE_CHECKING
 
 from .types import DeploymentClass
+
+if TYPE_CHECKING:
+    from .adapters import Usage
 
 
 @dataclass(frozen=True)
@@ -152,6 +155,26 @@ class PriceCard:
     def cache_write_cost(self, tokens: int, ttl: str = "5m",
                          at_utc: datetime | None = None) -> float:
         return self.input_cost(tokens, at_utc) * self.cache.write_mult(ttl)
+
+    def usage_cost(self, usage: Usage,
+                   at_utc: datetime | None = None) -> float:
+        """Estimate token charges at this card's configured rates.
+
+        The counters are observed, but rates/TTL tiers may be estimates:
+        this is not a provider invoice. Cache misses used only for affinity
+        are not billed twice. A reported 1h write count is a subset of total
+        writes; when the provider omits the split, use the default write rate.
+        """
+        writes_1h = max(0, min(usage.cache_write_tokens,
+                               usage.cache_write_1h_tokens or 0))
+        return (
+            self.input_cost(usage.input_tokens, at_utc)
+            + self.cache_read_cost(usage.cache_read_tokens, at_utc)
+            + self.cache_write_cost(usage.cache_write_tokens - writes_1h,
+                                    at_utc=at_utc)
+            + self.cache_write_cost(writes_1h, "1h", at_utc)
+            + self.output_cost(usage.output_tokens)
+        )
 
 
 # --------------------------------------------------------------------------- #

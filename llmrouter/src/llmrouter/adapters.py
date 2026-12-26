@@ -23,16 +23,40 @@ from .types import Message, SegmentKind
 
 @dataclass(frozen=True)
 class Usage:
+    """Normalized provider counters.
+
+    The ordinary input, cache-read and cache-write token counts are disjoint
+    *billing* buckets, not an inclusive prompt total. Use total_input_tokens
+    for the full prompt size. Some providers report automatic-cache misses
+    rather than billed writes: those misses teach affinity through the optional
+    cache_miss_tokens field, which is not another billing bucket. With no
+    override, the explicit write count remains the cache-learning denominator.
+    """
+
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     model: str | None = None
     raw: Mapping[str, Any] | None = None
+    cache_miss_tokens: int | None = None
+    # A subset of cache_write_tokens, not an additional charge. If the
+    # provider does not expose the TTL breakdown, price writes at the card's
+    # default tier (the historical behavior).
+    cache_write_1h_tokens: int | None = None
+
+    @property
+    def total_input_tokens(self) -> int:
+        return self.input_tokens + self.cache_read_tokens + self.cache_write_tokens
+
+    @property
+    def learning_miss_tokens(self) -> int:
+        return (self.cache_write_tokens if self.cache_miss_tokens is None
+                else self.cache_miss_tokens)
 
     @property
     def hit_rate(self) -> float:
-        total = self.cache_read_tokens + self.cache_write_tokens
+        total = self.cache_read_tokens + self.learning_miss_tokens
         return self.cache_read_tokens / total if total else 0.0
 
 
@@ -109,15 +133,48 @@ def _merge_usage(old: Usage | None, new: Usage | None) -> Usage | None:
         return new
     if new is None:
         return old
-    def best(a: int, b: int) -> int:
-        return b if b else a
+
+    # OpenAI-style cumulative usage updates contain an inclusive prompt total.
+    # Replace all three normalized prompt buckets together, including zeros:
+    # merging them independently can reintroduce overlap after a correction.
+    whole_prompt = new.raw is not None and (
+        new.raw.get("prompt_tokens") is not None
+        or (new.raw.get("prompt_cache_hit_tokens") is not None
+            and new.raw.get("prompt_cache_miss_tokens") is not None)
+    )
+    creation = (new.raw or {}).get("cache_creation")
+    has_write_split = isinstance(creation, Mapping) and (
+        "ephemeral_5m_input_tokens" in creation
+        or "ephemeral_1h_input_tokens" in creation
+    )
+
+    def latest(a: int, b: int, key: str) -> int:
+        # Anthropic puts input counters at message_start and output at
+        # message_delta. Preserve absent fields, but accept explicit zeros.
+        return b if b or (new.raw is not None and key in new.raw) else a
+
     return Usage(
-        input_tokens=best(old.input_tokens, new.input_tokens),
-        output_tokens=best(old.output_tokens, new.output_tokens),
-        cache_read_tokens=best(old.cache_read_tokens, new.cache_read_tokens),
-        cache_write_tokens=best(old.cache_write_tokens, new.cache_write_tokens),
+        input_tokens=(new.input_tokens if whole_prompt else
+                      latest(old.input_tokens, new.input_tokens, "input_tokens")),
+        output_tokens=(new.output_tokens if new.raw is not None
+                       and "completion_tokens" in new.raw else
+                       latest(old.output_tokens, new.output_tokens, "output_tokens")),
+        cache_read_tokens=(new.cache_read_tokens if whole_prompt else
+                           latest(old.cache_read_tokens, new.cache_read_tokens,
+                                  "cache_read_input_tokens")),
+        cache_write_tokens=(new.cache_write_tokens if whole_prompt or has_write_split else
+                            latest(old.cache_write_tokens, new.cache_write_tokens,
+                                   "cache_creation_input_tokens")),
         model=new.model or old.model,
         raw=new.raw or old.raw,
+        cache_miss_tokens=(new.cache_miss_tokens if whole_prompt
+                           or new.cache_miss_tokens is not None else old.cache_miss_tokens),
+        cache_write_1h_tokens=(new.cache_write_1h_tokens if whole_prompt
+                               or new.cache_write_1h_tokens is not None
+                               or (new.raw is not None
+                                   and "cache_creation_input_tokens" in new.raw
+                                   and new.cache_write_tokens != old.cache_write_tokens)
+                               else old.cache_write_1h_tokens),
     )
 
 
@@ -188,14 +245,8 @@ class AnthropicAdapter:
                 text += str(block.get("text", ""))
         return Completion(
             text=text,
-            usage=Usage(
-                input_tokens=int(usage.get("input_tokens", 0) or 0),
-                output_tokens=int(usage.get("output_tokens", 0) or 0),
-                cache_read_tokens=int(usage.get("cache_read_input_tokens", 0) or 0),
-                cache_write_tokens=int(usage.get("cache_creation_input_tokens", 0) or 0),
-                model=payload.get("model", model),
-                raw=usage,
-            ),
+            usage=_anthropic_usage(usage, payload.get("model", model))
+            or Usage(model=payload.get("model", model), raw=usage),
             model=payload.get("model", model),
             backend_id=backend_id,
             latency_ms=latency_ms,
@@ -230,13 +281,25 @@ def _anthropic_usage(usage: Mapping[str, Any] | None,
                      model: str | None = None) -> Usage | None:
     if not usage:
         return None
+    creation = usage.get("cache_creation") or {}
+    has_split = isinstance(creation, Mapping) and (
+        "ephemeral_5m_input_tokens" in creation or
+        "ephemeral_1h_input_tokens" in creation
+    )
+    writes_1h = (max(0, int(creation.get("ephemeral_1h_input_tokens", 0) or 0))
+                 if has_split else None)
+    writes = max(0, int(usage.get("cache_creation_input_tokens", 0) or 0))
+    if has_split and usage.get("cache_creation_input_tokens") is None:
+        writes = (max(0, int(creation.get("ephemeral_5m_input_tokens", 0) or 0))
+                  + (writes_1h or 0))
     return Usage(
-        input_tokens=int(usage.get("input_tokens", 0) or 0),
-        output_tokens=int(usage.get("output_tokens", 0) or 0),
-        cache_read_tokens=int(usage.get("cache_read_input_tokens", 0) or 0),
-        cache_write_tokens=int(usage.get("cache_creation_input_tokens", 0) or 0),
+        input_tokens=max(0, int(usage.get("input_tokens", 0) or 0)),
+        output_tokens=max(0, int(usage.get("output_tokens", 0) or 0)),
+        cache_read_tokens=max(0, int(usage.get("cache_read_input_tokens", 0) or 0)),
+        cache_write_tokens=writes,
         model=model,
         raw=usage,
+        cache_write_1h_tokens=min(writes, writes_1h) if writes_1h is not None else None,
     )
 
 
@@ -280,7 +343,6 @@ class OpenAIAdapter:
     def parse(self, payload: Mapping[str, Any], *, model: str, backend_id: str,
               latency_ms: float) -> Completion:
         usage = payload.get("usage", {}) or {}
-        details = usage.get("prompt_tokens_details", {}) or {}
         choices = payload.get("choices", []) or []
         text = ""
         if choices:
@@ -288,20 +350,7 @@ class OpenAIAdapter:
             text = str(msg.get("content", "") or "")
         return Completion(
             text=text,
-            usage=Usage(
-                input_tokens=int(usage.get("prompt_tokens", 0) or 0),
-                output_tokens=int(usage.get("completion_tokens", 0) or 0),
-                cache_read_tokens=int(details.get("cached_tokens", 0) or 0),
-                # OpenAI charges no write premium pre-GPT-5.6, so a miss is not
-                # billed as a write; count the uncached remainder instead.
-                cache_write_tokens=max(
-                    0,
-                    int(usage.get("prompt_tokens", 0) or 0)
-                    - int(details.get("cached_tokens", 0) or 0),
-                ),
-                model=payload.get("model", model),
-                raw=usage,
-            ),
+            usage=_openai_usage(usage, payload.get("model", model)),
             model=payload.get("model", model),
             backend_id=backend_id,
             latency_ms=latency_ms,
@@ -309,22 +358,8 @@ class OpenAIAdapter:
         )
 
     def parse_stream_event(self, event: Mapping[str, Any]) -> StreamEvent:
-        usage = None
-        if event.get("usage"):
-            u = event["usage"]
-            details = u.get("prompt_tokens_details", {}) or {}
-            usage = Usage(
-                input_tokens=int(u.get("prompt_tokens", 0) or 0),
-                output_tokens=int(u.get("completion_tokens", 0) or 0),
-                cache_read_tokens=int(details.get("cached_tokens", 0) or 0),
-                cache_write_tokens=max(
-                    0,
-                    int(u.get("prompt_tokens", 0) or 0)
-                    - int(details.get("cached_tokens", 0) or 0),
-                ),
-                model=event.get("model"),
-                raw=u,
-            )
+        usage = (_openai_usage(event["usage"], event.get("model"))
+                 if event.get("usage") else None)
         choices = event.get("choices", []) or []
         if choices:
             delta = choices[0].get("delta", {}) or {}
@@ -332,6 +367,48 @@ class OpenAIAdapter:
             if text:
                 return StreamEvent(text_delta=str(text), usage=usage)
         return StreamEvent(usage=usage)
+
+
+def _openai_usage(usage: Mapping[str, Any], model: str | None = None) -> Usage:
+    """Normalize OpenAI Chat Completions (including compatible endpoints).
+
+    prompt_tokens includes cache reads and explicit writes. An ordinary
+    automatic-cache miss is input priced at list rate, not a billed write.
+    DeepSeek additionally exposes prompt_cache_{hit,miss}_tokens; use its
+    hit counter when the standard details are absent. Missing cache telemetry
+    is not evidence of a zero hit rate (e.g. Ollama's compatibility shim).
+    """
+    details = usage.get("prompt_tokens_details") or {}
+    if not isinstance(details, Mapping):
+        details = {}
+    read = details.get("cached_tokens")
+    if read is None:
+        read = usage.get("prompt_cache_hit_tokens")
+    write = details.get("cache_write_tokens")
+    miss = usage.get("prompt_cache_miss_tokens")
+    observed_cache = read is not None or write is not None or miss is not None
+    writes = max(0, int(write or 0))
+    total = usage.get("prompt_tokens")
+    if read is None and miss is not None and total is not None:
+        read = max(0, int(total) - max(0, int(miss)))
+    reads = max(0, int(read or 0))
+    if total is None:
+        # Some compatible responses expose only a hit/miss breakdown.
+        total = reads + max(writes, max(0, int(miss or 0)))
+    total = max(0, int(total))
+    # A malformed provider response must not produce negative input tokens
+    # or bill/learn more prompt tokens than the inclusive total allows.
+    reads = min(total, reads)
+    writes = min(total - reads, writes)
+    return Usage(
+        input_tokens=total - reads - writes,
+        output_tokens=max(0, int(usage.get("completion_tokens", 0) or 0)),
+        cache_read_tokens=reads,
+        cache_write_tokens=writes,
+        model=model,
+        raw=usage,
+        cache_miss_tokens=total - reads if observed_cache else None,
+    )
 
 
 # --------------------------------------------------------------------------- #
