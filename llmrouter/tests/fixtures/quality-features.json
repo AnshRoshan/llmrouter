@@ -1,0 +1,316 @@
+{
+  "description": "V1 vectors captured from unmodified c5b2405-derived main ab410a6 (runtime-local); v2 vectors from independent typed-length arithmetic and explicit literal text projections. All invented inputs.",
+  "feature_names": [
+    "wl_agent",
+    "wl_chat",
+    "wl_rag",
+    "wl_batch",
+    "wl_code",
+    "wl_vision",
+    "has_tools",
+    "has_tool_results",
+    "has_images",
+    "n_tools",
+    "tool_schema_size",
+    "prefix_size",
+    "turn_depth",
+    "is_first_turn",
+    "code_markers",
+    "retrieved_count",
+    "user_text_size"
+  ],
+  "cases": [
+    {
+      "label": "ascii",
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Use tools"
+          },
+          {
+            "role": "user",
+            "content": "def f(): ```"
+          }
+        ],
+        "workload": "code",
+        "tools": [
+          {
+            "name": "lookup",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "q": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        ],
+        "retrieved": [
+          "abc"
+        ]
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 112,
+        "prefix_codepoints": 12,
+        "user_codepoints": 12
+      },
+      "python_v1": [0, 0, 0, 0, 1, 0, 1, 0, 0, 0.125, 0.38276277047674334, 0.3946255707199397, 0.04, 1, 0.3333333333333333, 0.25, 0.2784858380767092],
+      "portable_v2": [0, 0, 0, 0, 1, 0, 1, 0, 0, 0.125, 0.41061568869668397, 0.41938200260161124, 0.04, 1, 0.3333333333333333, 0.25, 0.2784858380767092],
+      "node_v1": [0, 0, 0, 0, 1, 0, 1, 0, 0, 0.125, 0.38276277047674334, 0.3946255707199397, 0.04, 1, 0.3333333333333333, 0.25, 0.2784858380767092]
+    },
+    {
+      "label": "supplementary-boundary",
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂"
+          }
+        ],
+        "workload": "chat",
+        "tools": [],
+        "retrieved": []
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 0,
+        "prefix_codepoints": 0,
+        "user_codepoints": 20
+      },
+      "python_v1": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.04, 1, 0, 0, 0.3305548236834798],
+      "portable_v2": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.04, 1, 0, 0, 0.3305548236834798],
+      "node_v1": [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.04, 1, 0, 0, 0.40319596417993386]
+    },
+    {
+      "label": "bmp-tools-and-escaped-strings",
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "查找"
+          },
+          {
+            "role": "user",
+            "content": "café 数据 é"
+          }
+        ],
+        "workload": "chat",
+        "tools": [
+          {
+            "name": "查询",
+            "description": "control\u0000\n\t quote\" backslash\\ DEL U+2028 "
+          }
+        ],
+        "retrieved": []
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 89,
+        "prefix_codepoints": 2,
+        "user_codepoints": 10
+      },
+      "python_v1": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.4008642747565285, 0.4025674449410344, 0.04, 1, 0, 0, 0.26034817128955623],
+      "portable_v2": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.39084850188786496, 0.39275756546911106, 0.04, 1, 0, 0, 0.26034817128955623],
+      "node_v1": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.38169700377572996, 0.3838156184752148, 0.04, 1, 0, 0, 0.26034817128955623]
+    },
+    {
+      "label": "multi-turn-unicode-and-heterogeneous-json",
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "系统🌐"
+          },
+          {
+            "role": "user",
+            "content": "café é 😀"
+          },
+          {
+            "role": "assistant",
+            "content": "respuesta☕"
+          },
+          {
+            "role": "user",
+            "content": "再见🚀"
+          }
+        ],
+        "workload": "rag",
+        "tools": [
+          {
+            "name": "查找🙂",
+            "description": "quote\" slash\\ control\b\f\r\n\t",
+            "parameters": {
+              "2": {
+                "é": "é"
+              },
+              "10": [
+                true,
+                null,
+                1,
+                1.0,
+                -0.0,
+                0.125,
+                1e-06
+              ],
+              "type": "object"
+            }
+          }
+        ],
+        "retrieved": [
+          "résumé",
+          "数据🙂"
+        ]
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 201,
+        "prefix_codepoints": 34,
+        "user_codepoints": 9
+      },
+      "python_v1": [0, 0, 1, 0, 0, 0, 1, 0, 0, 0.125, 0.45201427759701496, 0.4668907502301861, 0.08, 0, 0, 0.5, 0.25],
+      "portable_v2": [0, 0, 1, 0, 0, 0, 1, 0, 0, 0.125, 0.46107027388932476, 0.47458240059402135, 0.08, 0, 0, 0.5, 0.25],
+      "node_v1": [0, 0, 1, 0, 0, 0, 1, 0, 0, 0.125, 0.43521825181113627, 0.454831569852736, 0.08, 0, 0, 0.5, 0.26034817128955623]
+    },
+    {
+      "label": "literal-structured-blocks",
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": [
+              {
+                "type": "text",
+                "text": "Guide 🌍"
+              },
+              {
+                "type": "image_url",
+                "image_url": {
+                  "url": "synthetic-placeholder"
+                }
+              },
+              "literal"
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "Fix 🐍 code ```"
+              },
+              {
+                "type": "tool_result",
+                "content": "réponse\n"
+              },
+              {
+                "type": "tool_result",
+                "content": {
+                  "nested": "not-feature-text"
+                }
+              },
+              {
+                "type": "image",
+                "source": "synthetic"
+              },
+              {
+                "type": "unrecognized",
+                "text": "not-feature-text"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "unrecognized",
+                "content": "ignore"
+              }
+            ]
+          }
+        ],
+        "workload": "vision",
+        "tools": [
+          {
+            "name": "t",
+            "parameters": {
+              "number": 0,
+              "value": false
+            }
+          }
+        ],
+        "retrieved": []
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 71,
+        "prefix_codepoints": 15,
+        "user_codepoints": 23
+      },
+      "python_v1": [0, 0, 0, 0, 0, 1, 1, 1, 1, 0.125, 0.34485517392015785, 0.36650178254124727, 0.04, 1, 0.16666666666666666, 0, 0.43509067237356097],
+      "portable_v2": [0, 0, 0, 0, 0, 1, 1, 1, 1, 0.125, 0.3714664992862537, 0.38790385052372367, 0.04, 1, 0.16666666666666666, 0, 0.3450528104279015],
+      "node_v1": [0, 0, 0, 0, 0, 1, 1, 1, 1, 0.125, 0.34485517392015785, 0.4, 0.04, 1, 0.16666666666666666, 0, 0.465830715030114]
+    },
+    {
+      "label": "numeric-lexemes-a",
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "hello"
+          }
+        ],
+        "workload": "chat",
+        "tools": [
+          {
+            "2": 1,
+            "10": -0.0,
+            "name": "calc",
+            "parameters": {
+              "limit": 1e-05,
+              "x": null
+            }
+          }
+        ],
+        "retrieved": []
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 100,
+        "prefix_codepoints": 0,
+        "user_codepoints": 5
+      },
+      "python_v1": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.3690196080028514, 0.3690196080028514, 0.04, 1, 0, 0, 0.1945378125959109],
+      "portable_v2": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.4008642747565285, 0.4008642747565285, 0.04, 1, 0, 0, 0.1945378125959109],
+      "node_v1": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.367769818147451, 0.367769818147451, 0.04, 1, 0, 0, 0.1945378125959109]
+    },
+    {
+      "label": "numeric-lexemes-b",
+      "request": {
+        "messages": [
+          {
+            "role": "user",
+            "content": "hello"
+          }
+        ],
+        "workload": "chat",
+        "tools": [
+          {
+            "2": 1.0,
+            "10": 0,
+            "parameters": {
+              "x": null,
+              "limit": 1e-05
+            },
+            "name": "calc"
+          }
+        ],
+        "retrieved": []
+      },
+      "raw_portable_sizes": {
+        "tool_bytes": 100,
+        "prefix_codepoints": 0,
+        "user_codepoints": 5
+      },
+      "python_v1": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.367769818147451, 0.367769818147451, 0.04, 1, 0, 0, 0.1945378125959109],
+      "portable_v2": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.4008642747565285, 0.4008642747565285, 0.04, 1, 0, 0, 0.1945378125959109],
+      "node_v1": [0, 1, 0, 0, 0, 0, 1, 0, 0, 0.125, 0.367769818147451, 0.367769818147451, 0.04, 1, 0, 0, 0.1945378125959109]
+    }
+  ]
+}

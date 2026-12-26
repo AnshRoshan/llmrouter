@@ -13,11 +13,10 @@ two differences that matter:
 
     quality(m, x) = clamp( prior(m, workload) + λ · (b + w·x), 0, 1 )
 
-Feature extraction is pure and deterministic; the JS engine ports it
-byte-for-byte (same JSON.stringify/serialization order, same float64 dot
-product) so both runtimes make identical decisions from the same checkpoint.
-Training lives HERE only — checkpoints are portable artifacts, and the JS side
-consumes them without needing a trainer.
+Feature extraction is pure and deterministic. The original v1 checkpoint
+format retains its historical runtime-local feature semantics; opt-in v2
+checkpoints use the same portable encoding in Python and Node. Training lives
+here only; the JS side consumes checkpoints without needing a trainer.
 
 Feedback data format (JSONL, one sample per line):
 
@@ -38,11 +37,18 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .canonical_identity import MAX_SAFE_INTEGER, canonical_encode
 from .pricing import PriceCard
 from .signals import _CODE_MARKERS
 from .types import Message, RoutingRequest, WorkloadClass
 
 CHECKPOINT_FORMAT = "llmrouter-quality-v1"
+PORTABLE_CHECKPOINT_FORMAT = "llmrouter-quality-v2"
+
+
+def _check_checkpoint_format(checkpoint_format: str) -> None:
+    if checkpoint_format not in (CHECKPOINT_FORMAT, PORTABLE_CHECKPOINT_FORMAT):
+        raise ValueError(f"unsupported checkpoint format {checkpoint_format!r}")
 
 #: FIXED ORDER. The JS engine mirrors this list exactly; changing it invalidates
 #: every checkpoint (the checkpoint's own feature_names field is checked on load).
@@ -67,26 +73,59 @@ def _log_norm(chars: float, divisor: float) -> float:
 
 
 def _tool_chars(tool: Mapping[str, Any]) -> int:
-    # Same serialization as policy._tool_chars: insertion order, compact
-    # separators, byte-comparable with JSON.stringify in the JS engine.
+    # Historical Python-v1 metric, including ASCII JSON escapes. Do not
+    # "correct" this in-place: previously fitted weights depend on it.
     return len(json.dumps(tool, separators=(",", ":")))
 
 
-def extract_features(req: RoutingRequest,
-                     workload: WorkloadClass) -> tuple[float, ...]:
-    """Deterministic feature vector for one request. Pure, no clock, no I/O."""
+def _portable_text(message: Message) -> str:
+    """Literal text projection for v2, never the runtime's object repr."""
+    if isinstance(message.content, str):
+        return message.content
+    out = []
+    for block in message.content:
+        if isinstance(block, str):
+            out.append(block)
+        elif isinstance(block, Mapping):
+            text = (block.get("text") if block.get("type") == "text" else
+                    block.get("content") if block.get("type") == "tool_result" else None)
+            if isinstance(text, str):
+                out.append(text)
+    return "\n".join(out)
+
+
+def _scalar_length(text: str) -> int:
+    # Python len() already counts code points; reject non-scalar surrogates
+    # just as the portable encoding does, without normalizing Unicode.
+    try:
+        if not text.isascii():
+            text.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ValueError("portable quality features require Unicode scalar strings") from None
+    return len(text)
+
+
+def extract_features(req: RoutingRequest, workload: WorkloadClass, *,
+                     checkpoint_format: str = CHECKPOINT_FORMAT) -> tuple[float, ...]:
+    """Deterministic feature vector for the specified checkpoint format."""
+    _check_checkpoint_format(checkpoint_format)
+    portable = checkpoint_format == PORTABLE_CHECKPOINT_FORMAT
     onehot = [1.0 if workload is w else 0.0 for w in _WORKLOAD_ONEHOT]
 
-    tool_chars = sum(_tool_chars(t) for t in req.tools)
+    # JS cannot recover the original Python int/float JSON lexemes (1 vs
+    # 1.0), nor can it reproduce Python's native object stringification.
+    # V2 measures the already-specified typed JSON value encoding instead.
+    tool_chars = sum(len(canonical_encode(t)) if portable else _tool_chars(t)
+                     for t in req.tools)
+    length = _scalar_length if portable else len
     prefix_chars = 0
     for m in req.messages:
-        if m.role == "system":
-            prefix_chars += len(m.text)
-        elif m.role != "user" or not req.is_first_turn:
-            prefix_chars += len(m.text)
-    prefix_chars += sum(len(r) for r in req.retrieved)
+        if m.role != "user" or not req.is_first_turn:
+            prefix_chars += length(_portable_text(m) if portable else m.text)
+    prefix_chars += sum(length(r) for r in req.retrieved)
 
-    user_text = req.first_user_text()
+    user_text = (next((_portable_text(m) for m in req.messages if m.role == "user"), "")
+                 if portable else req.first_user_text())
     code_hits = sum(1 for marker in _CODE_MARKERS if marker in user_text)
 
     return tuple(onehot) + (
@@ -100,7 +139,7 @@ def extract_features(req: RoutingRequest,
         1.0 if req.is_first_turn else 0.0,
         min(1.0, code_hits / 6.0),
         min(1.0, len(req.retrieved) / 4.0),
-        _log_norm(len(user_text), 4.0),
+        _log_norm(length(user_text), 4.0),
     )
 
 
@@ -121,17 +160,44 @@ class ModelHead:
         return acc
 
 
+def _portable_number(value: Any) -> bool:
+    # New portable artifacts use real, finite JSON numbers, never coercions.
+    return (type(value) in (int, float)
+            and (type(value) is float or abs(value) <= MAX_SAFE_INTEGER)
+            and math.isfinite(value)
+            and (value != int(value) or abs(value) <= MAX_SAFE_INTEGER))
+
+
+def _validate_portable_head(bias: Any, weights: Any, samples: Any) -> None:
+    if (not _portable_number(bias) or not isinstance(weights, (list, tuple))
+            or len(weights) != N_FEATURES or not all(_portable_number(w) for w in weights)
+            or not _portable_number(samples) or samples < 0 or samples != int(samples)):
+        raise ValueError("portable checkpoint requires finite numeric weights and nonnegative safe-integer samples")
+
+
+def _validate_portable_shrinkage(k: Any) -> None:
+    if not _portable_number(k) or k <= 0:
+        raise ValueError("portable checkpoint requires positive finite shrinkage_k")
+
+
 class QualityModel:
     """Frozen heads loaded from a checkpoint; the prior is the fallback."""
 
     def __init__(self, heads: Mapping[str, ModelHead],
                  shrinkage_k: float = 20.0,
-                 feature_names: tuple[str, ...] = FEATURE_NAMES) -> None:
+                 feature_names: tuple[str, ...] = FEATURE_NAMES, *,
+                 checkpoint_format: str = CHECKPOINT_FORMAT) -> None:
+        _check_checkpoint_format(checkpoint_format)
+        self.checkpoint_format = checkpoint_format
         if tuple(feature_names) != FEATURE_NAMES:
             raise ValueError(
                 "checkpoint feature set does not match this engine version — "
                 "retrain it with `llmrouter train`"
             )
+        if checkpoint_format == PORTABLE_CHECKPOINT_FORMAT:
+            _validate_portable_shrinkage(shrinkage_k)
+            for head in heads.values():
+                _validate_portable_head(head.bias, head.weights, head.samples)
         self.heads = dict(heads)
         self.shrinkage_k = shrinkage_k
         self.feature_names = tuple(feature_names)
@@ -153,7 +219,7 @@ class QualityModel:
     # ---- serialization --------------------------------------------------- #
     def to_dict(self) -> dict[str, Any]:
         return {
-            "format": CHECKPOINT_FORMAT,
+            "format": self.checkpoint_format,
             "shrinkage_k": self.shrinkage_k,
             "feature_names": list(self.feature_names),
             "heads": {
@@ -173,11 +239,16 @@ class QualityModel:
     @classmethod
     def from_dict(cls, obj: Mapping[str, Any]) -> "QualityModel":
         fmt = obj.get("format")
-        if fmt != CHECKPOINT_FORMAT:
-            raise ValueError(
-                f"unsupported checkpoint format {fmt!r}, "
-                f"expected {CHECKPOINT_FORMAT!r}"
-            )
+        _check_checkpoint_format(fmt)
+        if fmt == PORTABLE_CHECKPOINT_FORMAT:
+            _validate_portable_shrinkage(obj.get("shrinkage_k", 20.0))
+            raw_heads = obj.get("heads", {})
+            if not isinstance(raw_heads, Mapping):
+                raise ValueError("portable checkpoint heads must be an object")
+            for h in raw_heads.values():
+                if not isinstance(h, Mapping):
+                    raise ValueError("portable checkpoint head must be an object")
+                _validate_portable_head(h.get("bias"), h.get("weights"), h.get("samples"))
         heads = {
             mid: ModelHead(
                 bias=float(h["bias"]),
@@ -193,7 +264,8 @@ class QualityModel:
                     f"expected {N_FEATURES}"
                 )
         return cls(heads, shrinkage_k=float(obj.get("shrinkage_k", 20.0)),
-                   feature_names=tuple(obj.get("feature_names") or ()))
+                   feature_names=tuple(obj.get("feature_names") or ()),
+                   checkpoint_format=fmt)
 
     @classmethod
     def loads(cls, text: str) -> "QualityModel":
@@ -213,6 +285,7 @@ class FeedbackSample:
     features: tuple[float, ...]
     model_id: str
     outcome: float  # 0..1; 0.5 = tie / uncertain
+    checkpoint_format: str = CHECKPOINT_FORMAT
 
 
 def _outcome(value: Any) -> float:
@@ -230,25 +303,54 @@ def _outcome(value: Any) -> float:
     raise ValueError(f"unrecognised outcome {value!r}")
 
 
-def parse_feedback_line(obj: Mapping[str, Any]) -> list[FeedbackSample]:
+def parse_feedback_line(obj: Mapping[str, Any], *,
+                        checkpoint_format: str = CHECKPOINT_FORMAT) -> list[FeedbackSample]:
     """One JSONL line -> zero or more samples. Pairwise rows expand to two."""
+    _check_checkpoint_format(checkpoint_format)
+    portable = checkpoint_format == PORTABLE_CHECKPOINT_FORMAT
     messages = obj.get("messages")
     if messages:
-        msgs = tuple(
-            Message(str(m.get("role", "user")), str(m.get("content", "")))
-            for m in messages
-        )
+        if portable:
+            if not isinstance(messages, list) or any(
+                not isinstance(m, dict) or not isinstance(m.get("role", "user"), str)
+                or not isinstance(m.get("content", ""), (str, list))
+                or (isinstance(m.get("content"), list) and
+                    any(not isinstance(b, (str, dict)) for b in m["content"]))
+                for m in messages
+            ):
+                raise ValueError("portable feedback messages require JSON objects with string or block-array content")
+            msgs = tuple(Message(m.get("role", "user"), m.get("content", ""))
+                         for m in messages)
+        else:
+            msgs = tuple(
+                Message(str(m.get("role", "user")), str(m.get("content", "")))
+                for m in messages
+            )
     else:
         text = obj.get("text", obj.get("prompt"))
         if text is None:
             raise ValueError("feedback row needs 'text' or 'messages'")
+        if portable and not isinstance(text, str):
+            raise ValueError("portable feedback text must be a string")
         msgs = (Message("user", str(text)),)
 
     workload_raw = obj.get("workload")
     workload = (WorkloadClass(str(workload_raw)) if workload_raw
                 else WorkloadClass.CHAT)
-    req = RoutingRequest(messages=msgs, workload=workload)
-    x = extract_features(req, workload)
+    # The optional v2 training input can retain a caller's full text/tool
+    # request shape. Legacy trace rows contain only the features they supplied.
+    if portable:
+        tools = obj.get("tools", [])
+        retrieved = obj.get("retrieved", [])
+        if not isinstance(tools, list) or any(not isinstance(t, dict) for t in tools):
+            raise ValueError("portable feedback tools require JSON objects")
+        if not isinstance(retrieved, list) or any(not isinstance(r, str) for r in retrieved):
+            raise ValueError("portable feedback retrieved requires strings")
+        req = RoutingRequest(messages=msgs, workload=workload, tools=tuple(tools),
+                             retrieved=tuple(retrieved))
+    else:
+        req = RoutingRequest(messages=msgs, workload=workload)
+    x = extract_features(req, workload, checkpoint_format=checkpoint_format)
 
     if "winner" in obj:
         a, b = obj.get("model_a"), obj.get("model_b")
@@ -256,22 +358,29 @@ def parse_feedback_line(obj: Mapping[str, Any]) -> list[FeedbackSample]:
             raise ValueError("pairwise rows need model_a and model_b")
         w = str(obj["winner"]).lower()
         y = 1.0 if w in ("a", "model_a") else 0.0 if w in ("b", "model_b") else 0.5
-        return [FeedbackSample(x, str(a), y), FeedbackSample(x, str(b), 1.0 - y)]
+        return [FeedbackSample(x, str(a), y, checkpoint_format),
+                FeedbackSample(x, str(b), 1.0 - y, checkpoint_format)]
 
     model = obj.get("model")
     if not model:
         raise ValueError("feedback row needs 'model' or (model_a/model_b/winner)")
-    return [FeedbackSample(x, str(model), _outcome(obj.get("outcome", 1)))]
+    return [FeedbackSample(x, str(model), _outcome(obj.get("outcome", 1)),
+                           checkpoint_format)]
 
 
-def load_feedback(path: str) -> list[FeedbackSample]:
+def load_feedback(path: str, *,
+                  checkpoint_format: str = CHECKPOINT_FORMAT) -> list[FeedbackSample]:
+    _check_checkpoint_format(checkpoint_format)
     if path == "-":
         raw = sys.stdin.read()
     else:
         with open(path, encoding="utf-8") as f:
             raw = f.read()
     samples: list[FeedbackSample] = []
-    for lineno, line in enumerate(raw.splitlines(), start=1):
+    # JSONL is delimited by physical LF, not Unicode U+2028/U+2029 inside
+    # a valid JSON string. Preserve historical v1 reader behavior.
+    lines = raw.split("\n") if checkpoint_format == PORTABLE_CHECKPOINT_FORMAT else raw.splitlines()
+    for lineno, line in enumerate(lines, start=1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -282,7 +391,7 @@ def load_feedback(path: str) -> list[FeedbackSample]:
         if obj.get("event", "feedback") != "feedback":
             continue
         try:
-            samples.extend(parse_feedback_line(obj))
+            samples.extend(parse_feedback_line(obj, checkpoint_format=checkpoint_format))
         except (ValueError, KeyError) as exc:
             raise ValueError(f"line {lineno}: {exc}") from exc
     return samples
@@ -311,11 +420,21 @@ def train_heads(samples: Sequence[FeedbackSample], *, epochs: int = 200,
                 lr: float = 0.25, l2: float = 1e-4, holdout: float = 0.2,
                 min_samples: int = 8, seed: int = 13,
                 shrinkage_k: float = 20.0,
+                checkpoint_format: str = CHECKPOINT_FORMAT,
                 ) -> tuple[QualityModel, list[HeadReport]]:
     """Fit one logistic head per model. Models below `min_samples` keep the
     prior untouched — this is why the blend is safe on thin data."""
+    _check_checkpoint_format(checkpoint_format)
     by_model: dict[str, list[FeedbackSample]] = {}
     for s in samples:
+        if getattr(s, "checkpoint_format", CHECKPOINT_FORMAT) != checkpoint_format:
+            raise ValueError("feedback feature format does not match training checkpoint format; re-extract from original feedback")
+        if checkpoint_format == PORTABLE_CHECKPOINT_FORMAT and (
+            len(s.features) != N_FEATURES
+            or not all(_portable_number(x) and 0 <= x <= 1 for x in s.features)
+            or not _portable_number(s.outcome) or not 0 <= s.outcome <= 1
+        ):
+            raise ValueError("portable training requires 17 bounded features and an outcome in [0, 1]")
         by_model.setdefault(s.model_id, []).append(s)
 
     rng = random.Random(seed)
@@ -365,11 +484,13 @@ def train_heads(samples: Sequence[FeedbackSample], *, epochs: int = 200,
             eval_accuracy=accuracy(eval_rows) if eval_rows else None,
         ))
 
-    return QualityModel(heads, shrinkage_k=shrinkage_k), reports
+    return QualityModel(heads, shrinkage_k=shrinkage_k,
+                        checkpoint_format=checkpoint_format), reports
 
 
 __all__ = [
     "CHECKPOINT_FORMAT",
+    "PORTABLE_CHECKPOINT_FORMAT",
     "FEATURE_NAMES",
     "N_FEATURES",
     "extract_features",

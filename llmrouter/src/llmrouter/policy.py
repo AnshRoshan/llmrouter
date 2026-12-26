@@ -423,7 +423,8 @@ class PolicyEngine:
             )
 
         # Learned quality: one feature vector per decision, reused per card.
-        features = (extract_features(req, workload)
+        features = (extract_features(req, workload,
+                                     checkpoint_format=self.quality_model.checkpoint_format)
                     if self.quality_model is not None else None)
         if self.quality_model is not None:
             covered, total = self.quality_model.coverage(sorted(allowed))

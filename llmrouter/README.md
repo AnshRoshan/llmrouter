@@ -541,8 +541,13 @@ a model with no feedback behaves exactly like before; the learned delta only
 talks as loudly as its sample count earns. The feature vector is 17 bounded
 numbers derived from the request shape — the inference is 17 multiply-adds,
 so it stays inside the zero-dependency cold-path rule. The Node engine loads
-the same checkpoint; `scripts/parity.mjs` checks covered fixture decisions.
-Real-provider quality and universal runtime equivalence are not established.
+checkpoints; `scripts/parity.mjs` checks covered fixture decisions. Historical
+quality-v1 feature semantics differ between Python and Node on Unicode and
+structured input. Retrain with `llmrouter train --portable` for a versioned v2
+checkpoint with shared feature encoding. See [compatibility, training, and
+migration guidance](../docs/portable-quality.md); no existing checkpoint or
+session state is silently converted. Real-provider quality and universal
+runtime equivalence are not established.
 
 ## Streaming
 
