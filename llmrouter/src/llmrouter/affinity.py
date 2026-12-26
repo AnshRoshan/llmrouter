@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 from .types import WorkloadClass, WorkloadSource
+from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig, canonical_digest
 
 DEFAULT_IDLE_TTL_S = 3600.0
 
@@ -24,23 +25,27 @@ DEFAULT_IDLE_TTL_S = 3600.0
 # --------------------------------------------------------------------------- #
 # Rendezvous hashing
 # --------------------------------------------------------------------------- #
-def _hrw_score(key: str, node: str) -> int:
+def _hrw_score(key: str, node: str, identity: IdentityConfig = DEFAULT_IDENTITY) -> int:
+    if identity.scheme == CANONICAL_V2:
+        return int(canonical_digest("rendezvous", [identity.namespace, key, node]), 16)
     return int.from_bytes(
         hashlib.blake2b(f"{key}\x00{node}".encode("utf-8"), digest_size=8).digest(),
         "big",
     )
 
 
-def rendezvous_pick(key: str, nodes: Sequence[str]) -> str | None:
+def rendezvous_pick(key: str, nodes: Sequence[str], *,
+                    identity: IdentityConfig = DEFAULT_IDENTITY) -> str | None:
     """Pick the highest-scoring node for `key`. Stable under membership change."""
     if not nodes:
         return None
-    return max(nodes, key=lambda n: _hrw_score(key, n))
+    return max(nodes, key=lambda n: _hrw_score(key, n, identity))
 
 
-def rendezvous_rank(key: str, nodes: Sequence[str]) -> list[str]:
+def rendezvous_rank(key: str, nodes: Sequence[str], *,
+                    identity: IdentityConfig = DEFAULT_IDENTITY) -> list[str]:
     """Full preference order, so overflow has a deterministic next choice."""
-    return sorted(nodes, key=lambda n: _hrw_score(key, n), reverse=True)
+    return sorted(nodes, key=lambda n: _hrw_score(key, n, identity), reverse=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -232,7 +237,8 @@ def affinity_prior(workload: WorkloadClass, gap_s: float, ttl_s: float = 300.0) 
     return 0.95 - 0.5 * (gap_s / ttl_s)
 
 
-def pick_backend(key: str, healthy: Iterable[str], current: str | None = None) -> str | None:
+def pick_backend(key: str, healthy: Iterable[str], current: str | None = None, *,
+                 identity: IdentityConfig = DEFAULT_IDENTITY) -> str | None:
     """Affinity-first backend selection with deterministic overflow.
 
     If the currently-pinned backend is still healthy, keep it — that is the whole
@@ -243,7 +249,7 @@ def pick_backend(key: str, healthy: Iterable[str], current: str | None = None) -
         return None
     if current is not None and current in healthy:
         return current
-    return rendezvous_pick(key, healthy)
+    return rendezvous_pick(key, healthy, identity=identity)
 
 
 __all__ = [

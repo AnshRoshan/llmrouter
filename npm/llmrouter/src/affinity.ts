@@ -7,20 +7,22 @@
 import { nowMonotonic } from "./clock.js";
 import { WorkloadClass, WorkloadSource } from "./types.js";
 import { hash8Big } from "./hash.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, canonicalDigest, type IdentityConfig } from "./canonical_identity.js";
 
 export const DEFAULT_IDLE_TTL_S = 3600.0;
 
 /** Deterministic, orderable rendezvous score for (key, node). */
-function hrw(key: string, node: string): bigint {
+function hrw(key: string, node: string, identity: IdentityConfig = DEFAULT_IDENTITY): bigint {
+  if (identity.scheme === CANONICAL_V2) return BigInt("0x" + canonicalDigest("rendezvous", [identity.namespace,key,node]));
   return hash8Big(key + "\x00" + node);
 }
 
-export function rendezvousPick(key: string, nodes: readonly string[]): string | null {
+export function rendezvousPick(key: string, nodes: readonly string[], identity: IdentityConfig = DEFAULT_IDENTITY): string | null {
   if (nodes.length === 0) return null;
   let best = nodes[0];
-  let bestScore = hrw(key, nodes[0]);
+  let bestScore = hrw(key, nodes[0], identity);
   for (const n of nodes.slice(1)) {
-    const s = hrw(key, n);
+    const s = hrw(key, n, identity);
     if (s > bestScore) {
       best = n;
       bestScore = s;
@@ -29,7 +31,11 @@ export function rendezvousPick(key: string, nodes: readonly string[]): string | 
   return best;
 }
 
-export function rendezvousRank(key: string, nodes: readonly string[]): string[] {
+export function rendezvousRank(key: string, nodes: readonly string[], identity: IdentityConfig = DEFAULT_IDENTITY): string[] {
+  if (identity.scheme === CANONICAL_V2) {
+    return [...nodes].map(node => ({node, score:hrw(key,node,identity)}))
+      .sort((a,b) => a.score === b.score ? 0 : a.score < b.score ? 1 : -1).map(v => v.node);
+  }
   return [...nodes].sort((a, b) => (hrw(key, a) < hrw(key, b) ? 1 : -1));
 }
 
@@ -217,9 +223,10 @@ export function affinityPrior(
 /** Affinity-first backend selection with deterministic overflow. */
 export function pickBackend(
   key: string, healthy: readonly string[], current: string | null = null,
+  identity: IdentityConfig = DEFAULT_IDENTITY,
 ): string | null {
   if (healthy.length === 0) return null;
   if (current !== null && healthy.includes(current)) return current;
-  return rendezvousPick(key, healthy);
+  return rendezvousPick(key, healthy, identity);
 }
 

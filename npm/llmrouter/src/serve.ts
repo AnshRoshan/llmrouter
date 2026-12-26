@@ -20,12 +20,13 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, type IdentityConfig } from "./canonical_identity.js";
 import { QualityModel } from "./learning.js";
 import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload, finalReceiptPayload } from "./outcomes.js";
 import { PriceRegistry } from "./pricing.js";
 import { loadFleet, rejectDuplicateKeys } from "./fleet_config.js";
 import { WorkloadResolver } from "./signals.js";
-import { restoreSnapshot, takeSnapshot, type Snapshot } from "./store.js";
+import { restoreSnapshot, takeSnapshot, validateSnapshotIdentity, type Snapshot } from "./store.js";
 import { decisionFields, TraceSink, usageFields } from "./trace.js";
 import { DEFAULT_MAX_BYTES as DEFAULT_TRACE_MAX_BYTES } from "./trace.js";
 import { DEFAULT_MAX_FILES as DEFAULT_TRACE_MAX_FILES } from "./trace.js";
@@ -55,12 +56,13 @@ export interface Sidecar {
 export function buildEngine(
   qualityModel: QualityModel | null = null, config?: RouterConfig,
   fleetConfigPath?: string | null,
+  identity: IdentityConfig = DEFAULT_IDENTITY,
 ): PolicyEngine {
   if (fleetConfigPath != null) {
     const { prices, backends } = loadFleet(fleetConfigPath);
     return new PolicyEngine(
       prices, backends, new WorkloadResolver(), config ?? DEFAULT_CONFIG,
-      null, qualityModel,
+      null, qualityModel, identity,
     );
   }
   const prices = new PriceRegistry();
@@ -79,7 +81,7 @@ export function buildEngine(
   ]);
   return new PolicyEngine(
     prices, backends, new WorkloadResolver(), config ?? DEFAULT_CONFIG,
-    null, qualityModel,
+    null, qualityModel, identity,
   );
 }
 
@@ -343,7 +345,8 @@ function prepare(payload: unknown, engine: PolicyEngine): Prepared {
       throw new Error("constraints.require_tools must be boolean");
     }
   }
-  const request = RoutingRequest.fromPayload(payload);
+  // Operator selection, never a caller-provided namespace or scheme.
+  const request = RoutingRequest.fromPayload(payload, engine.identity);
   engine.validateAllowedPairs(request);
   return {
     request,
@@ -540,6 +543,7 @@ export function createDecideServer(options: {
   traceSampleRate?: number;
   traceRedact?: boolean;
   engine?: PolicyEngine;
+  identity?: IdentityConfig;
   maxConnections?: number;
   readTimeoutS?: number;
   outcomeLedger?: OutcomeLedger | null;
@@ -557,14 +561,19 @@ export function createDecideServer(options: {
   if (outcomeLedger && !options.token) {
     throw new Error("outcomes v2 requires an authenticated gateway token");
   }
-  const capabilities = [...CAPABILITIES, ...(outcomeLedger ? ["outcomes_v2", "outcomes_final_v2"] : [])];
+
   const qualityModel = options.qualityModelPath
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
     : null;
   if (options.engine && options.fleetConfigPath != null) {
     throw new Error("choose either an explicit engine or fleetConfigPath, not both");
   }
-  const engine = options.engine ?? buildEngine(qualityModel, undefined, options.fleetConfigPath);
+  if (options.engine && options.identity !== undefined) {
+    throw new Error("choose either an explicit engine or identity configuration, not both");
+  }
+  const engine = options.engine ?? buildEngine(qualityModel, undefined, options.fleetConfigPath, options.identity);
+  const capabilities = [...CAPABILITIES, ...(outcomeLedger ? ["outcomes_v2", "outcomes_final_v2"] : []),
+    ...(engine.identity.scheme === CANONICAL_V2 ? ["canonical_identity_v2"] : [])];
   const trace = options.tracePath
     ? new TraceSink(options.tracePath, options.traceMaxBytes
       ?? DEFAULT_TRACE_MAX_BYTES, options.traceMaxFiles ?? DEFAULT_TRACE_MAX_FILES,
@@ -616,7 +625,8 @@ export function createDecideServer(options: {
       (outcomeLedger !== null && STRICT_V2_PATHS.has(path)))) {
       let payload: Record<string, any>;
       try {
-        const strictV2 = STRICT_V2_PATHS.has(path);
+        const strictV2 = STRICT_V2_PATHS.has(path)
+          || (path === "/decide" && engine.identity.scheme === CANONICAL_V2);
         const text = await readBody(req);
         if (strictV2) checkV2Depth(text);
         payload = JSON.parse(text);
@@ -708,16 +718,34 @@ export function createDecideServer(options: {
 // --------------------------------------------------------------------------- //
 // Durable state (atomic: tmp + rename)
 // --------------------------------------------------------------------------- //
+// Paths are exclusively owned by a single engine instance. Remember only
+// paths successfully validated by that engine, never a process-global scheme.
+const validatedStatePaths = new WeakMap<PolicyEngine, Set<string>>();
+function markStatePath(engine: PolicyEngine, path: string): void {
+  let paths = validatedStatePaths.get(engine);
+  if (!paths) { paths = new Set(); validatedStatePaths.set(engine, paths); }
+  paths.add(path);
+}
+
 export function saveSnapshotFile(path: string, engine: PolicyEngine): void {
+  if (!validatedStatePaths.get(engine)?.has(path)) {
+    try {
+      validateSnapshotIdentity(engine, JSON.parse(readFileSync(path, "utf8")) as Snapshot);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
   const tmp = `${path}.tmp`;
   writeFileSync(tmp, JSON.stringify(takeSnapshot(engine), null, 1));
   renameSync(tmp, path);
+  markStatePath(engine, path);
 }
 
 export function loadSnapshotFile(path: string, engine: PolicyEngine): boolean {
   try {
     const snap = JSON.parse(readFileSync(path, "utf8")) as Snapshot;
     restoreSnapshot(engine, snap);
+    markStatePath(engine, path);
     return true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; // first boot
@@ -747,6 +775,13 @@ export function serveMain(argv: string[]): number {
     }
     return Number(value ?? fallback);
   };
+  for (const flag of ["identity-scheme", "identity-namespace"]) {
+    const count = argv.filter(value => value === "--" + flag).length;
+    if (count > 1 || (count === 1 && get(flag) === undefined)) {
+      throw new Error(`--${flag} requires exactly one value`);
+    }
+  }
+  const identity = identityConfig(get("identity-scheme"), get("identity-namespace") ?? null);
   const outcomeLedger = argv.includes("--outcomes-v2") ? new OutcomeLedger({
     ttl_s: numericOption("outcomes-ttl-s", 3600),
     max_decisions: numericOption("outcomes-max-decisions", 1024),
@@ -756,6 +791,7 @@ export function serveMain(argv: string[]): number {
   const sc = createDecideServer({
     host,
     outcomeLedger,
+    identity,
     maxConnections: numericOption("max-connections", MAX_CONNECTIONS),
     readTimeoutS: numericOption("read-timeout-s", DEFAULT_READ_TIMEOUT_S),
     token: get("token") ?? null,

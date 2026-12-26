@@ -4,11 +4,11 @@
  * This is the TypeScript port of the Python decision layer
  * (`llmrouter/src/llmrouter`). Formulas, thresholds and defaults are kept
  * identical on purpose: the two packages must make the SAME decision for the
- * SAME request and price cards. Where a hash is involved (fingerprints, sticky
- * keys) the digest differs between runtimes by design — a sticky key is only
- * ever compared within one process.
+ * SAME request and price cards. Legacy identity digests differ by runtime;
+ * operator-selected canonical-v2 gives matching derived IDs.
  */
 import { hash16 } from "./hash.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, canonicalDigest, canonicalEncode, type IdentityConfig } from "./canonical_identity.js";
 
 // --------------------------------------------------------------------------- //
 // Enums
@@ -111,6 +111,7 @@ export interface ToolSchema {
 export class RoutingRequest {
   readonly constraints: Constraints;
   readonly tags: ReadonlySet<string>;
+  readonly identity: IdentityConfig;
 
   constructor(
     public readonly messages: readonly Message[],
@@ -125,11 +126,41 @@ export class RoutingRequest {
     public readonly expectedGapS: number | null = null,
     public readonly expectedGenerationS: number | null = null,
     public readonly clientId: string | null = null,
+    identity: IdentityConfig = DEFAULT_IDENTITY,
   ) {
     this.tags =
       tags instanceof Set ? tags : new Set<string>(tags as Iterable<string>);
     this.constraints = constraints;
     validateAllowedPairShape(this.constraints.allowedPairs);
+    this.identity = identityConfig(identity.scheme, identity.namespace);
+    if (this.identity.scheme === CANONICAL_V2) {
+      if ([this.clientId, this.agentProfile, this.sessionId].some(v => v !== null && typeof v !== "string")) {
+        throw new Error("canonical identity IDs must be strings");
+      }
+      if (this.messages.some(m => typeof m.role !== "string" ||
+          (typeof m.content !== "string" && !Array.isArray(m.content)))) {
+        throw new Error("canonical identity messages require JSON content");
+      }
+      for (const m of this.messages) if (Array.isArray(m.content)) {
+        if (m.content.some(block => typeof block !== "string" &&
+            (typeof block !== "object" || block === null || Array.isArray(block)))) {
+          throw new Error("canonical identity content blocks require JSON objects or strings");
+        }
+      }
+      if (this.tools.some(tool => typeof tool !== "object" || tool === null || Array.isArray(tool))) {
+        throw new Error("canonical identity tools require JSON objects");
+      }
+      canonicalEncode([this.sessionId, this.clientId, this.agentProfile,
+        this.messages.map(m => [m.role,m.content]), this.tools]);
+      // Validate digest frames and their extra nesting before mutation.
+      this.stickyKey(); this.promptFingerprint(); this.invalidatorsFingerprint();
+    }
+  }
+
+  private canonicalApplication(): unknown[] {
+    return [this.identity.namespace, this.agentProfile,
+      this.messages.filter(m => m.role === "system" || m.role === "developer").map(m => [m.role,m.content]),
+      this.tools];
   }
 
   /** Number of prior user turns. 1 == first turn of a conversation. */
@@ -169,6 +200,7 @@ export class RoutingRequest {
 
   /** Hash of the stable part of the prompt: system text + tool schemas. */
   promptFingerprint(): string {
+    if (this.identity.scheme === CANONICAL_V2) return "pf2:" + canonicalDigest("prompt", this.canonicalApplication());
     return hash16(`${this.systemText()}\x00${stableJson(this.tools)}`);
   }
 
@@ -177,12 +209,20 @@ export class RoutingRequest {
    * OUTSIDE the prefix text: tool schemas and image presence (Rule F).
    */
   invalidatorsFingerprint(): string {
+    if (this.identity.scheme === CANONICAL_V2) return "iv2:" + canonicalDigest("invalidators", [this.canonicalApplication(), this.hasImages()]);
     return hash16(`${stableJson(this.tools)}\x00${this.hasImages() ? 1 : 0}`);
   }
 
   /** Session key WITHOUT requiring the caller to send a session id. */
   stickyKey(): string {
     if (this.sessionId) return `sid:${this.sessionId}`;
+    if (this.identity.scheme === CANONICAL_V2) {
+      const app = this.canonicalApplication();
+      const firstContent = this.messages.find(m => m.role === "user")?.content ?? "";
+      return firstContent.length > 0
+        ? "ctx2:" + canonicalDigest("context", [app, this.clientId, firstContent])
+        : "fp2:" + canonicalDigest("fallback", [app, this.clientId]);
+    }
     const first = this.firstUserText();
     if (first) return `ctx:${hash16(first)}`;
     return `fp:${this.promptFingerprint()}:${this.clientId ?? "anon"}`;
@@ -196,10 +236,16 @@ export class RoutingRequest {
 
   /** Wire form for the HTTP decide endpoint — snake_case, mirrors Python
    *  RoutingRequest.from_payload exactly. */
-  static fromPayload(obj: Record<string, any>): RoutingRequest {
+  static fromPayload(obj: Record<string, any>, identity: IdentityConfig = DEFAULT_IDENTITY): RoutingRequest {
     const rawMessages = obj.messages;
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
       throw new Error("payload needs a non-empty 'messages' array");
+    }
+    if (identity.scheme === CANONICAL_V2 && rawMessages.some((m: any) =>
+        typeof m !== "object" || m === null || Array.isArray(m)
+        || ("role" in m && typeof m.role !== "string")
+        || ("content" in m && typeof m.content !== "string" && !Array.isArray(m.content)))) {
+      throw new Error("canonical identity messages require JSON roles and content");
     }
     const messages = rawMessages.map(
       (m: any) => new Message(String(m.role ?? "user"), m.content ?? ""),
@@ -229,6 +275,7 @@ export class RoutingRequest {
       obj.expected_gap_s ?? null,
       obj.expected_generation_s ?? null,
       obj.client_id ?? null,
+      identity,
     );
   }
 }
@@ -327,6 +374,8 @@ export class Decision {
     public ttlBySegment: ReadonlyMap<SegmentKind, string>,
     public candidates: readonly Candidate[],
     public reasons: readonly string[],
+    // Local provenance only. toPayload deliberately omits this config.
+    public readonly identity: IdentityConfig = DEFAULT_IDENTITY,
   ) {}
 
   /** The full auditable decision — every decision reports why. */

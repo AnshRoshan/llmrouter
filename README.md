@@ -45,9 +45,12 @@ Both runtimes share price cards, scoring formulas (`R*` amortization,
 `E*` expiry threshold, mixed TTL policy), learned-quality checkpoints
 (`llmrouter-quality-v1`) and durable-state snapshot format (`llmrouter-state-v1`).
 The parity suite checks the engine's supported decision fixtures. Use an
-explicit, tenant-scoped session ID for interoperable gateway sessions; implicit
-session/cache identities and state continuity are not yet fully equivalent
-across runtimes. See [#8](https://github.com/AnshRoshan/llmrouter/issues/8).
+explicit, tenant-scoped session ID for interoperable gateway sessions. The
+default legacy implicit hashes remain runtime-specific; an opt-in
+[canonical-v2 identity namespace](docs/canonical-identity.md) gives both
+runtimes the same newly derived keys and invalidators without migrating
+existing snapshots. Full cross-runtime snapshot handoff is not supported in
+canonical-v2.
 
 ```bash
 # Python — decisions, async execution, CLI

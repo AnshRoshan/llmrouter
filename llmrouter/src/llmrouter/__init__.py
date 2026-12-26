@@ -137,6 +137,7 @@ from .signals import (
     infer_structural,
 )
 from .store import FileStateStore, restore_snapshot, take_snapshot
+from .canonical_identity import IdentityConfig, canonical_encode, canonical_digest
 from .trace import TRACE_FORMAT, TraceSink
 from .traceview import (
     export_csv,
@@ -170,6 +171,9 @@ __all__ = [
     # types
     "Message",
     "RoutingRequest",
+    "IdentityConfig",
+    "canonical_encode",
+    "canonical_digest",
     "Constraints",
     "Decision",
     "Candidate",

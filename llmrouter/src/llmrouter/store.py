@@ -29,12 +29,14 @@ from typing import Any, Mapping
 
 from .affinity import SessionPolicy, SessionStore
 from .backends import BackendHealth
+from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY
 from .delegation import PairProfile, PairRegistry
 from .signals import FingerprintRegistry
 from .types import WorkloadClass, WorkloadSource
 
 SNAPSHOT_FORMAT = "llmrouter-state-v1"
 SNAPSHOT_VERSION = 1
+CANONICAL_SNAPSHOT_FORMAT = "llmrouter-state-canonical-v2"
 
 MappingOrNone = Mapping[str, Any] | None
 
@@ -195,9 +197,12 @@ def _load_pairs(pairs: PairRegistry, data: MappingOrNone) -> None:
 def take_snapshot(router: Any) -> dict[str, Any]:
     """Capture every mutable learning state as a JSON-safe dict."""
     now = time.monotonic()
+    identity = getattr(router, "identity", DEFAULT_IDENTITY)
+    canonical = identity.scheme == CANONICAL_V2
     return {
-        "format": SNAPSHOT_FORMAT,
-        "version": SNAPSHOT_VERSION,
+        "format": CANONICAL_SNAPSHOT_FORMAT if canonical else SNAPSHOT_FORMAT,
+        "version": 2 if canonical else SNAPSHOT_VERSION,
+        **({"identity_namespace": identity.namespace, "writer_runtime": "python"} if canonical else {}),
         "saved_wall": time.time(),
         "sessions": _dump_sessions(router.sessions, now),
         "backend_health": _dump_health(router.backends, now),
@@ -220,8 +225,7 @@ def restore_snapshot(router: Any, snap: Mapping[str, Any]) -> None:
     pinned backend no longer exists simply fails the health check and gets
     migrated by the normal forced-failover path — which is the honest outcome.
     """
-    if snap.get("format") != SNAPSHOT_FORMAT:
-        raise ValueError(f"not an llmrouter state snapshot: {snap.get('format')!r}")
+    _validate_snapshot_identity(router, snap)
     now = time.monotonic()
     _load_sessions(router.sessions, snap.get("sessions"), now)
     _load_health(router.backends, snap.get("backend_health"), now)
@@ -237,6 +241,18 @@ def restore_snapshot(router: Any, snap: Mapping[str, Any]) -> None:
 # --------------------------------------------------------------------------- #
 # The file-backed store
 # --------------------------------------------------------------------------- #
+def _validate_snapshot_identity(router: Any, snap: Mapping[str, Any]) -> None:
+    identity = getattr(router, "identity", DEFAULT_IDENTITY)
+    if identity.scheme == CANONICAL_V2:
+        if (snap.get("format") != CANONICAL_SNAPSHOT_FORMAT
+                or snap.get("version") != 2
+                or snap.get("identity_namespace") != identity.namespace
+                or snap.get("writer_runtime") != "python"):
+            raise ValueError("canonical-v2 state scheme, namespace or runtime mismatch; use a fresh state path")
+    elif snap.get("format") != SNAPSHOT_FORMAT:
+        raise ValueError("not an llmrouter state snapshot for legacy-v1; use the original identity scheme")
+
+
 class FileStateStore:
     """JSON snapshot on disk. Zero dependencies, atomic writes.
 
@@ -250,6 +266,7 @@ class FileStateStore:
         self.path = path
         self.autosave_every = max(1, autosave_every)
         self._pending = 0
+        self._validated_destination = None
 
     # ---- the router calls these ---------------------------------------- #
     def attach(self, router: Any) -> bool:
@@ -267,17 +284,27 @@ class FileStateStore:
 
     # ---- explicit I/O --------------------------------------------------- #
     def save(self, router: Any) -> None:
+        identity = getattr(router, "identity", DEFAULT_IDENTITY)
+        # A direct save without attach/load must not replace a snapshot from
+        # a different scheme. The store is exclusively owned by one process.
+        destination = (self.path, identity)
+        if self._validated_destination != destination:
+            if os.path.exists(self.path):
+                with open(self.path, encoding="utf-8") as f:
+                    _validate_snapshot_identity(router, json.load(f))
         snap = take_snapshot(router)
         tmp = f"{self.path}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(snap, f, sort_keys=True)
         os.replace(tmp, self.path)
+        self._validated_destination = destination
 
     def load(self, router: Any) -> bool:
         if not os.path.exists(self.path):
             return False
         with open(self.path, encoding="utf-8") as f:
             restore_snapshot(router, json.load(f))
+        self._validated_destination = (self.path, getattr(router, "identity", DEFAULT_IDENTITY))
         return True
 
 

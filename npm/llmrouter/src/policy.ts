@@ -18,6 +18,7 @@ import {
   SessionStore,
 } from "./affinity.js";
 import { BackendRegistry } from "./backends.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, type IdentityConfig } from "./canonical_identity.js";
 import {
   chooseTtlBySegment,
   evaluateSwitch,
@@ -199,6 +200,7 @@ export class PolicyEngine {
   /** Total decisions made since construction — the /metrics decisions counter
    *  (Python's Router tracks the same counter on its side of the facade). */
   decisionCount = 0;
+  readonly identity: IdentityConfig;
   /** Offline-trained quality heads (optional). When set, the quality term is
    *  prior + shrunk learned delta, identical to the Python engine. */
   qualityModel: QualityModel | null = null;
@@ -210,7 +212,12 @@ export class PolicyEngine {
     public readonly config: RouterConfig = DEFAULT_CONFIG,
     sessions: SessionStore | null = null,
     qualityModel: QualityModel | null = null,
+    identity: IdentityConfig = DEFAULT_IDENTITY,
   ) {
+    this.identity = identityConfig(identity.scheme, identity.namespace);
+    if (this.identity.scheme === CANONICAL_V2 && sessions !== null) {
+      throw new Error("canonical-v2 requires a new engine-owned session store");
+    }
     this.sessions = sessions ?? new SessionStore();
     this.qualityModel = qualityModel;
   }
@@ -272,6 +279,7 @@ export class PolicyEngine {
   // ------------------------------------------------------------------ //
   decide(req: RoutingRequest, now: number = nowMonotonic(),
         atUtc: Date | null = null, useSession = true): Decision {
+    this.validateIdentity(req);
     this.validateAllowedPairs(req);
     if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
       throw new Error("allowed_pairs explicitly empty; no eligible routes");
@@ -491,7 +499,7 @@ export class PolicyEngine {
         const stayId = pickBackend(stickyKey, this.backends
           .availableFor(session.pinnedModel, now)
           .filter(b => req.allowsPair(session.pinnedModel, b.backendId))
-          .map(b => b.backendId), session.pinnedBackend);
+          .map(b => b.backendId), session.pinnedBackend, this.identity);
         const stay = stayOptions.find(s => s.backendId === stayId) ?? stayOptions[0];
         if (!stay) {
           switched = true;
@@ -527,7 +535,7 @@ export class PolicyEngine {
           .filter((b) => req.allowsPair(chosenModel, b.backendId))
           .map((b) => b.backendId);
         chosenBackend =
-          pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
+          pickBackend(stickyKey, healthyIds, session.pinnedBackend, this.identity) ??
           chosenBackend;
       }
     }
@@ -578,6 +586,7 @@ export class PolicyEngine {
       ttlBySegment,
       ordered,
       reasons,
+      this.identity,
     );
   }
 
@@ -595,6 +604,15 @@ export class PolicyEngine {
     usage?: { cacheReadTokens: number; cacheWriteTokens: number },
     now: number = nowMonotonic(),
   ): SessionPolicy {
+    this.validateIdentity(req);
+    const decisionIdentity = d.identity ?? DEFAULT_IDENTITY;
+    if (decisionIdentity.scheme !== this.identity.scheme || decisionIdentity.namespace !== this.identity.namespace) {
+      throw new Error("request/decision identity does not match configured engine");
+    }
+    if (this.identity.scheme === CANONICAL_V2 &&
+        (d.stickyKey !== req.stickyKey() || d.sessionKey !== d.stickyKey)) {
+      throw new Error("decision session identity does not match request");
+    }
     let session = this.sessions.touch(d.stickyKey, now);
     if (!session) {
       session = new SessionPolicy(
@@ -622,6 +640,12 @@ export class PolicyEngine {
   }
 
   // ------------------------------------------------------------------ //
+  validateIdentity(req: RoutingRequest): void {
+    if (req.identity.scheme !== this.identity.scheme || req.identity.namespace !== this.identity.namespace) {
+      throw new Error("request identity does not match configured engine");
+    }
+  }
+
   /** Reject unknown exact mappings before any sidecar feedback or scoring. */
   validateAllowedPairs(req: RoutingRequest): void {
     const pairs = req.constraints.allowedPairs;

@@ -13,6 +13,7 @@
  * (cli.ts does an atomic write: tmp + rename).
  */
 import { nowMonotonic } from "./clock.js";
+import { CANONICAL_V2 } from "./canonical_identity.js";
 import { SessionPolicy, SessionStore } from "./affinity.js";
 import { BackendRegistry } from "./backends.js";
 import { FingerprintRegistry } from "./signals.js";
@@ -20,7 +21,8 @@ import { WorkloadClass, WorkloadSource } from "./types.js";
 import type { PolicyEngine } from "./policy.js";
 
 export const SNAPSHOT_FORMAT = "llmrouter-state-v1";
-export const SNAPSHOT_VERSION = 1
+export const SNAPSHOT_VERSION = 1;
+export const CANONICAL_SNAPSHOT_FORMAT = "llmrouter-state-canonical-v2";
 
 export interface Snapshot {
   format: string;
@@ -74,9 +76,11 @@ export function takeSnapshot(engine: PolicyEngine): Snapshot {
     };
   }
 
+  const canonical = engine.identity.scheme === CANONICAL_V2;
   return {
-    format: SNAPSHOT_FORMAT,
-    version: SNAPSHOT_VERSION,
+    format: canonical ? CANONICAL_SNAPSHOT_FORMAT : SNAPSHOT_FORMAT,
+    version: canonical ? 2 : SNAPSHOT_VERSION,
+    ...(canonical ? {identity_namespace: engine.identity.namespace, writer_runtime: "node"} : {}),
     saved_wall: Date.now() / 1000,
     sessions,
     backend_health: health,
@@ -84,10 +88,19 @@ export function takeSnapshot(engine: PolicyEngine): Snapshot {
   };
 }
 
-export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
-  if (snap.format !== SNAPSHOT_FORMAT) {
-    throw new Error(`not an llmrouter state snapshot: ${String(snap.format)}`);
+export function validateSnapshotIdentity(engine: PolicyEngine, snap: Snapshot): void {
+  if (engine.identity.scheme === CANONICAL_V2) {
+    if (snap.format !== CANONICAL_SNAPSHOT_FORMAT || snap.version !== 2
+        || snap.identity_namespace !== engine.identity.namespace || snap.writer_runtime !== "node") {
+      throw new Error("canonical-v2 state scheme, namespace or runtime mismatch; use a fresh state path");
+    }
+  } else if (snap.format !== SNAPSHOT_FORMAT) {
+    throw new Error("not an llmrouter state snapshot for legacy-v1; use the original identity scheme");
   }
+}
+
+export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
+  validateSnapshotIdentity(engine, snap);
   const now = nowMonotonic();
 
   for (const [key, d] of Object.entries(snap.sessions ?? {})) {
