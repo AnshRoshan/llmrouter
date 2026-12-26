@@ -19,15 +19,17 @@ This optional integration is not a core dependency. From the checkout root,
 in a dedicated Python virtual environment:
 
 ```sh
-pip install -r integrations/litellm/requirements.txt
+pip install -e llmrouter -r integrations/litellm/requirements.txt
 python -B -m unittest discover -s integrations/litellm/tests -v
 ```
 
 The bridge checks for the explicitly tested LiteLLM release, **1.115.1**.
 Do not deploy an untested version of this routing/filter contract. Review
 LiteLLM's current security advisories and release integrity, and re-run the
-real SDK smoke tests before upgrading. Testing uses synthetic inputs, a mocked
-sidecar and LiteLLM's mocked provider responses, not paid model calls.
+real SDK smoke tests before upgrading. Testing uses synthetic inputs, mocked sidecar responses, one actual
+loopback HTTP sidecar, and LiteLLM's mocked providers, not paid model calls.
+The dedicated integration workflow runs these tests on relevant pull requests
+and main-branch pushes with a read-only token and no provider credentials.
 
 Run the llmrouter sidecar separately (loopback is the default). Keep the
 sidecar private, turn **off** prompt-bearing traces, and use an authenticated
