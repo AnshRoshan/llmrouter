@@ -15,6 +15,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, Callable, Mapping, Sequence
 
 MAX_SAFE_INTEGER = (1 << 53) - 1
@@ -307,10 +308,11 @@ class OutcomeLedger:
         if any(_counter(n) <= 0 for n in (max_decisions, max_pairs, max_attempts)):
             raise _bad("invalid_configuration")
         self._ttl_s = ttl_s
-        self._max_decisions = max_decisions
-        self._max_pairs = max_pairs
-        self._max_attempts = max_attempts
+        self._max_decisions = _counter(max_decisions)
+        self._max_pairs = _counter(max_pairs)
+        self._max_attempts = _counter(max_attempts)
         self._clock = clock
+        self._last_now: float | None = None
         self._secret = secrets.token_bytes(32)
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         # Event IDs are unique within their authenticated scope for all live
@@ -323,6 +325,29 @@ class OutcomeLedger:
 
     def _scope_tag(self, scope: str) -> bytes:
         return hmac.digest(self._secret, _opaque(scope).encode("ascii"), hashlib.sha256)
+
+    def _read_clock(self) -> float:
+        """Fail closed before pruning if a trusted clock is broken.
+
+        Called only under the ledger lock. A non-finite/backward reading can
+        otherwise expire every record or move a new insertion ahead of older
+        entries, invalidating the fixed-TTL oldest-first assumption.
+        """
+        try:
+            value = self._clock()
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError
+            now = float(value)
+            expires = now + self._ttl_s
+            if (not math.isfinite(now) or not math.isfinite(expires) or expires <= now
+                    or (self._last_now is not None and now < self._last_now)):
+                raise ValueError
+        except Exception:
+            # Invalid/throwing operator-supplied clocks are unavailable, not
+            # evidence that any live decision has expired.
+            raise OutcomeLedgerError(503, "ledger_clock_invalid") from None
+        self._last_now = now
+        return now
 
     def _prune(self, now: float) -> None:
         # Fixed TTL + monotonic clock => oldest first. No sliding extension.
@@ -353,15 +378,23 @@ class OutcomeLedger:
         request_id = _opaque(request_id)
         if learning_ref is not None:
             _opaque(learning_ref)
-        if (not isinstance(planned, RoutePair) or not isinstance(authorized_pairs, Sequence)
-                or not 0 < len(authorized_pairs) <= self._max_pairs
-                or any(not isinstance(pair, RoutePair) for pair in authorized_pairs)):
+        if not isinstance(planned, RoutePair) or not isinstance(authorized_pairs, Sequence):
             raise _bad("invalid_plan")
-        allowed = tuple(dict.fromkeys(authorized_pairs))
+        # Take one bounded snapshot before validating/normalizing. A caller's
+        # mutable sequence could change between a length check, validation
+        # pass and another iteration. Store fresh base RoutePair values, not
+        # references to a supplied sequence or pair subclasses.
+        snapshot = tuple(islice(authorized_pairs, self._max_pairs + 1))
+        if (not 0 < len(snapshot) <= self._max_pairs
+                or any(not isinstance(pair, RoutePair) for pair in snapshot)):
+            raise _bad("invalid_plan")
+        planned = RoutePair(planned.model_id, planned.backend_id)
+        allowed = tuple(dict.fromkeys(RoutePair(pair.model_id, pair.backend_id)
+                                      for pair in snapshot))
         if planned not in allowed:
             raise _bad("invalid_plan")
         with self._lock:
-            now = self._clock()
+            now = self._read_clock()
             self._prune(now)
             if len(self._entries) >= self._max_decisions:
                 # Never silently evict an in-flight decision: that would lose
@@ -388,10 +421,13 @@ class OutcomeLedger:
         scope_tag = self._scope_tag(scope)
         # Revalidate typed instances so constructors cannot bypass the strict
         # wire parser or preserve unknown provider response fields.
-        obj = feedback.to_payload() if isinstance(feedback, FeedbackEvent) else feedback
+        try:
+            obj = feedback.to_payload() if isinstance(feedback, FeedbackEvent) else feedback
+        except (AttributeError, TypeError, ValueError):
+            raise _bad() from None
         event = FeedbackEvent.from_payload(obj)
         with self._lock:
-            self._prune(self._clock())
+            self._prune(self._read_clock())
             entry = self._entries.get(event.decision_id)
             if entry is None or not hmac.compare_digest(entry.scope_tag, scope_tag):
                 # Unknown, expired and wrong-scope IDs are indistinguishable.
@@ -434,7 +470,7 @@ class OutcomeLedger:
         obj = final.to_payload() if isinstance(final, FinalOutcome) else final
         result = FinalOutcome.from_payload(obj)
         with self._lock:
-            self._prune(self._clock())
+            self._prune(self._read_clock())
             entry = self._entries.get(result.decision_id)
             if entry is None or not hmac.compare_digest(entry.scope_tag, scope_tag):
                 raise OutcomeLedgerError(404, "decision_not_found")

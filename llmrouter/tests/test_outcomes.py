@@ -1,5 +1,6 @@
 """Cross-runtime outcome contract against the shared v2 wire fixture."""
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Sequence
 import copy
 import json
 from pathlib import Path
@@ -196,3 +197,77 @@ def test_two_successful_hedged_attempts_have_no_authoritative_winner():
         assert "served" not in receipt.event.to_payload()
         assert "winner" not in receipt.event.to_payload()
         assert ledger.record(SCOPE, receipt.event).replayed
+
+
+def test_bounded_plan_snapshot_is_single_pass_and_copies_pairs():
+    ledger = OutcomeLedger(max_pairs=1)
+    primary = RoutePair("model-a", "backend-a")
+    unauthorized = RoutePair("model-b", "backend-b")
+
+    class Flapping(Sequence):
+        calls = 0
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            return (primary,)[index]
+
+        def __iter__(self):
+            self.calls += 1
+            return iter([primary] if self.calls == 1 else [primary, unauthorized])
+
+    supplied = Flapping()
+    d = ledger.issue(SCOPE, request_id="r", planned=primary, authorized_pairs=supplied)
+    assert supplied.calls == 1
+    assert d.authorized_pairs == (primary,)
+    assert d.authorized_pairs[0] is not primary
+    assert d.planned is not primary
+    reject(409, "unauthorized_pair", lambda: ledger.record(SCOPE, feedback(d)))
+    # Source mutable list changes do not mutate the stored plan.
+    values = [primary]
+    d2 = ledger.issue(SCOPE, request_id="r2", planned=primary, authorized_pairs=values)
+    values[0] = unauthorized
+    assert d2.authorized_pairs == (primary,)
+
+
+def test_bad_clock_fails_closed_preserving_live_replay_protection():
+    now = [10.0]
+
+    def clock():
+        if now[0] == "throw":
+            raise RuntimeError("clock broken")
+        return now[0]
+
+    ledger = OutcomeLedger(clock=clock, ttl_s=5)
+    d = issue(ledger)
+    event = feedback(d)
+    assert ledger.record(SCOPE, event).should_forward
+    for bad_clock in (float("nan"), float("inf"), float("-inf"), 9.0, 1e308, "throw", True):
+        now[0] = bad_clock
+        reject(503, "ledger_clock_invalid", lambda: ledger.record(SCOPE, event))
+        reject(503, "ledger_clock_invalid", lambda: issue(ledger, request_id="gw-002"))
+        assert len(ledger._entries) == len(ledger._event_index) == 1
+    now[0] = 11.0
+    assert ledger.record(SCOPE, event).replayed
+    assert issue(ledger, request_id="gw-002").decision_id != d.decision_id
+
+
+def test_duplicate_issuance_is_not_request_level_attempt_dedupe():
+    ledger = OutcomeLedger()
+    first, second = issue(ledger), issue(ledger)
+    assert first.request_id == second.request_id
+    assert first.decision_id != second.decision_id
+    assert ledger.record(SCOPE, feedback(first)).should_forward
+    reject(409, "event_conflict", lambda: ledger.record(SCOPE, feedback(second)))
+    # The gateway must retain the original decision ID; changing IDs and event
+    # IDs can otherwise count a single actual upstream call twice.
+    fresh = ledger.record(SCOPE, feedback(second, event_id="other-event"))
+    assert fresh.should_forward and fresh.event.attempt_id == feedback(first)["attempt_id"]
+
+
+def test_malformed_library_objects_are_rejected_safely():
+    ledger = OutcomeLedger()
+    d = issue(ledger)
+    malformed = FeedbackEvent(d.request_id, d.decision_id, "e", "a", {}, "succeeded")
+    reject(400, "invalid_feedback", lambda: ledger.record(SCOPE, malformed))

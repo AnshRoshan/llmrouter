@@ -156,3 +156,18 @@ test("finalization does not evict live decision or reopen capacity", () => {
   reject(503, "ledger_capacity", () => issue(ledger));
   assert(ledger.finalize(scope, final(d)).replayed);
 });
+
+test("finalization fails closed on invalid clock without reserving result", () => {
+  let now = 10;
+  const ledger = new OutcomeLedger({clock:()=>now,ttl_s:5}), d = issue(ledger);
+  ledger.record(scope,attempt(d));
+  const event = final(d);
+  now = NaN;
+  reject(503,"ledger_clock_invalid",() => ledger.finalize(scope,event));
+  now = 11;
+  assert(ledger.finalize(scope,event).should_forward);
+  now = 10.5;
+  reject(503,"ledger_clock_invalid",() => ledger.finalize(scope,event));
+  now = 12;
+  assert(ledger.finalize(scope,event).replayed);
+});

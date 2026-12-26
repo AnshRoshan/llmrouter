@@ -204,3 +204,19 @@ def test_finalization_does_not_evict_live_decision_or_reopen_capacity():
     ledger.finalize(SCOPE, final(d))
     reject(503, "ledger_capacity", lambda: issue(ledger))
     assert ledger.finalize(SCOPE, final(d)).replayed
+
+
+def test_finalization_fails_closed_on_invalid_clock_without_reserving_result():
+    now = [10.0]
+    ledger = OutcomeLedger(clock=lambda: now[0], ttl_s=5)
+    d = issue(ledger)
+    ledger.record(SCOPE, attempt(d))
+    event = final(d)
+    now[0] = float("nan")
+    reject(503, "ledger_clock_invalid", lambda: ledger.finalize(SCOPE, event))
+    now[0] = 11.0
+    assert ledger.finalize(SCOPE, event).should_forward
+    now[0] = 10.5
+    reject(503, "ledger_clock_invalid", lambda: ledger.finalize(SCOPE, event))
+    now[0] = 12.0
+    assert ledger.finalize(SCOPE, event).replayed

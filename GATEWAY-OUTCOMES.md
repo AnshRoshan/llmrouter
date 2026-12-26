@@ -142,6 +142,7 @@ Stable rejection codes (HTTP status recommendations):
 | 409 | served_attempt_not_found | terminal attempt not recorded on this decision; may arrive later |
 | 409 | served_attempt_not_successful | referenced attempt did not succeed |
 | 503 | ledger_capacity | all decision slots are still live |
+| 503 | ledger_clock_invalid | configured monotonic clock failed or became invalid/backward; no live decisions are expired on this operation |
 
 ## Guarantees and limits
 
@@ -159,6 +160,31 @@ removed when the last such decision expires; they are bounded by the
 number of live decisions, not by historical traffic. Feedback replay for
 an expired decision is always rejected even if a sibling decision still
 protects the scoped request's final reservation.
+
+### Decision issuance and attempt retries
+
+An `issue` call currently always creates a new decision ID, including when
+the authenticated scope and gateway request ID match a prior issuance. It
+is **not** an idempotent decision-issuance API. Attempt-ID deduplication is
+per decision, not per logical request. If two decisions for one request
+report the same upstream attempt ID with different event IDs, both can be
+fresh attempt receipts. Do not count those as independent billable attempts.
+A stable event ID is still deduplicated across live decisions in its scope.
+
+The gateway must carry the original decision ID and stable event/attempt
+IDs through actual execution and retransmission. Do not move an already
+executed attempt to a new decision ID or invent an event ID to bypass a
+conflict. An uncertain decision-issuance retry should be resolved before
+executing upstream; if that cannot be ensured, use an explicitly
+non-learning path or durable gateway-side issuance/replay tracking.
+Distinct decisions remain separately bounded by the live-decision limit.
+
+The TTL clock is a trusted, process-local monotonic source (seconds).
+If an operator supplies a clock that throws, returns an unrepresentable
+or non-finite value, or moves backward, the operation fails with 503
+`ledger_clock_invalid` before any TTL pruning or acceptance. Existing
+dedupe records remain intact; a subsequent valid nondecreasing reading
+can resume ledger operation.
 
 ### Capacity sizing: prototype, not a high-throughput store
 

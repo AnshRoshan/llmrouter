@@ -243,6 +243,7 @@ export class OutcomeLedger {
   private readonly maxPairs: number;
   private readonly maxAttempts: number;
   private readonly clock: () => number;
+  private lastNow?: number;
   private readonly scopeSecret = randomBytes(32);
   private readonly entries = new Map<string, Entry>();
   private readonly eventIndex = new Map<string, string>();
@@ -269,6 +270,24 @@ export class OutcomeLedger {
     return `${scopeTag}:${eventId}`;
   }
 
+  private readClock(): number {
+    // A broken operator clock is not evidence any live decision has expired.
+    // Check before the ordered TTL prune or insertion.
+    let now: number;
+    try {
+      now = this.clock();
+      const expires = now + this.ttlS;
+      if (typeof now !== "number" || !Number.isFinite(now) || !Number.isFinite(expires)
+          || expires <= now || (this.lastNow !== undefined && now < this.lastNow)) {
+        throw new Error("invalid clock");
+      }
+    } catch {
+      throw new OutcomeLedgerError(503, "ledger_clock_invalid");
+    }
+    this.lastNow = now;
+    return now;
+  }
+
   private prune(now: number): void {
     // Map insertion order + fixed TTL + a monotonic clock => oldest first.
     for (const [decisionId, entry] of this.entries) {
@@ -291,21 +310,25 @@ export class OutcomeLedger {
 
   issue(scope: string, plan: OutcomePlan): IssuedDecision {
     const scopeTag = this.scopeTag(scope);
+    if (typeof plan !== "object" || plan === null || Array.isArray(plan)) throw bad("invalid_plan");
     const requestId = opaque(plan.request_id);
     const planned = normalizePair(plan.planned);
     const learningRef = plan.learning_ref === undefined ? undefined : opaque(plan.learning_ref);
-    if (!Array.isArray(plan.authorized_pairs) || !plan.authorized_pairs.length
-        || plan.authorized_pairs.length > this.maxPairs) {
-      throw bad("invalid_plan");
-    }
+    const suppliedPairs = plan.authorized_pairs;
+    if (!Array.isArray(suppliedPairs)) throw bad("invalid_plan");
+    // Snapshot once, bounded even if a mutable caller edits its source.
+    const count = suppliedPairs.length;
+    if (!count || count > this.maxPairs) throw bad("invalid_plan");
+    const snapshot: unknown[] = [];
+    for (let i = 0; i < count; i++) snapshot.push(suppliedPairs[i]);
     const allowed = new Map<string, RoutePair>();
-    for (const item of plan.authorized_pairs) {
+    for (const item of snapshot) {
       const pair = normalizePair(item);
       const key = pairKey(pair);
       if (!allowed.has(key)) allowed.set(key, pair);
     }
     if (!allowed.has(pairKey(planned))) throw bad("invalid_plan");
-    const now = this.clock();
+    const now = this.readClock();
     this.prune(now);
     if (this.entries.size >= this.maxDecisions) {
       // Never evict a live decision to make room.
@@ -332,7 +355,7 @@ export class OutcomeLedger {
   record(scope: string, feedback: unknown): FeedbackReceipt {
     const scopeTag = this.scopeTag(scope);
     const event = normalizeFeedbackEvent(feedback);
-    this.prune(this.clock());
+    this.prune(this.readClock());
     const entry = this.entries.get(event.decision_id);
     if (entry === undefined || !timingSafeEqual(Buffer.from(entry.scopeTag, "hex"), Buffer.from(scopeTag, "hex"))) {
       // Expired, unknown and wrong scope deliberately look identical.
@@ -373,7 +396,7 @@ export class OutcomeLedger {
   finalize(scope: string, payload: unknown): FinalReceipt {
     const scopeTag = this.scopeTag(scope);
     const result = normalizeFinalOutcome(payload);
-    this.prune(this.clock());
+    this.prune(this.readClock());
     const entry = this.entries.get(result.decision_id);
     if (entry === undefined || !timingSafeEqual(Buffer.from(entry.scopeTag, "hex"), Buffer.from(scopeTag, "hex"))) {
       throw new OutcomeLedgerError(404, "decision_not_found");
