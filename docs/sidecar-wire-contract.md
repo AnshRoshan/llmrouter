@@ -6,6 +6,23 @@ owns upstream credentials, model and backend entitlements, safety policy,
 request execution, retries, billing and tenant limits. Never expose this
 decision API on a public interface or send provider keys to it.
 
+## Transport limits
+
+Both CLIs default to `--max-connections 256` admitted HTTP sockets and
+`--read-timeout-s 15` seconds for receiving headers and body. Adjust both for
+the expected private gateway workload (positive integer connection cap up to
+65,536 and finite timeout between 0.05 and 3600 seconds). Excess connections
+are closed before worker/handler admission; a Python decision-concurrency
+limit can still return 503 after admission. The absolute receive deadline
+covers slow byte-drip clients as well as idle ones; it is not a cancellation
+deadline for CPU scoring. Timed-out sockets may close rather than return a
+JSON error. Incomplete, malformed, oversize (>10 MiB), or non-UTF-8 request
+bodies are rejected before decision/feedback state mutation. Python requires
+one explicit Content-Length header and does not accept chunked uploads; Node
+also bounds supported chunked bodies. Never treat admission/transport failure
+as authorization to execute an unvalidated model/backend pair. Tune gateway
+timeouts and operate behind a private authenticated network boundary.
+
 ## Current contract: `POST /decide`
 
 A caller provides a routing payload such as:

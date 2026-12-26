@@ -890,6 +890,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="trace every Nth decision when N > 1")
     p.add_argument("--trace-redact", action="store_true", dest="trace_redact",
                    help="replace prompt text with a sha256 prefix")
+    p.add_argument("--max-connections", type=int, default=256,
+                   help="maximum admitted HTTP sockets (default 256)")
+    p.add_argument("--read-timeout-s", type=float, default=15,
+                   help="absolute header/body read timeout in seconds (default 15)")
     p.add_argument("--outcomes-v2", action="store_true",
                    help="enable authenticated stateless decision/attempt feedback v2")
     p.add_argument("--outcomes-ttl-s", type=float, default=3600)
