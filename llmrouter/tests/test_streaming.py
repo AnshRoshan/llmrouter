@@ -231,10 +231,20 @@ def test_adapters_parse_stream_event_ties():
     assert o.parse_stream_event({"choices": [{"delta": {}}]}).text_delta == ""
 
 
+@pytest.fixture
+def recovery_clock(monkeypatch):
+    # Circuit deadlines and scoring share a local synthetic monotonic clock.
+    # Do not patch the process clock: asyncio still owns real task deadlines.
+    from types import SimpleNamespace
+    clock = SimpleNamespace(monotonic=lambda: 10.0)
+    monkeypatch.setattr("llmrouter.backends.time", clock)
+    monkeypatch.setattr("llmrouter.policy.time", clock)
+    return clock
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exit_path", ["cancel_unary", "cancel_before_chunk", "close_after_chunk"])
-async def test_abandoned_half_open_attempt_allows_another_real_probe(exit_path):
-    import time
+async def test_abandoned_half_open_attempt_allows_another_real_probe(exit_path, recovery_clock):
     from llmrouter.backends import CIRCUIT_FAILURE_THRESHOLD
 
     entered = asyncio.Event()
@@ -261,7 +271,7 @@ async def test_abandoned_half_open_attempt_allows_another_real_probe(exit_path):
     router = Router.with_defaults(anthropic_key="k", transport=client)
     health = router.backends.health("anthropic")
     for _ in range(CIRCUIT_FAILURE_THRESHOLD):
-        health.record_failure("past outage", now=time.monotonic() - 120)
+        health.record_failure("past outage", now=1.0)
     assert health.is_half_open()
 
     messages = [Message("user", "synthetic request")]
@@ -319,20 +329,18 @@ async def test_prepare_error_preserves_another_active_request(monkeypatch, metho
     assert health.in_flight == 0
 
 
-def test_old_attempt_cannot_release_another_recovery_probe():
+def test_old_attempt_cannot_release_another_recovery_probe(recovery_clock):
     from contextlib import ExitStack
-    import time
     from llmrouter.backends import BackendHealth, CIRCUIT_FAILURE_THRESHOLD
 
     health = BackendHealth("fixture")
-    now = time.monotonic()
     for _ in range(CIRCUIT_FAILURE_THRESHOLD):
-        health.record_failure("first outage", now=now - 120)
+        health.record_failure("first outage", now=1.0)
     with ExitStack() as old:
         old.enter_context(health.active_attempt())
         # A previously active request failed in between. The newer circuit
         # has its own deadline and was reopened independently of the old probe.
-        health.record_failure("second outage", now=now - 60)
+        health.record_failure("second outage", now=4.0)
         with health.active_attempt():
             assert (health.in_flight, health.half_open_probes) == (2, 1)
             old.close()
