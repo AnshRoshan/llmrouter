@@ -113,6 +113,10 @@ designed. Distributed routing and state synchronization are separate work.
 
 ## Opt-in explicit outcome feedback v2 (session-stateless prototype)
 
+The separate experimental [private authoritative affinity-v2 mode](authoritative-affinity-http.md)
+uses distinct authenticated paths and capabilities; this section describes
+only the unchanged session-stateless endpoints.
+
 The v1 feedback convention is too weak for provider failover, hedges,
 out-of-order requests, late completion and retries. The initial v2 HTTP
 prototype validates per-attempt outcomes and authoritative final-served

@@ -6,9 +6,10 @@ endpoints still do **not** learn or pin a session. The existing
 `FinalAffinityGuard` only applies measured cache usage to a known unchanged
 pin. The new `AffinityOutcomeCoordinator` is an independent SDK building block
 that owns its own process-local ledger and a **fresh private session store**
-for one authenticated tenant, including authoritative bootstrap. It is not
-connected to the CLI, HTTP sidecar, or gateways; do not claim an end-to-end
-gateway learning loop until that integration exists.
+for one authenticated tenant, including authoritative bootstrap. The dedicated
+experimental [private affinity HTTP mode](authoritative-affinity-http.md) uses
+this coordinator and a detached scorer; the legacy and stateless endpoints do
+not. Host integration must negotiate the new capability and attest delivery.
 
 ## Trusted caller contract
 

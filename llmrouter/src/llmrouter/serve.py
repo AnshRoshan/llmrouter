@@ -37,10 +37,12 @@ import socket
 import sys
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
 
 from .adapters import Usage
+from .affinity_outcomes import AffinityOutcomeCoordinator, AffinityPlanningContext, AffinityPlan
 from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig
 
 from . import __version__
@@ -49,12 +51,28 @@ from .outcomes import OutcomeLedger, OutcomeLedgerError, RoutePair
 from .router import Router
 from .trace import DEFAULT_MAX_BYTES, DEFAULT_MAX_FILES, TraceSink
 from .traceview import metrics_text, render_live_html
-from .types import RoutingRequest
+from .types import Decision, RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
 MAX_V2_JSON_DEPTH = 128
 STRICT_V2_PATHS = frozenset(("/decide/v2", "/feedback/v2", "/feedback/v2/final"))
+AFFINITY_PATHS = frozenset(("/decide/v2/affinity", "/feedback/v2/affinity",
+                            "/feedback/v2/affinity/final"))
+AFFINITY_LOOPBACK_HOSTS = frozenset(("127.0.0.1", "::1"))
+_AFFINITY_SESSION_REF = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_AFFINITY_REQUEST_KEYS = frozenset(("request_id", "session_ref", "messages",
+    "workload", "agent_profile", "tools", "retrieved", "tags", "constraints",
+    "expected_turns", "expected_gap_s", "expected_generation_s"))
+_AFFINITY_CONSTRAINT_KEYS = frozenset(("max_cost_usd", "max_latency_ms",
+    "budget_remaining_usd", "residency_tags", "require_tools",
+    "allowed_models", "allowed_pairs"))
+_AFFINITY_ROLES = frozenset(("system", "developer", "user", "assistant", "tool", "function"))
+_AFFINITY_OPTION_TYPES = {
+    "session_ttl_s": float, "pending_ttl_s": float, "decision_ttl_s": float,
+    "max_sessions": int, "max_pending": int, "max_decisions": int,
+    "max_pairs": int, "max_attempts": int,
+}
 CAPABILITIES = ("allowed_pairs_v1",)
 CAPABILITY_HEADER = "X-LLMRouter-Capabilities"
 # A server instance authenticates one gateway trust domain via its bearer
@@ -233,6 +251,53 @@ def _validate_number(value: Any, name: str) -> None:
         raise ValueError(f"{name} must be a non-negative finite number")
 
 
+def _validate_affinity_mode(host: str, token: str | None, identity: IdentityConfig,
+                            state_configured: bool, stateless_outcomes: bool) -> None:
+    if host not in AFFINITY_LOOPBACK_HOSTS:
+        raise ValueError("authoritative affinity v2 requires literal loopback host")
+    if not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,512}", token):
+        raise ValueError("authoritative affinity v2 requires a bearer token")
+    if identity.scheme != CANONICAL_V2:
+        raise ValueError("authoritative affinity v2 requires canonical-v2 operator identity")
+    if state_configured or stateless_outcomes:
+        raise ValueError("authoritative affinity v2 forbids --state and --outcomes-v2")
+
+
+def _parse_affinity_request(payload: Mapping[str, Any], router: Router) -> tuple[RoutingRequest, str, str]:
+    # The trusted gateway must translate supported content to this narrow
+    # shape. Do not silently discard an unknown cache-affecting field.
+    if not set(payload) <= _AFFINITY_REQUEST_KEYS:
+        raise ValueError("invalid affinity plan")
+    rid, ref = payload.get("request_id"), payload.get("session_ref")
+    if (not isinstance(rid, str) or not _OUTCOME_ID.fullmatch(rid)
+            or not isinstance(ref, str) or not _AFFINITY_SESSION_REF.fullmatch(ref)):
+        raise ValueError("invalid affinity plan")
+    constraints = payload.get("constraints")
+    if (not isinstance(constraints, dict)
+            or not set(constraints) <= _AFFINITY_CONSTRAINT_KEYS
+            or "allowed_pairs" not in constraints):
+        raise ValueError("invalid affinity plan")
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or any(
+        not isinstance(message, dict) or set(message) != {"role", "content"}
+        or not isinstance(message["role"], str) or message["role"] not in _AFFINITY_ROLES
+        for message in messages
+    ):
+        raise ValueError("invalid affinity plan")
+    request, _, _ = _parse_request(payload, router)
+    if request.constraints.allowed_pairs is None:
+        raise ValueError("invalid affinity plan")
+    return request, rid, ref
+
+
+def add_affinity_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--authoritative-affinity-v2", action="store_true",
+        help="private literal-loopback, final-delivery-only affinity (requires canonical-v2 and token; no state)")
+    for name, kind in _AFFINITY_OPTION_TYPES.items():
+        parser.add_argument("--affinity-" + name.replace("_", "-"), type=kind,
+                            default=None, help="authoritative affinity v2 coordinator bound")
+
+
 class _Handler(BaseHTTPRequestHandler):
     server: "_Sidecar"
 
@@ -320,6 +385,10 @@ class _Handler(BaseHTTPRequestHandler):
                 "backends": len(self.server.router.backends),
                 "capabilities": list(self.server.capabilities),
             })
+        # The private coordinator does not share the router's legacy counters,
+        # session store or cost metrics. Do not display their misleading zeros.
+        if self.server.affinity_coordinator is not None:
+            return self._send(404, {"error": "not found"})
         if self.path.split("?", 1)[0] == "/stats":
             return self._send(200, self.server.router.stats())
         if self.path.split("?", 1)[0] == "/metrics":
@@ -340,10 +409,12 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
         path = self.path.split("?", 1)[0]
-        if path != "/decide" and not (
-            self.server.outcome_ledger is not None
-            and path in STRICT_V2_PATHS
-        ):
+        if self.server.affinity_coordinator is not None:
+            allowed = path in AFFINITY_PATHS
+        else:
+            allowed = path == "/decide" or (
+                self.server.outcome_ledger is not None and path in STRICT_V2_PATHS)
+        if not allowed:
             return self._send(404, {"error": "not found"})
         if not self.server.slots.acquire(blocking=False):
             return self._send(503, {"error": "sidecar saturated; retry shortly"})
@@ -372,7 +443,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(raw) != length:
             return self._send(400, {"error": "incomplete request body"})
-        strict_v2 = (path in STRICT_V2_PATHS or
+        strict_v2 = (path in STRICT_V2_PATHS or path in AFFINITY_PATHS or
                      (path == "/decide" and self.server.router.identity.scheme == CANONICAL_V2))
         try:
             text = raw.decode("utf-8-sig")
@@ -395,6 +466,15 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "invalid JSON or request body"})
             return self._send(400, {"error": f"invalid JSON: {exc}"})
 
+        if self.server.affinity_coordinator is not None:
+            if path == "/decide/v2/affinity":
+                return self._decide_affinity(payload)
+            if path == "/feedback/v2/affinity":
+                return self._feedback_affinity(payload)
+            if path == "/feedback/v2/affinity/final":
+                return self._final_affinity(payload)
+            return self._send(404, {"error": "not found"})
+
         if path == "/decide/v2":
             return self._decide_v2(payload)
         if path == "/feedback/v2":
@@ -412,6 +492,112 @@ class _Handler(BaseHTTPRequestHandler):
             return self._decide_batch(payload)
 
         return self._decide_one(payload)
+
+    def _decide_affinity(self, payload: Mapping[str, Any]) -> None:
+        coordinator = self.server.affinity_coordinator
+        assert coordinator is not None
+        router = self.server.router
+        try:
+            req, rid, ref = _parse_affinity_request(payload, router)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return self._send(400, {"error": "invalid_plan"})
+        if not req.constraints.allowed_pairs:
+            return self._send(422, {"error": "unroutable"})
+        decision: Decision | None = None
+
+        def select(ctx: AffinityPlanningContext) -> AffinityPlan:
+            nonlocal decision
+            # The HMAC ref and coordinator's private sid never enter any
+            # resolver registry, response or trace. Only score a detached copy.
+            scoped_req = replace(req, session_id=ctx.session_key[4:])
+            decision = router.engine.decide_detached(scoped_req, ctx.session)
+            return AffinityPlan(
+                RoutePair(decision.model_id, decision.backend_id),
+                [RoutePair(c.model_id, c.backend_id) for c in decision.candidates],
+                decision.workload, decision.workload_source,
+                decision.workload_confidence, router.engine.estimate_prefix_tokens(scoped_req),
+            )
+
+        try:
+            with self.server.lock:
+                issued = coordinator.issue(
+                    _OUTCOME_SCOPE, session_ref=ref, request_id=rid,
+                    prompt_fingerprint=req.prompt_fingerprint(),
+                    invalidators_hash=req.invalidators_fingerprint(), select=select,
+                )
+                assert decision is not None
+                result = decision.to_payload()
+                # Do not reveal the coordinator's re-HMACed session key.
+                result.pop("sticky_key", None)
+                result.pop("session_key", None)
+                result.update(request_id=rid, decision_id=issued.decision.decision_id,
+                              reused_session=issued.reused_session, session_learning=True,
+                              learning_applied=False)
+                trace = router._trace
+                if trace is not None:
+                    trace.write("outcome_plan", {
+                        "mode": "authoritative_affinity_v2", "request_id": rid,
+                        "decision_id": issued.decision.decision_id,
+                        "planned": issued.decision.planned.to_payload(),
+                        "authorized_pair_count": len(issued.decision.authorized_pairs),
+                        "reused_session": issued.reused_session,
+                        "session_learning": True, "learning_applied": False,
+                    })
+        except OutcomeLedgerError as exc:
+            return self._send(exc.status, {"error": exc.code})
+        except (RuntimeError, ValueError):
+            return self._send(422, {"error": "unroutable"})
+        except Exception:
+            return self._send(500, {"error": "affinity_error"})
+        return self._send(200, result, extra_headers={
+            "X-Request-Id": rid, CAPABILITY_HEADER: ",".join(self.server.capabilities),
+        })
+
+    def _feedback_affinity(self, payload: Mapping[str, Any]) -> None:
+        coordinator = self.server.affinity_coordinator
+        assert coordinator is not None
+        try:
+            with self.server.lock:
+                receipt = coordinator.record(_OUTCOME_SCOPE, payload)
+                trace = self.server.router._trace
+                if trace is not None and receipt.should_forward:
+                    trace.write("outcome", {
+                        **receipt.event.to_payload(), "mode": "authoritative_affinity_v2",
+                        "planned": receipt.decision.planned.to_payload(),
+                        "learning_applied": False,
+                    })
+        except OutcomeLedgerError as exc:
+            return self._send(exc.status, {"error": exc.code})
+        except Exception:
+            return self._send(500, {"error": "affinity_error"})
+        return self._send(200, {**receipt.to_payload(), "learning_applied": False},
+                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+
+    def _final_affinity(self, payload: Mapping[str, Any]) -> None:
+        coordinator = self.server.affinity_coordinator
+        assert coordinator is not None
+        try:
+            with self.server.lock:
+                final = coordinator.finalize(_OUTCOME_SCOPE, payload)
+                receipt, result = final.receipt, final.to_payload()
+                trace = self.server.router._trace
+                if trace is not None and receipt.should_forward:
+                    fields = {
+                        **receipt.final.to_payload(), **result,
+                        "mode": "authoritative_affinity_v2",
+                        "planned": receipt.decision.planned.to_payload(),
+                    }
+                    if receipt.served_attempt is not None:
+                        fields["actual"] = receipt.served_attempt.actual.to_payload()
+                        fields["served_attempt_event_id"] = receipt.served_attempt.event_id
+                    # Usage belongs only to the accepted attempt trace row.
+                    trace.write("outcome_final", fields)
+        except OutcomeLedgerError as exc:
+            return self._send(exc.status, {"error": exc.code})
+        except Exception:
+            return self._send(500, {"error": "affinity_error"})
+        return self._send(200, result,
+                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
 
     def _decide_v2(self, payload: Mapping[str, Any]) -> None:
         ledger = self.server.outcome_ledger
@@ -581,7 +767,10 @@ class _Sidecar(ThreadingHTTPServer):
                  max_concurrent: int = MAX_CONCURRENT_REQUESTS,
                  outcome_ledger: OutcomeLedger | None = None,
                  max_connections: int = MAX_CONNECTIONS,
-                 read_timeout_s: float = DEFAULT_READ_TIMEOUT_S) -> None:
+                 read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+                 affinity_coordinator: AffinityOutcomeCoordinator | None = None) -> None:
+        if host == "::1":
+            self.address_family = socket.AF_INET6
         super().__init__((host, port), _Handler)
         self.router = router
         self.read_timeout_s = read_timeout_s
@@ -589,7 +778,9 @@ class _Sidecar(ThreadingHTTPServer):
         self.token = token
         self.verbose = verbose
         self.outcome_ledger = outcome_ledger
+        self.affinity_coordinator = affinity_coordinator
         self.capabilities = (CAPABILITIES
+            + (("authoritative_affinity_v2",) if affinity_coordinator is not None else ())
             + (("outcomes_v2", "outcomes_final_v2") if outcome_ledger is not None else ())
             + (("canonical_identity_v2",) if router.identity.scheme == CANONICAL_V2 else ()))
         # SessionStore and BackendHealth are plain dicts — one lock keeps the
@@ -669,12 +860,22 @@ def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
                   max_concurrent: int = MAX_CONCURRENT_REQUESTS,
                   outcome_ledger: OutcomeLedger | None = None,
                   max_connections: int = MAX_CONNECTIONS,
-                  read_timeout_s: float = DEFAULT_READ_TIMEOUT_S) -> _Sidecar:
+                  read_timeout_s: float = DEFAULT_READ_TIMEOUT_S,
+                  affinity_options: Mapping[str, Any] | None = None) -> _Sidecar:
     if type(max_connections) is not int or not 1 <= max_connections <= 65536:
         raise ValueError("max_connections must be an integer between 1 and 65536")
     if (type(read_timeout_s) not in (int, float) or not .05 <= read_timeout_s <= 3600
             or not math.isfinite(read_timeout_s)):
         raise ValueError("read_timeout_s must be a number between 0.05 and 3600")
+    affinity_coordinator = None
+    if affinity_options is not None:
+        _validate_affinity_mode(host, token, router.identity, router._state_store is not None,
+                                outcome_ledger is not None)
+        if len(router.sessions) or router._decisions or router._last_decision is not None:
+            raise ValueError("authoritative affinity v2 requires a fresh decision engine")
+        # Construct and own a single coordinator. Never share it with legacy
+        # v1 or the stateless v2 ledger and never accept a client scope.
+        affinity_coordinator = AffinityOutcomeCoordinator(_OUTCOME_SCOPE, **affinity_options)
     if outcome_ledger is not None and not token:
         raise ValueError("outcomes v2 requires an authenticated gateway token")
     if host not in LOOPBACK_HOSTS and not token:
@@ -685,10 +886,21 @@ def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
             "a token."
         )
     return _Sidecar(router, host, port, token, verbose, max_concurrent, outcome_ledger,
-                    max_connections, read_timeout_s)
+                    max_connections, read_timeout_s, affinity_coordinator)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    identity = IdentityConfig(getattr(args, "identity_scheme", "legacy-v1"),
+                              getattr(args, "identity_namespace", None))
+    affinity_enabled = getattr(args, "authoritative_affinity_v2", False)
+    affinity_options = {name: value for name in _AFFINITY_OPTION_TYPES
+        if (value := getattr(args, "affinity_" + name, None)) is not None}
+    if affinity_enabled:
+        # Fail before opening or loading any legacy state/trace file.
+        _validate_affinity_mode(args.host, args.token, identity, args.state is not None,
+                                getattr(args, "outcomes_v2", False))
+    elif affinity_options:
+        raise ValueError("affinity bounds require --authoritative-affinity-v2")
     router = build_router(
         args.quality_model, args.state, args.trace,
         trace_max_bytes=int(args.trace_max_mb * 1024 * 1024),
@@ -696,8 +908,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         trace_sample_rate=args.trace_sample,
         trace_redact=args.trace_redact,
         fleet_config_path=getattr(args, "fleet_config", None),
-        identity=IdentityConfig(getattr(args, "identity_scheme", "legacy-v1"),
-                                getattr(args, "identity_namespace", None)),
+        identity=identity,
     )
     outcome_ledger = (OutcomeLedger(
         ttl_s=args.outcomes_ttl_s, max_decisions=args.outcomes_max_decisions,
@@ -706,11 +917,16 @@ def cmd_serve(args: argparse.Namespace) -> int:
     httpd = create_server(router, args.host, args.port, args.token, args.verbose,
                           outcome_ledger=outcome_ledger,
                           max_connections=getattr(args, "max_connections", MAX_CONNECTIONS),
-                          read_timeout_s=getattr(args, "read_timeout_s", DEFAULT_READ_TIMEOUT_S))
-    where = f"http://{args.host}:{args.port}"
-    print(f"llmrouter decide-sidecar on {where}  "
-          f"(POST {where}/decide, GET {where}/stats, GET {where}/metrics, "
-          f"GET {where}/ui, GET {where}/healthz)"
+                          read_timeout_s=getattr(args, "read_timeout_s", DEFAULT_READ_TIMEOUT_S),
+                          affinity_options=affinity_options if affinity_enabled else None)
+    host_display = "[::1]" if args.host == "::1" else args.host
+    where = f"http://{host_display}:{args.port}"
+    routes = ("(POST /decide/v2/affinity, /feedback/v2/affinity, "
+              "/feedback/v2/affinity/final; GET /healthz; process-local)"
+              if affinity_enabled else
+              f"(POST {where}/decide, GET {where}/stats, GET {where}/metrics, "
+              f"GET {where}/ui, GET {where}/healthz)")
+    print(f"llmrouter decide-sidecar on {where}  " + routes
           + ("  [auth: bearer token required]" if args.token else "")
           + (f"  [trace: {args.trace}]" if args.trace else "")
           + ("  [outcomes v2: /decide/v2, /feedback/v2, /feedback/v2/final; stateless]" if outcome_ledger else ""))
@@ -764,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--outcomes-max-decisions", type=int, default=1024)
     parser.add_argument("--outcomes-max-pairs", type=int, default=64)
     parser.add_argument("--outcomes-max-attempts", type=int, default=16)
+    add_affinity_arguments(parser)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     return cmd_serve(args)

@@ -136,9 +136,11 @@ mechanism. The private authenticated, opt-in v2 prototype exposes
 process-local attempt attribution, authoritative final-served receipts and
 replay detection. Finalization must reference a known successful attempt;
 upstream success alone is not evidence of the response actually served.
-The v2 endpoints are stateless with respect to v1 sessions and do not yet
-apply affinity or quality learning. A guarded same-pair affinity primitive
-exists for future integration; it is not enabled by the HTTP API.
+Those stateless v2 endpoints do not apply affinity or quality learning. The
+separate experimental [private authoritative affinity-v2 mode](docs/authoritative-affinity-http.md)
+uses explicit host-attested final delivery to bootstrap or update a private
+process-local session and consume measured affinity on the next plan. It is
+loopback-only, opt-in, and not a durable gateway or a provider-savings claim.
 See the [wire contract](docs/sidecar-wire-contract.md) and
 [outcome-ledger design](GATEWAY-OUTCOMES.md), including capacity sizing and
 restart limits. Most adapter paths use the v1 decision endpoint. The pinned

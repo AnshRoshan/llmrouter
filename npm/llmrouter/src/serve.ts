@@ -20,6 +20,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
+import { AffinityOutcomeCoordinator, affinityFinalReceiptPayload, type AffinityCoordinatorOptions } from "./affinity_outcomes.js";
 import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, type IdentityConfig } from "./canonical_identity.js";
 import { QualityModel } from "./learning.js";
 import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload, finalReceiptPayload } from "./outcomes.js";
@@ -32,13 +33,24 @@ import { DEFAULT_MAX_BYTES as DEFAULT_TRACE_MAX_BYTES } from "./trace.js";
 import { DEFAULT_MAX_FILES as DEFAULT_TRACE_MAX_FILES } from "./trace.js";
 import { metricsText, renderLiveHtml } from "./traceview.js";
 import { LiveCostEstimate } from "./telemetry.js";
-import { DeploymentClass, RoutingRequest } from "./types.js";
+import { DeploymentClass, RoutingRequest, type Decision } from "./types.js";
 import { VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
 const MAX_V2_JSON_DEPTH = 128;
 const STRICT_V2_PATHS = new Set(["/decide/v2", "/feedback/v2", "/feedback/v2/final"]);
+const AFFINITY_PATHS = new Set(["/decide/v2/affinity", "/feedback/v2/affinity", "/feedback/v2/affinity/final"]);
+const AFFINITY_LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1"]);
+const AFFINITY_REQUEST_KEYS = new Set(["request_id","session_ref","messages","workload","agent_profile",
+  "tools","retrieved","tags","constraints","expected_turns","expected_gap_s","expected_generation_s"]);
+const AFFINITY_CONSTRAINT_KEYS = new Set(["max_cost_usd","max_latency_ms","budget_remaining_usd",
+  "residency_tags","require_tools","allowed_models","allowed_pairs"]);
+const AFFINITY_ROLES = new Set(["system","developer","user","assistant","tool","function"]);
+const AFFINITY_DEFAULTS = {
+  session_ttl_s:3600, pending_ttl_s:3600, decision_ttl_s:3600,
+  max_sessions:1024, max_pending:1024, max_decisions:1024, max_pairs:64, max_attempts:16,
+};
 const CAPABILITIES = ["allowed_pairs_v1"];
 const CAPABILITY_HEADER = "X-LLMRouter-Capabilities";
 const OUTCOME_SCOPE = "authenticated-gateway";
@@ -439,6 +451,117 @@ function decideBatch(
   }
 }
 
+function validateAffinityMode(host: string, token: string | null | undefined, identity: IdentityConfig,
+  stateConfigured: boolean, statelessOutcomes: boolean): void {
+  if (!AFFINITY_LOOPBACK_HOSTS.has(host)) throw new Error("authoritative affinity v2 requires literal loopback host");
+  if (typeof token !== "string" || token.length < 1 || token.length > 512 || /[^!-~]/.test(token)) {
+    throw new Error("authoritative affinity v2 requires a bearer token");
+  }
+  if (identity.scheme !== CANONICAL_V2) throw new Error("authoritative affinity v2 requires canonical-v2 operator identity");
+  if (stateConfigured || statelessOutcomes) throw new Error("authoritative affinity v2 forbids --state and --outcomes-v2");
+}
+
+function prepareAffinity(payload: Record<string, any>, engine: PolicyEngine): Prepared {
+  if (Object.keys(payload).some(key => !AFFINITY_REQUEST_KEYS.has(key))) throw new Error("invalid affinity plan");
+  if (typeof payload.request_id !== "string" || payload.request_id.length < 1
+      || payload.request_id.length > 128 || /[^A-Za-z0-9._:-]/.test(payload.request_id)
+      || typeof payload.session_ref !== "string" || payload.session_ref.length !== 64
+      || /[^0-9a-f]/.test(payload.session_ref)) throw new Error("invalid affinity plan");
+  if (!isObject(payload.constraints) || !Object.hasOwn(payload.constraints,"allowed_pairs")
+      || Object.keys(payload.constraints).some(key => !AFFINITY_CONSTRAINT_KEYS.has(key))) {
+    throw new Error("invalid affinity plan");
+  }
+  if (!Array.isArray(payload.messages) || payload.messages.some((m: unknown) => !isObject(m)
+    || Object.keys(m).length !== 2 || !Object.hasOwn(m,"role") || !Object.hasOwn(m,"content")
+    || typeof m.role !== "string" || !AFFINITY_ROLES.has(m.role))) throw new Error("invalid affinity plan");
+  const prepared = prepare(payload, engine);
+  if (prepared.request.constraints.allowedPairs === undefined) throw new Error("invalid affinity plan");
+  return prepared;
+}
+
+function decideAffinity(
+  engine: PolicyEngine, coordinator: AffinityOutcomeCoordinator, payload: Record<string, any>,
+  res: ServerResponse, trace: TraceSink | null, capabilities: readonly string[],
+): void {
+  let request: RoutingRequest;
+  try { request = prepareAffinity(payload,engine).request; }
+  catch { return send(res, 400, {error:"invalid_plan"}); }
+  if (!request.constraints.allowedPairs?.length) return send(res, 422, {error:"unroutable"});
+  const rid: string = payload.request_id;
+  const selected: {decision?: Decision} = {};
+  try {
+    const issued = coordinator.issue(OUTCOME_SCOPE, {
+      session_ref: payload.session_ref, request_id: rid,
+      prompt_fingerprint:request.promptFingerprint(), invalidators_hash:request.invalidatorsFingerprint(),
+      select: ctx => {
+        // The private re-HMACed sid is solely a scoring input, not a public
+        // session reference. The provider scorer owns detached read-only logic.
+        const scoped = RoutingRequest.fromPayload({...payload, session_id:ctx.session_key.slice(4)},engine.identity);
+        const decision = engine.decideDetached(scoped,ctx.session);
+        selected.decision = decision;
+        return {
+          planned:{model_id:decision.modelId,backend_id:decision.backendId},
+          authorized_pairs:decision.candidates.map(c => ({model_id:c.modelId,backend_id:c.backendId})),
+          workload:decision.workload, source:decision.workloadSource,
+          confidence:decision.workloadConfidence, prefix_tokens:engine.estimatePrefixTokens(scoped),
+        };
+      },
+    });
+    if (!selected.decision) throw new Error("missing detached decision");
+    const result = selected.decision.toPayload();
+    delete result.sticky_key; delete result.session_key;
+    if (trace) trace.write("outcome_plan", {
+      mode:"authoritative_affinity_v2", request_id:rid, decision_id:issued.decision.decision_id,
+      planned:issued.decision.planned, authorized_pair_count:issued.decision.authorized_pairs.length,
+      reused_session:issued.reused_session, session_learning:true, learning_applied:false,
+    });
+    return send(res, 200, {...result,request_id:rid,decision_id:issued.decision.decision_id,
+      reused_session:issued.reused_session,session_learning:true,learning_applied:false},
+      {"X-Request-Id":rid,[CAPABILITY_HEADER]:capabilities.join(",")});
+  } catch (err) {
+    if (err instanceof OutcomeLedgerError) return send(res,err.status,{error:err.code});
+    return send(res,422,{error:"unroutable"});
+  }
+}
+
+function feedbackAffinity(
+  coordinator: AffinityOutcomeCoordinator, payload: Record<string, any>, res: ServerResponse,
+  trace: TraceSink | null, capabilities: readonly string[],
+): void {
+  try {
+    const receipt=coordinator.record(OUTCOME_SCOPE,payload);
+    if (trace && receipt.should_forward) trace.write("outcome", {
+      ...receipt.event, mode:"authoritative_affinity_v2", planned:receipt.decision.planned,
+      learning_applied:false,
+    });
+    return send(res,200,{...feedbackReceiptPayload(receipt),learning_applied:false},
+      {[CAPABILITY_HEADER]:capabilities.join(",")});
+  } catch (err) {
+    if (err instanceof OutcomeLedgerError) return send(res,err.status,{error:err.code});
+    return send(res,500,{error:"affinity_error"});
+  }
+}
+
+function finalAffinity(
+  coordinator: AffinityOutcomeCoordinator, payload: Record<string, any>, res: ServerResponse,
+  trace: TraceSink | null, capabilities: readonly string[],
+): void {
+  try {
+    const final=coordinator.finalize(OUTCOME_SCOPE,payload);
+    const receipt=final.receipt, result=affinityFinalReceiptPayload(final);
+    if (trace && receipt.should_forward) trace.write("outcome_final", {
+      ...receipt.final, ...result, mode:"authoritative_affinity_v2",planned:receipt.decision.planned,
+      ...(receipt.served_attempt ? {actual:receipt.served_attempt.actual,
+        served_attempt_event_id:receipt.served_attempt.event_id} : {}),
+    });
+    // A final refers to an already recorded attempt; no repeated usage.
+    return send(res,200,result,{[CAPABILITY_HEADER]:capabilities.join(",")});
+  } catch(err) {
+    if (err instanceof OutcomeLedgerError) return send(res,err.status,{error:err.code});
+    return send(res,500,{error:"affinity_error"});
+  }
+}
+
 function decideV2(
   engine: PolicyEngine, ledger: OutcomeLedger, payload: Record<string, any>,
   res: ServerResponse, trace: TraceSink | null, capabilities: readonly string[],
@@ -549,7 +672,9 @@ export function createDecideServer(options: {
   maxConnections?: number;
   readTimeoutS?: number;
   outcomeLedger?: OutcomeLedger | null;
+  affinityOptions?: AffinityCoordinatorOptions | null;
 } = {}): Sidecar {
+  const host = options.host ?? "127.0.0.1";
   const maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
   const readTimeoutS = options.readTimeoutS ?? DEFAULT_READ_TIMEOUT_S;
   if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || maxConnections > 65536) {
@@ -560,6 +685,13 @@ export function createDecideServer(options: {
   }
   const readTimeoutMs = Math.ceil(readTimeoutS * 1000);
   const outcomeLedger = options.outcomeLedger ?? null;
+  let affinityCoordinator: AffinityOutcomeCoordinator | null = null;
+  if (options.affinityOptions != null) {
+    validateAffinityMode(host, options.token, options.identity ?? DEFAULT_IDENTITY,
+      options.statePath != null, outcomeLedger !== null);
+    if (options.engine) throw new Error("authoritative affinity v2 requires a fresh decision engine");
+    affinityCoordinator = new AffinityOutcomeCoordinator(OUTCOME_SCOPE,options.affinityOptions);
+  }
   if (outcomeLedger && !options.token) {
     throw new Error("outcomes v2 requires an authenticated gateway token");
   }
@@ -575,7 +707,8 @@ export function createDecideServer(options: {
   }
   const engine = options.engine ?? buildEngine(qualityModel, undefined, options.fleetConfigPath, options.identity);
   const capabilities = [...CAPABILITIES, ...(outcomeLedger ? ["outcomes_v2", "outcomes_final_v2"] : []),
-    ...(engine.identity.scheme === CANONICAL_V2 ? ["canonical_identity_v2"] : [])];
+    ...(engine.identity.scheme === CANONICAL_V2 ? ["canonical_identity_v2"] : []),
+    ...(affinityCoordinator ? ["authoritative_affinity_v2"] : [])];
   const trace = options.tracePath
     ? new TraceSink(options.tracePath, options.traceMaxBytes
       ?? DEFAULT_TRACE_MAX_BYTES, options.traceMaxFiles ?? DEFAULT_TRACE_MAX_FILES,
@@ -584,6 +717,12 @@ export function createDecideServer(options: {
 
   let sidecar: Sidecar; // declared before the handler closes over it
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
+    // Programmatic server users can choose listen() separately from options.
+    // Deny all nonliteral-loopback sockets even if they bypassed startup.
+    if (affinityCoordinator && (!AFFINITY_LOOPBACK_HOSTS.has(req.socket.localAddress ?? "")
+        || !AFFINITY_LOOPBACK_HOSTS.has(req.socket.remoteAddress ?? ""))) {
+      req.socket.destroy(); return;
+    }
     if (options.token) {
       const got = String(req.headers.authorization ?? "");
       // Constant-time comparison via sha256 digests: a plain `!==` leaks the
@@ -606,28 +745,29 @@ export function createDecideServer(options: {
         capabilities,
       });
     }
-    if (req.method === "GET" && path === "/stats") {
+    if (!affinityCoordinator && req.method === "GET" && path === "/stats") {
       return send(res, 200, liveStats(engine));
     }
-    if (req.method === "GET" && path === "/metrics") {
+    if (!affinityCoordinator && req.method === "GET" && path === "/metrics") {
       // Prometheus scrape endpoint — the same metric names as the Python
       // sidecar, from the same snapshot shape.
       const body = metricsText(liveStats(engine));
       res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
       return void res.end(body);
     }
-    if (req.method === "GET" && path === "/ui") {
+    if (!affinityCoordinator && req.method === "GET" && path === "/ui") {
       // Live dashboard: server-rendered from the live snapshot, meta-refresh
       // 5s, zero JS. Same bearer gate as every other route.
       const body = renderLiveHtml(liveStats(engine));
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       return void res.end(body);
     }
-    if (req.method === "POST" && (path === "/decide" ||
-      (outcomeLedger !== null && STRICT_V2_PATHS.has(path)))) {
+    const allowed = affinityCoordinator ? AFFINITY_PATHS.has(path)
+      : path === "/decide" || (outcomeLedger !== null && STRICT_V2_PATHS.has(path));
+    if (req.method === "POST" && allowed) {
       let payload: Record<string, any>;
       try {
-        const strictV2 = STRICT_V2_PATHS.has(path)
+        const strictV2 = STRICT_V2_PATHS.has(path) || AFFINITY_PATHS.has(path)
           || (path === "/decide" && engine.identity.scheme === CANONICAL_V2);
         const text = await readBody(req);
         if (strictV2) checkV2Depth(text);
@@ -646,6 +786,12 @@ export function createDecideServer(options: {
         // request alive on a reusable gateway connection.
         req.resume();
         return send(res, 400, { error: "invalid JSON or request body" }, { connection: "close" });
+      }
+      if (affinityCoordinator) {
+        if (path === "/decide/v2/affinity") return decideAffinity(engine,affinityCoordinator,payload,res,trace,capabilities);
+        if (path === "/feedback/v2/affinity") return feedbackAffinity(affinityCoordinator,payload,res,trace,capabilities);
+        if (path === "/feedback/v2/affinity/final") return finalAffinity(affinityCoordinator,payload,res,trace,capabilities);
+        return send(res,404,{error:"not found"});
       }
       if (outcomeLedger && path === "/decide/v2") {
         return decideV2(engine, outcomeLedger, payload, res, trace, capabilities);
@@ -690,7 +836,6 @@ export function createDecideServer(options: {
   // Bifrost CVE-2026-90898 / LiteLLM `sk-1234` class: refuse a non-loopback
   // bind without a token — an unauthenticated decide-sidecar on an exposed
   // interface is an open routing API.
-  const host = options.host ?? "127.0.0.1";
   const loopback = ["127.0.0.1", "localhost", "::1"];
   if (!loopback.includes(host) && !options.token) {
     throw new Error(
@@ -704,6 +849,17 @@ export function createDecideServer(options: {
     // configured request deadline. Keep checks bounded and more frequent.
     connectionsCheckingInterval: Math.max(25, Math.min(1000, Math.ceil(readTimeoutMs / 2))),
   }, handler);
+  if (affinityCoordinator) {
+    // Fail closed even if a programmatic caller uses .listen() with a
+    // different host than the validated options. Check the actual bind.
+    server.prependListener("listening", () => {
+      const bound = server.address();
+      if (!bound || typeof bound === "string" || !AFFINITY_LOOPBACK_HOSTS.has(bound.address)) {
+        server.close();
+        server.emit("error", new Error("authoritative affinity v2 requires literal loopback bind"));
+      }
+    });
+  }
   // Shed excess sockets before parsing and close idle/slow readers. Node's
   // header/request timeouts also cover clients dripping bytes below idle TTL.
   server.maxConnections = maxConnections;
@@ -807,6 +963,39 @@ export function serveMain(argv: string[]): number {
     }
   }
   const identity = identityConfig(get("identity-scheme"), get("identity-namespace") ?? null);
+  const affinitySwitches = argv.filter(arg => arg === "--authoritative-affinity-v2" || arg.startsWith("--authoritative-affinity-v2="));
+  if (affinitySwitches.length > 1 || (affinitySwitches.length === 1 && affinitySwitches[0] !== "--authoritative-affinity-v2")) {
+    throw new Error("--authoritative-affinity-v2 is a single standalone flag");
+  }
+  const affinityEnabled = affinitySwitches.length === 1;
+  const affinityFlags = Object.keys(AFFINITY_DEFAULTS).map(name => "--affinity-" + name.replaceAll("_","-"));
+  let affinityOptions: AffinityCoordinatorOptions | null = null;
+  if (affinityEnabled) {
+    // No ignored or ambiguously parsed private-mode options. In particular,
+    // a present --state flag (even empty or = form) must never load a file.
+    const stateConfigured = argv.some(arg => arg === "--state" || arg.startsWith("--state="));
+    const statelessOutcomes = argv.some(arg => arg === "--outcomes-v2" || arg.startsWith("--outcomes-v2="));
+    validateAffinityMode(host,get("token"),identity,stateConfigured,statelessOutcomes);
+    const values = new Set(["--host","--port","--token","--quality-model","--fleet-config","--trace",
+      "--trace-max-mb","--trace-files","--trace-sample","--max-connections","--read-timeout-s",
+      "--identity-scheme","--identity-namespace", ...affinityFlags]);
+    const switches = new Set(["--authoritative-affinity-v2","--trace-redact","--verbose"]);
+    const seen = new Set<string>();
+    for (let i=0; i<argv.length; i++) {
+      const arg=argv[i];
+      if (seen.has(arg)) throw new Error("duplicate private affinity CLI option");
+      seen.add(arg);
+      if (switches.has(arg)) continue;
+      if (!values.has(arg) || i+1 >= argv.length || argv[i+1].startsWith("--")) {
+        throw new Error("invalid private affinity CLI option");
+      }
+      i++;
+    }
+    affinityOptions = Object.fromEntries(Object.entries(AFFINITY_DEFAULTS).map(([name, fallback]) =>
+      [name,numericOption("affinity-"+name.replaceAll("_","-"),fallback)]));
+  } else if (argv.some(arg => arg.startsWith("--affinity-"))) {
+    throw new Error("affinity bounds require --authoritative-affinity-v2");
+  }
   const outcomeLedger = argv.includes("--outcomes-v2") ? new OutcomeLedger({
     ttl_s: numericOption("outcomes-ttl-s", 3600),
     max_decisions: numericOption("outcomes-max-decisions", 1024),
@@ -816,6 +1005,7 @@ export function serveMain(argv: string[]): number {
   const sc = createDecideServer({
     host,
     outcomeLedger,
+    affinityOptions,
     identity,
     maxConnections: numericOption("max-connections", MAX_CONNECTIONS),
     readTimeoutS: numericOption("read-timeout-s", DEFAULT_READ_TIMEOUT_S),
@@ -832,8 +1022,9 @@ export function serveMain(argv: string[]): number {
   });
   sc.server.listen(port, host, () => {
     console.log(
-      `llmrouter decide-sidecar on http://${host}:${port}  ` +
-        `(POST /decide, GET /stats, GET /metrics, GET /ui, GET /healthz)` +
+      `llmrouter decide-sidecar on http://${host === "::1" ? "[::1]" : host}:${port}  ` +
+        (affinityEnabled ? "(POST /decide/v2/affinity, /feedback/v2/affinity, /feedback/v2/affinity/final; GET /healthz; process-local)"
+          : "(POST /decide, GET /stats, GET /metrics, GET /ui, GET /healthz)") +
         (get("token") ? "  [auth: bearer token required]" : "") +
         (get("trace") ? `  [trace: ${get("trace")}]` : "") +
         (outcomeLedger ? "  [outcomes v2: /decide/v2, /feedback/v2, /feedback/v2/final; stateless]" : ""),
