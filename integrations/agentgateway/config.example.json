@@ -1,0 +1,167 @@
+{
+  "config": {
+    "adminAddr": "127.0.0.1:15000",
+    "statsAddr": "127.0.0.1:15020",
+    "sensitiveHeaders": [
+      "authorization",
+      "x-api-key",
+      "cookie",
+      "x-provider-api-key",
+      "x-bf-direct-key",
+      "x-tenant-id"
+    ]
+  },
+  "gateways": {
+    "default": {
+      "bindAddress": "127.0.0.1",
+      "port": 4000
+    }
+  },
+  "llm": {
+    "gateways": [
+      "default"
+    ],
+    "policies": {
+      "apiKey": {
+        "mode": "strict",
+        "keys": [
+          {
+            "key": "$AGENTGATEWAY_CLIENT_KEY",
+            "metadata": {
+              "llmrouter_pool": "dedicated"
+            },
+            "allowedModels": [
+              "llmrouter-auto",
+              "explicit-model-a"
+            ]
+          }
+        ]
+      },
+      "authorization": {
+        "rules": [
+          {
+            "require": "apiKey.llmrouter_pool == \"dedicated\""
+          }
+        ]
+      },
+      "transformations": {
+        "request": {
+          "remove": [
+            "x-api-key",
+            "cookie",
+            "x-llmrouter-capabilities",
+            "x-tenant-id",
+            "x-provider-api-key",
+            "x-bf-direct-key"
+          ]
+        }
+      }
+    },
+    "models": [
+      {
+        "name": "llmrouter-target-a",
+        "visibility": "internal",
+        "provider": {
+          "custom": {
+            "formats": [
+              {
+                "type": "completions"
+              }
+            ]
+          }
+        },
+        "params": {
+          "model": "mock-model-a",
+          "baseUrl": "http://127.0.0.1:8788/v1",
+          "apiKey": "$PROVIDER_A_KEY"
+        },
+        "authorization": {
+          "rules": [
+            {
+              "require": "apiKey.llmrouter_pool == \"dedicated\""
+            }
+          ]
+        }
+      },
+      {
+        "name": "llmrouter-target-b",
+        "visibility": "internal",
+        "provider": {
+          "custom": {
+            "formats": [
+              {
+                "type": "completions"
+              }
+            ]
+          }
+        },
+        "params": {
+          "model": "mock-model-b",
+          "baseUrl": "http://127.0.0.1:8789/v1",
+          "apiKey": "$PROVIDER_B_KEY"
+        },
+        "authorization": {
+          "rules": [
+            {
+              "require": "apiKey.llmrouter_pool == \"dedicated\""
+            }
+          ]
+        }
+      },
+      {
+        "name": "explicit-model-a",
+        "visibility": "public",
+        "provider": {
+          "custom": {
+            "formats": [
+              {
+                "type": "completions"
+              }
+            ]
+          }
+        },
+        "params": {
+          "model": "mock-model-a",
+          "baseUrl": "http://127.0.0.1:8788/v1",
+          "apiKey": "$PROVIDER_A_KEY"
+        },
+        "authorization": {
+          "rules": [
+            {
+              "require": "apiKey.llmrouter_pool == \"dedicated\""
+            }
+          ]
+        }
+      }
+    ],
+    "virtualModels": [
+      {
+        "name": "llmrouter-auto",
+        "routing": {
+          "callout": {
+            "host": "http://127.0.0.1:8787/decide",
+            "policies": {
+              "backendAuth": {
+                "key": {
+                  "value": "$LLMROUTER_TOKEN"
+                }
+              },
+              "http": {
+                "requestTimeout": "750ms"
+              }
+            },
+            "body": "(request.path == \"/v1/chat/completions\" && has(llmRequest.messages) && size(llmRequest.messages) > 0 && size(llmRequest.messages) <= 1024 && llmRequest.all(k, k in [\"model\",\"messages\",\"stream\",\"max_tokens\",\"max_completion_tokens\",\"temperature\",\"top_p\",\"stop\",\"stream_options\",\"presence_penalty\",\"frequency_penalty\",\"seed\",\"user\"]) && llmRequest.messages.all(m, m.role in [\"system\",\"user\",\"assistant\"] && m.content.startsWith(\"\") && m.all(k, k in [\"role\",\"content\"]))) ? {\"messages\": llmRequest.messages.map(m, {\"role\": m.role, \"content\": m.content}), \"session_id\": uuid(), \"request_id\": uuid(), \"constraints\": {\"allowed_models\": [\"gpt-frontier-class\", \"claude-sonnet-class\"], \"allowed_pairs\": [{\"model_id\": \"gpt-frontier-class\", \"backend_id\": \"openai\"}, {\"model_id\": \"claude-sonnet-class\", \"backend_id\": \"anthropic\"}]}} : fail()",
+            "transformation": {
+              "model": "(request.path == \"/v1/chat/completions\" && has(llmRequest.messages) && size(llmRequest.messages) > 0 && size(llmRequest.messages) <= 1024 && llmRequest.all(k, k in [\"model\",\"messages\",\"stream\",\"max_tokens\",\"max_completion_tokens\",\"temperature\",\"top_p\",\"stop\",\"stream_options\",\"presence_penalty\",\"frequency_penalty\",\"seed\",\"user\"]) && llmRequest.messages.all(m, m.role in [\"system\",\"user\",\"assistant\"] && m.content.startsWith(\"\") && m.all(k, k in [\"role\",\"content\"]))) && (callout.headers[\"x-llmrouter-capabilities\"].split(\",\").exists(c, c.trim() == \"allowed_pairs_v1\") && (!has(callout.body.error) || callout.body.error == null)) ? (callout.body.backend_id == \"openai\" && callout.body.model_id == \"gpt-frontier-class\" ? \"llmrouter-target-a\" : callout.body.backend_id == \"anthropic\" && callout.body.model_id == \"claude-sonnet-class\" ? \"llmrouter-target-b\" : fail()) : fail()"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "frontendPolicies": {
+    "http": {
+      "maxBufferSize": 1048576
+    }
+  }
+}
