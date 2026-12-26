@@ -9,7 +9,24 @@ Welcome! LLM Router is an independent cache-aware routing engine with optional g
 - [Help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22): community contributions.
 - [Roadmap](ROADMAP.md): product stages, priorities and design proposals.
 
-For a larger change, comment on the issue with your proposed approach and tests so others can coordinate. Discuss architecture/security-sensitive changes with maintainers before implementation. Small fixes are welcome without advance approval. Do not disclose vulnerabilities publicly; see [SECURITY.md](SECURITY.md).
+## Claim a task
+
+- For an open, unlocked, unassigned ordinary community issue labeled both
+  `help wanted` and `priority: community`, add a new issue comment containing
+  exactly `/assign me` (no other text or trailing whitespace). The self-claim
+  workflow attempts to assign that issue only to you. Check the issue's
+  **Assignees** field before starting; GitHub may not allow an assignment.
+- Major roadmap or advanced issues, design proposals, and maintainer-owned,
+  critical or security work are not self-claimable. Comment with the slice
+  you want to own, your approach and tests, and coordinate with a maintainer
+  before implementation. Discuss architecture/security-sensitive changes
+  before coding; use [SECURITY.md](SECURITY.md) for private reports.
+- If the assignment does not appear, ask a maintainer on the issue rather
+  than repeating the command. Issues already assigned to someone remain
+  theirs; coordinate with them. Assignment is not repository write access,
+  approval of a PR or permission to run held fork CI. Small fixes remain
+  welcome without an advance assignment.
+
 
 ## Develop and test locally
 

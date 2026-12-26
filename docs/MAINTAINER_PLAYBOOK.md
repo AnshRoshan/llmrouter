@@ -5,6 +5,34 @@ easy to make while protecting upstream users, gateway boundaries and release
 credentials. Contributors can use the [contributing guide](../CONTRIBUTING.md)
 to find tasks and reproduce the tests.
 
+## Community issue ownership
+
+The [self-claim workflow](../.github/workflows/issue-claim.yml) handles only
+new, exact `/assign me` comments from human contributors on ordinary open,
+unassigned community issues (see [claim eligibility](../CONTRIBUTING.md#claim-a-task)).
+It runs from the default branch and rechecks the live comment, GitHub
+assignability and the current issue immediately before adding the commenter.
+Its token has only issue-write permission; it never checks out or executes
+contributor code, invites collaborators, replaces assignees or posts public
+bot replies. Roadmap, advanced, design, critical, security and maintainer-owned
+work stays with the plan-and-review process. Do not relax fork CI approval
+to automate ownership.
+
+Check the issue's Assignees field and the workflow run log for a skipped or
+unconfirmed assignment. If GitHub cannot assign the user, coordinate via
+the issue rather than granting repository access. Automated claims are
+serialized per issue; an independent manual assignment may race the API
+write. Review any warning from the post-write check, and never remove an
+existing assignee automatically. Reassign only after coordinating with the
+current owner.
+
+To test workflow changes locally, run
+`node --test scripts/issue-claim.test.mjs` from the repository root. It
+exercises the actual script against mocked GitHub APIs without a token or
+network. The live `issue_comment` workflow is activated only once its
+definition is on the default branch; a draft PR cannot demonstrate a live
+claim. Review the script and pinned official action before merging.
+
 ## Review before running or merging
 
 1. **Triage.** Check the linked issue, scope, contribution license/attribution

@@ -1,0 +1,150 @@
+name: Claim a community issue
+
+on:
+  issue_comment:
+    types: [created]
+
+# Give the issue-claim job only its required repository permission.
+permissions: {}
+
+concurrency:
+  group: self-claim-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  claim:
+    # Expression comparisons are only an inexpensive prefilter. The script
+    # repeats every check strictly against event data and fresh API responses.
+    if: >-
+      github.event.issue.pull_request == null &&
+      github.event.issue.state == 'open' &&
+      github.event.comment.user.type == 'User' &&
+      github.event.comment.body == '/assign me'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      issues: write
+    steps:
+      - name: Claim an eligible unassigned issue
+        # Official actions/github-script v8.0.0, immutable release commit.
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          debug: false
+          retries: 0
+          script: |
+            // Issue metadata is data, not executable code. No checkout, token
+            // expansion, shell, collaborator invitation or public comment.
+            const blockedLabels = new Set([
+              'priority: critical', 'priority: maintainer',
+              'status: maintainer-owned', 'roadmap', 'difficulty: advanced',
+              'status: needs design', 'security', 'area: security',
+            ]);
+            function eligibleLabels(issue) {
+              if (!Array.isArray(issue?.labels)) return false;
+              const labels = new Set(issue.labels.map(label =>
+                typeof label === 'string' ? label : label?.name
+              ).filter(name => typeof name === 'string').map(name => name.toLowerCase()));
+              return labels.has('help wanted') &&
+                labels.has('priority: community') &&
+                ![...blockedLabels].some(label => labels.has(label));
+            }
+            function eligible(issue) {
+              return issue && !issue.pull_request && issue.state === 'open' &&
+                issue.locked === false && issue.assignee == null &&
+                Array.isArray(issue.assignees) && issue.assignees.length === 0 &&
+                eligibleLabels(issue);
+            }
+            function sameHuman(user, author) {
+              return user?.type === 'User' && author?.type === 'User' &&
+                Number.isSafeInteger(author.id) && author.id > 0 &&
+                typeof author.login === 'string' &&
+                /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(author.login) &&
+                user.id === author.id && user.login === author.login;
+            }
+
+            const {action, issue, comment, sender} = context.payload;
+            if (context.eventName !== 'issue_comment' || action !== 'created' ||
+                comment?.body !== '/assign me' || !sameHuman(sender, comment?.user) ||
+                !Number.isSafeInteger(comment.id) || comment.id <= 0 ||
+                !eligible(issue) || !Number.isSafeInteger(issue.number) ||
+                issue.number <= 0 || !Number.isSafeInteger(issue.id) || issue.id <= 0) {
+              core.info('No claim: the event is not an eligible standalone self-claim.');
+              return;
+            }
+            const author = comment.user;
+            const params = {...context.repo, issue_number: issue.number};
+
+            // Recheck the comment in case it was edited or deleted while
+            // queued. A user who cannot be assigned must never be invited.
+            let currentComment;
+            try {
+              ({data: currentComment} = await github.rest.issues.getComment({
+                ...context.repo, comment_id: comment.id,
+              }));
+              if (currentComment.id !== comment.id ||
+                  currentComment.body !== '/assign me' ||
+                  !sameHuman(currentComment.user, author)) {
+                core.info('No claim: the self-claim comment changed.');
+                return;
+              }
+              const permission = await github.request(
+                'GET /repos/{owner}/{repo}/issues/{issue_number}/assignees/{assignee}',
+                {...params, assignee: author.login}
+              );
+              if (permission.status !== 204) {
+                core.warning('No claim: GitHub did not confirm assignability. A maintainer can review manually.');
+                return;
+              }
+            } catch (error) {
+              if ([403, 404, 422].includes(error?.status)) {
+                core.warning('No claim: the comment or assignment eligibility is unavailable. A maintainer can review manually.');
+              } else {
+                core.setFailed('No claim attempted: GitHub eligibility verification failed.');
+              }
+              return;
+            }
+
+            // Serialize automated claims by issue and check current eligibility
+            // immediately before adding. Never replace existing assignees.
+            let fresh;
+            try {
+              ({data: fresh} = await github.rest.issues.get(params));
+            } catch {
+              core.setFailed('No claim attempted: the current issue could not be read.');
+              return;
+            }
+            if (!fresh || fresh.id !== issue.id || fresh.number !== issue.number ||
+                currentComment.issue_url !== fresh.url || !eligible(fresh)) {
+              core.info('No claim: the current issue is no longer eligible or unassigned.');
+              return;
+            }
+
+            let uncertainWrite = false;
+            try {
+              await github.rest.issues.addAssignees({...params, assignees: [author.login]});
+            } catch {
+              uncertainWrite = true;
+            }
+            // A 201 response may silently omit an unassignable user. Verify
+            // actual assignment; never retry blindly after a failed write.
+            let after;
+            try {
+              ({data: after} = await github.rest.issues.get(params));
+              if (after.id !== issue.id || after.number !== issue.number ||
+                  !Array.isArray(after.assignees)) throw new Error('unverified issue');
+            } catch {
+              core.setFailed('Assignment result could not be verified. A maintainer should inspect the issue before any retry.');
+              return;
+            }
+
+            const assigned = after.assignees.some(user => sameHuman(user, author));
+            if (!assigned) {
+              core.warning('No assignment confirmed. A maintainer can review manually; no access was granted.');
+              return;
+            }
+            if (after.assignees.length !== 1 || after.state !== 'open' ||
+                after.locked !== false || after.pull_request || !eligibleLabels(after) || uncertainWrite) {
+              core.warning('Assignment confirmed but the issue changed or the write response was uncertain. A maintainer should review; no assignees were removed.');
+              return;
+            }
+            core.info('Assignment confirmed for the exact self-claim commenter.');
