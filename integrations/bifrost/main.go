@@ -43,6 +43,16 @@ func Cleanup() error {
 	return nil
 }
 
+// The normalized HTTP path uses map[string]any. A Go SDK caller may supply a
+// typed format object; accept an equivalent explicit plain-text declaration.
+func plainResponseFormat(format any) bool {
+	if fields, ok := format.(map[string]any); ok {
+		return len(fields) == 1 && fields["type"] == "text"
+	}
+	encoded, err := json.Marshal(format)
+	return err == nil && bytes.Equal(encoded, []byte(`{"type":"text"}`))
+}
+
 // Translate only the initial supported subset: normalized text chat messages.
 // Never strip tool history, images, audio or other content and quietly route
 // it as text. Bifrost remains responsible for original request execution.
@@ -50,8 +60,21 @@ func textMessages(chat *schemas.BifrostChatRequest) ([]message, error) {
 	if chat == nil || len(chat.Input) == 0 {
 		return nil, errors.New("llmrouter-auto supports chat messages only")
 	}
-	if chat.Params != nil && (len(chat.Params.Tools) > 0 || chat.Params.ToolChoice != nil || len(chat.Params.Modalities) > 0 || chat.Params.Audio != nil || chat.Params.WebSearchOptions != nil) {
-		return nil, errors.New("llmrouter-auto currently supports text-only chat without tools")
+	if p := chat.Params; p != nil {
+		// The decision contains messages, not model capability or residency
+		// requirements. Do not turn these requests into ordinary text decisions.
+		switch {
+		case len(p.Tools) > 0 || p.ToolChoice != nil || p.WebSearchOptions != nil || len(p.MCPServers) > 0 || p.Container != nil || (p.IncludeServerSideToolInvocations != nil && *p.IncludeServerSideToolInvocations):
+			return nil, errors.New("llmrouter-auto does not select models for tools or containers; use an explicit provider/model")
+		case len(p.Modalities) > 0 || p.Audio != nil:
+			return nil, errors.New("llmrouter-auto supports text-only chat")
+		case p.ResponseFormat != nil && !plainResponseFormat(*p.ResponseFormat):
+			return nil, errors.New("llmrouter-auto does not select models for this response format; use an explicit provider/model")
+		case p.Reasoning != nil || p.TaskBudget != nil:
+			return nil, errors.New("llmrouter-auto does not select models for reasoning controls; use an explicit provider/model")
+		case p.InferenceGeo != nil:
+			return nil, errors.New("llmrouter-auto does not select models by inference region; use an explicit provider/model")
+		}
 	}
 	msgs := make([]message, 0, len(chat.Input))
 	size := 0

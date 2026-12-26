@@ -94,9 +94,9 @@ def vk(value, name, providers):
     return {"id":name,"value":value,"name":name,"is_active":True,
             "provider_configs":[{"provider":p,"allowed_models":[MODEL],"key_ids":[p+"-key"],"weight":1.0} for p in providers]}
 
-def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False, session=None, metadata=False):
+def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False, session=None, metadata=False, params=None):
     messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
-    body = json.dumps({"model": model, "messages": messages, "stream": stream}).encode()
+    body = json.dumps({**(params or {}), "model": model, "messages": messages, "stream": stream}).encode()
     headers = {"Content-Type": "application/json"}
     if key is not None: headers["x-bf-vk"] = key
     if session is not None: headers["x-bf-session-id"] = session
@@ -293,6 +293,16 @@ def smoke(binary, plugin, real_sidecar=False):
                 assert status==200 and "mock-b" in text,(status,text)
                 assert len(side.calls)==1 and len(b.calls)==1
                 print("explicit model bypasses sidecar: PASS")
+                # The public OpenAI-compatible HTTP endpoint normalizes this option
+                # into ChatParameters. Only an explicit model may use it.
+                fmt = {"type": "json_object"}
+                counts = (len(side.calls), len(a.calls), len(b.calls))
+                status, text = req(port, "Return a JSON object.", params={"response_format": fmt})
+                assert status >= 400 and (len(side.calls), len(a.calls), len(b.calls)) == counts, (status, text)
+                status, text = req(port, "Return a JSON object.", model="mock-b/" + MODEL, params={"response_format": fmt})
+                assert status == 200 and len(side.calls) == counts[0] and len(b.calls) == counts[2] + 1, (status, text)
+                assert b.calls[-1]["response_format"] == fmt
+                print("structured output: alias declined before selection; explicit model retains format: PASS")
                 status,text=req(port,"stream",stream=True)
                 assert status==200 and "mock-a" in text and "[DONE]" in text,(status,text)
                 print("native streaming: PASS")

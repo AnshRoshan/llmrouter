@@ -164,6 +164,94 @@ func TestExplicitModelsAreUntouched(t *testing.T) {
 		t.Fatal("explicit model contacted sidecar")
 	}
 }
+
+// Use the pinned host's normalizer, including its reasoning_effort shorthand.
+// These are ordinary requests for a specific capability, not malformed inputs.
+func TestModelSpecificChatRequirements(t *testing.T) {
+	var calls atomic.Int32
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai"}`))
+	}, 300)
+	both := map[target]bool{{"openai", "model-a"}: true, {"anthropic", "model-b"}: true}
+	for _, tc := range []struct {
+		name, params, reason string
+	}{
+		{"mcp", `{"mcp_servers":[{"type":"url","name":"catalog","url":"https://example.invalid/catalog"}]}`, "tools"},
+		{"container", `{"container":{"skills":[{"type":"anthropic","skill_id":"pptx"}]}}`, "tools"},
+		{"server-tools", `{"include_server_side_tool_invocations":true}`, "tools"},
+		{"json-object", `{"response_format":{"type":"json_object"}}`, "response format"},
+		{"json-schema", `{"response_format":{"type":"json_schema","json_schema":{"name":"result","schema":{"type":"object"}}}}`, "response format"},
+		{"reasoning", `{"reasoning_effort":"high"}`, "reasoning"},
+		{"task-budget", `{"task_budget":{"type":"tokens","total":2048}}`, "reasoning"},
+		{"inference-region", `{"inference_geo":"us"}`, "inference region"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var params schemas.ChatParameters
+			if err := json.Unmarshal([]byte(tc.params), &params); err != nil {
+				t.Fatal(err)
+			}
+			for _, kind := range []schemas.RequestType{schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest} {
+				ctx := ctxFor("tenant", both)
+				req := chat("", defaultAlias)
+				req.RequestType, req.ChatRequest.Params = kind, &params
+				if err := PreRequestHook(ctx, req); err == nil || !strings.Contains(err.Error(), tc.reason) {
+					t.Fatalf("alias: expected %s diagnostic, got %v", tc.reason, err)
+				}
+				if _, short, _ := PreLLMHook(ctx, req); short == nil || short.Error == nil {
+					t.Fatal("unsupported alias proceeded to execution")
+				}
+			}
+			// The gateway, not this plugin, validates explicitly addressed requests.
+			for _, pair := range []target{{"openai", "model-a"}, {"anthropic", "model-b"}} {
+				ctx := ctxFor("tenant", both)
+				req := chat(schemas.ModelProvider(pair.Provider), pair.Model)
+				req.ChatRequest.Params = &params
+				if err := PreRequestHook(ctx, req); err != nil {
+					t.Fatal(err)
+				}
+				if _, short, _ := PreLLMHook(ctx, req); short != nil {
+					t.Fatal("explicit model blocked")
+				}
+				provider, model, _ := req.GetRequestFields()
+				if string(provider) != pair.Provider || model != pair.Model || req.ChatRequest.Params != &params {
+					t.Fatal("explicit request changed")
+				}
+			}
+		})
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("unexpected decisions: %d", n)
+	}
+}
+
+func TestPlainChatControlsStillRoute(t *testing.T) {
+	for _, tc := range []struct{ provider, model, class string }{
+		{"openai", "model-a", "gpt-frontier-class"}, {"anthropic", "model-b", "claude-sonnet-class"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			setup(t, func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]string{"model_id": tc.class, "backend_id": tc.provider})
+			}, 300)
+			ctx := ctxFor("tenant", map[target]bool{{tc.provider, tc.model}: true})
+			req := chat("", defaultAlias)
+			const ordinary = `{"temperature":0.3,"top_p":0.9,"max_completion_tokens":128,"stop":["END"],"response_format":{"type":"text"},"stream_options":{"include_usage":true},"include_server_side_tool_invocations":false}`
+			var params schemas.ChatParameters
+			if err := json.Unmarshal([]byte(ordinary), &params); err != nil {
+				t.Fatal(err)
+			}
+			req.RequestType, req.ChatRequest.Params = schemas.ChatCompletionStreamRequest, &params
+			if err := PreRequestHook(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			provider, model, _ := req.GetRequestFields()
+			if string(provider) != tc.provider || model != tc.model || req.ChatRequest.Params != &params {
+				t.Fatal("plain chat did not retain requested controls on selected model")
+			}
+		})
+	}
+}
+
 func TestSameSymbolicModelUnauthorizedBackend(t *testing.T) {
 	setup(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"azure"}`))
