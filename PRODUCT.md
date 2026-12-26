@@ -10,9 +10,13 @@
   parity). Visitor: backend/ML platform engineers paying LLM bills.
 - **Action wanted**: `pip install llmrouter` / `npm install llmrouter`, open
   the playground, read the source.
-- **Proof that exists**: paired test suites (288 py / 52 node), 14/14
-  cross-runtime parity, verified formulas (R*=4.75, E*=0.652), honest 30–40%
-  savings claim, live engine demo. No invented benchmarks.
+- **Proof that exists**: paired test suites and covered cross-runtime parity
+  fixtures, tested formula examples (R*=4.75, E*=0.652), local engine demo
+  with simulated session affinity. These do not establish universal parity,
+  measured provider quality, latency SLAs, or a live customer savings rate.
+  A 30–40% savings figure at at most 2% quality loss is a research target,
+  not an llmrouter benchmark or guarantee. The HTTP sidecar recommends the
+  route; existing gateways own execution and operational management.
 - **Pinned brief (user)**: composition from IDEA design 1 (ink console hero,
   editorial rows, sticky stage viewer, bento, strip carousel, CTA band),
   color from IDEA design 1 (near-black zinc ground, soft matte surfaces,
@@ -20,3 +24,8 @@
   blocky squares. The pin overrides concept rolls and aesthetic defaults.
 - **Assets**: no photography available; hero visual is an honest SVG console
   labeled "illustrative fleet, synthetic scores".
+
+- **Playground regression check**: run `node --test website/tests/demo.test.mjs`
+  from the repository root; it exercises the deployed demo script using its
+  real bundled routing engine and Route button callback, with a minimal DOM
+  stub. This is a functional check, not a browser-layout or provider test.

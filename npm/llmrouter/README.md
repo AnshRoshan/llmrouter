@@ -5,15 +5,17 @@ pair**, keeps sessions sticky so the prompt cache survives, and chooses
 prompt-cache TTL **per breakpoint**. **Zero runtime dependencies.**
 
 This is the decision engine of the Python
-[`llmrouter`](../../llmrouter) package, ported 1:1: same price cards, same
-formulas (`R*` amortization, `E*` expiry threshold, TTL policy), same scoring.
-The two runtimes make the **same decision** for the same request — including
-when a **learned quality checkpoint** (`llmrouter train` on the Python side)
-is loaded: `QualityModel.fromJson(...)` consumes it here and the parity suite
-asserts identical output. State snapshots (`llmrouter-state-v1`) are also
-cross-runtime: `loadSnapshotFile` / `saveSnapshotFile` restore sessions, hit
-rates and circuit health from either language. `npx llmrouter serve` runs the
-same HTTP decide-sidecar as Python (`POST /decide`).
+[`llmrouter`](../../llmrouter) package, using the same design, price cards,
+formulas (`R*` amortization, `E*` expiry threshold, TTL policy), and scoring.
+The two runtimes compare covered decisions in a parity suite, including
+fixtures with a **learned quality checkpoint** trained in Python and loaded
+with `QualityModel.fromJson(...)` here. This is fixture-based validation,
+not a guarantee of identical output for every request, state or provider.
+State snapshots (`llmrouter-state-v1`) have a shared format and covered
+restore fixtures; use separate state files per process, not one concurrently
+written file. `npx llmrouter serve` exposes the HTTP decision sidecar
+(`POST /decide`); your gateway executes the recommendation and owns
+credentials, rate limits, failover, and billing.
 
 ```bash
 npm install llmrouter
@@ -22,22 +24,19 @@ npm install llmrouter
 ## Quick start
 
 ```js
-import {
-  Message, RoutingRequest, WorkloadClass, PolicyEngine, PriceRegistry, BackendRegistry,
-} from "llmrouter";
+import { Message, RoutingRequest, WorkloadClass, buildEngine } from "llmrouter";
 
-const engine = new PolicyEngine(new PriceRegistry(), new BackendRegistry());
-
-const decision = engine.decide(new RoutingRequest(
+// The bundled decision-only defaults register candidate backends.
+const engine = buildEngine();
+const request = new RoutingRequest(
   [new Message("user", "refactor this function")],
   WorkloadClass.Code,
-  "user-42",                                  // session id — keeps the cache warm
-));
+  "opaque-session-42",
+);
 
-decision.modelId;      // "gpt-frontier-class"
-decision.backendId;    // "openai"
-decision.ttlBySegment; // Map { "system" => "1h", "history" => "5m" }
-console.log(decision.explain());   // the full auditable decision
+const decision = engine.decide(request);
+engine.recordDecision(request, decision); // pin local session for next turn
+console.log(decision.explain());           // recommendation, not a provider response
 ```
 
 No network, no keys — this is the pure decision layer. Drive your own HTTP
@@ -48,15 +47,16 @@ execute/failover/learn loop.
 
 - **(model, backend) pair scoring** with quality, cost, latency, a
   `switch_cost` term (the cache you throw away by leaving) and an
-  `affinity_bonus` (the measured hit rate of staying).
+  `affinity_bonus` (a prior updated from observed cache usage when available).
 - **Session stickiness** via rendezvous hashing with a no-oscillation lock:
   a migration must pay back in `R* = (c'·w' − c·r) / ((c − c')·r)` turns.
-- **TTL per prompt segment**: system/tools/retrieved at 1h, conversation
-  history at 5m — the highest-value cache lever almost nobody ships.
+- **TTL per prompt segment**: where mixed tiers are supported, longer TTL for
+  stable segments and shorter TTL for history can be recommended.
 - **Rule F**: tool-schema or image drift inside a session scores every
   candidate cold, because it invalidates the provider's cache key.
 - **Hard constraints**: quality floor, context window (pre-call), residency
-  (fail closed), budget cap + closed-loop budget pacing.
+  (fail closed). Cost caps are soft: an over-budget fallback is reported;
+  the gateway must enforce hard spend limits.
 - **Workload-class inference** in two entry paths: declared (free) or inferred
   via structural rules → prompt fingerprint → classifier hook → default.
 - **A circuit breaker** per backend with canary-gated half-open recovery.
@@ -69,25 +69,36 @@ npx llmrouter eval --data cases.jsonl --ci --quality-floor 0.75
 npx llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5
 ```
 
-`eval --ci` exits non-zero when quality drops below the floor, cases become
+`eval --ci` exits non-zero when estimated quality drops below the floor, cases become
 unroutable, any case assertion fails (`expected_model`, `expected_workload`,
 `expected_tier`, session stickiness, perturbation pairs), or decision p50
-exceeds 10 ms — the pre-merge gate for routing changes. `--baseline
+exceeds 10 ms — the CI fixture gate for routing changes. `--baseline
 report.json` adds the drift gate: the metrics may not regress against a
 committed report (`--write-baseline` accepts an intentional change). The TS
 harness is the numeric mirror of Python's `evaluate_cases` — the committed
 suite in [`../../llmrouter/eval/v0/`](../../llmrouter/eval/v0/README.md) is
 parity-checked across both runtimes, metric report included.
 
-`npx llmrouter serve --trace trace.jsonl` appends every decision/usage event
+`npx llmrouter serve --trace trace.jsonl` appends recorded decision/usage events
 to the same JSONL flight-recorder format the Python sidecar writes
 (`llmrouter-trace-v1`) — with the same rotation + gzip history
 (`--trace-max-mb`, `--trace-files`), sampling (`--trace-sample N`) and
 redaction (`--trace-redact`), so one inspector reads traces from either
 runtime. The sidecar also serves **`GET /ui`** (live HTML dashboard, 5s
 refresh, zero JS) and **`GET /metrics`** (Prometheus text exposition), and an
-optional top-level `"request_id"` on `POST /decide` is echoed into the trace
-and back as an `X-Request-Id` header.
+optional top-level `"request_id"` on a successful single `POST /decide`
+is echoed in its decision trace row (if retained after sampling) and back as
+an `X-Request-Id` header. Each batch item may carry its own ID. Prior-turn
+`observed_usage` belongs to that prior execution, not the current request ID.
+Only report usage for a known serialized session when the prior selected
+pair actually served the request; v1 feedback is not retry-idempotent.
+Live sidecar cost counters are not gateway billing or a complete usage
+subtotal; use priced trace rows and the gateway's billing records.
+
+The raw trace may contain prompt text, session/client identifiers and
+free-form reasons. `--trace-redact` hashes the text field only; it is not
+blanket PII or secret redaction. Restrict file permissions and retention,
+and do not send provider credentials to a decision sidecar.
 
 Storage is local-only and append-only JSONL: ~1 KB per turn raw, ~120–180
 bytes/event once the size-based rotation (default 32 MB) gzips closed
@@ -111,8 +122,8 @@ one — adding them changes no decision by itself. See
 
 Delegation (lead/sidekick briefs), the async execution layer (retries,
 failover, adapters), and provider usage-counter parsing live in the Python
-package today. The decision engines are kept numerically identical by paired
-test suites.
+package today. Paired test suites and the parity harness check covered
+decision and state fixtures; they do not verify every runtime path.
 
 ## Development
 

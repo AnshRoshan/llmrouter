@@ -108,10 +108,10 @@ npm install llmrouter</pre>
     </div>
 
     <div class="hero-console-col">
-      <figure class="console" aria-label="Illustrative routing console: one request scored against six candidate pairs; synthetic fleet, real formulas">
+      <figure class="console" aria-label="Illustrative routing console: one request scored against example candidate pairs; synthetic fleet, real formulas">
         <figcaption class="console-head">
           <span class="console-title"><span class="pulse-dot"></span> decision engine</span>
-          <span class="console-meta">p50 <b class="mono info">&lt;10ms</b> <span class="rule">/</span> <span class="mono">1 circuit open</span></span>
+          <span class="console-meta">example p50 <b class="mono info">&lt;10ms</b> <span class="rule">/</span> <span class="mono">1 circuit open</span></span>
         </figcaption>
         <svg class="console-svg" viewBox="0 0 600 412" role="img" aria-label="A request routes to the highest-scoring model and backend pair; one backend shows an open circuit and is skipped">
           <g class="rows" aria-hidden="true">
@@ -121,7 +121,7 @@ npm install llmrouter</pre>
           </g>
           <rect class="req" x="30" y="152" width="116" height="64" rx="10"/>
           <text class="req-k" x="46" y="176">REQUEST</text>
-          <text class="req-v" x="46" y="197">POST /route</text>
+          <text class="req-v" x="46" y="197">POST /decide</text>
           <g class="link win"><path d="M146 184 C 250 184, 296 56, 404 56"/></g>
           <g class="link"><path d="M146 184 C 250 184, 296 128, 404 128"/></g>
           <g class="link dead"><path d="M146 184 C 250 184, 296 200, 404 200"/></g>
@@ -161,16 +161,16 @@ npm install llmrouter</pre>
           <span class="accent">selected</span> <span class="bone">gpt-frontier-class on openai</span> <span class="dim">· session pinned · cache preserved</span>
         </div>
       </figure>
-      <p class="console-note">Illustrative fleet, synthetic scores &mdash; the formulas below are the real engine's.</p>
+      <p class="console-note">Illustrative fleet and synthetic metrics &mdash; not measured traffic.</p>
     </div>
   </div>
 
   <div class="container">
-    <dl class="rail" aria-label="Verified economics from the paired test suites">
+    <dl class="rail" aria-label="Illustrative economics and savings research target">
       <div class="rail-cell"><dt class="mono">R&#42;</dt><dd><span class="rail-num tnum">4.75</span><span class="rail-unit">turns</span><span class="rail-desc">for a sonnet&rarr;haiku migration to pay back its cache</span></dd></div>
       <div class="rail-cell"><dt class="mono">E&#42;</dt><dd><span class="rail-num tnum">0.652</span><span class="rail-unit">p</span><span class="rail-desc">one expiry already justifies the 1-hour tier</span></dd></div>
       <div class="rail-cell"><dt class="mono">drift</dt><dd><span class="rail-num tnum">$0.75&nbsp;&gt;&nbsp;$0.62</span><span class="rail-desc">oscillating A&rarr;B&rarr;A costs more than staying put</span></dd></div>
-      <div class="rail-cell"><dt class="mono">savings</dt><dd><span class="rail-num tnum">30&ndash;40<span class="rail-unit">%</span></span><span class="rail-desc">the honest number, at &le;2% measured quality loss</span></dd></div>
+      <div class="rail-cell"><dt class="mono">savings target</dt><dd><span class="rail-num tnum">30&ndash;40<span class="rail-unit">%</span></span><span class="rail-desc">research hypothesis, not measured llmrouter savings</span></dd></div>
     </dl>
   </div>
 
@@ -192,7 +192,7 @@ npm install llmrouter</pre>
       <div class="row reveal">
         <div class="row-q"><span class="row-n mono">01</span><h3>Which <em>model</em>?</h3></div>
         <p class="row-dep">workload class, quality floor, budget</p>
-        <p class="row-ans">Scored against a measured quality floor with hard constraints and closed-loop budget pacing.</p>
+        <p class="row-ans">Scores against an estimated quality floor, declared constraints and budget preferences.</p>
         <svg class="row-vis" viewBox="0 0 120 44" aria-hidden="true">
           <line x1="8" y1="30" x2="112" y2="30" class="floor"/>
           <text x="8" y="42" class="vis-label">quality floor</text>
@@ -216,7 +216,7 @@ npm install llmrouter</pre>
       <div class="row reveal">
         <div class="row-q"><span class="row-n mono">03</span><h3>Which <em>cache TTL</em>?</h3></div>
         <p class="row-dep">expected idle gap, generation time, prompt segment</p>
-        <p class="row-ans">Mixed TTL per breakpoint: stable system and tool segments hold the 1-hour tier, conversation history the 5-minute one.</p>
+        <p class="row-ans">Where supported, recommend mixed TTL per breakpoint: a longer tier for stable segments, shorter for conversation history.</p>
         <svg class="row-vis" viewBox="0 0 120 44" aria-hidden="true">
           <rect x="8" y="10" width="64" height="12" rx="4" class="seg-1h"/>
           <rect x="76" y="10" width="36" height="12" rx="4" class="seg-5m"/>
@@ -227,8 +227,8 @@ npm install llmrouter</pre>
     <figure class="plate formula-plate reveal">
       <pre class="formula mono">score = w_q·quality  −  w_c·cost  −  w_l·latency
         <span class="accent">− w_s·switch_cost</span>   <span class="cmt"># the cache a migration throws away</span>
-        <span class="ok">+ w_a·affinity</span>      <span class="cmt"># measured hit rate, learned</span></pre>
-      <figcaption>Switch cost and affinity are the two terms the rest of the category leaves out entirely. Affinity is learned from the usage counters every provider already returns &mdash; never assumed.</figcaption>
+        <span class="ok">+ w_a·affinity</span>      <span class="cmt"># learned hit rate when available</span></pre>
+      <figcaption>Switch cost and cache affinity account for a migration's economics. Affinity starts with a prior and can learn from observed provider counters when available.</figcaption>
     </figure>
   </div>
 </section>
@@ -238,8 +238,8 @@ npm install llmrouter</pre>
   <div class="container signal-grid">
     <div class="signal-rail">
       <div class="signal-sticky">
-        <h2 class="sec-title">Four stages,<br>under ten milliseconds.</h2>
-        <p class="sec-lede">The decision layer never touches the network and never blocks on a model. Drive your own client from <code>decide()</code>, or let Python's <code>acomplete()</code> execute for you.</p>
+        <h2 class="sec-title">Four stages,<br>one local decision.</h2>
+        <p class="sec-lede">Scoring uses local state; a configured classifier may call a model. Drive your own gateway or client from <code>decide()</code>, or use Python's <code>acomplete()</code> for execution.</p>
         <div class="stage-pills" role="tablist" aria-label="Decision stages">
           <button role="tab" aria-selected="true" data-stage="0" class="pill-dot active"><span></span></button>
           <button role="tab" aria-selected="false" data-stage="1" class="pill-dot"><span></span></button>
@@ -267,7 +267,7 @@ npm install llmrouter</pre>
 <section id="quickstart" class="section">
   <div class="container">
     <h2 class="sec-title">Two packages, one decision engine</h2>
-    <p class="sec-lede">Python adds the async execution layer: retries, failover, adapters, streaming, and the learning loop. Node.js ships the decision engine alone, a one-to-one port with zero dependencies. The same request makes the same decision in either.</p>
+    <p class="sec-lede">Python adds the async execution layer: retries, failover, adapters, streaming, and the learning loop. Node.js ships the decision engine with zero runtime dependencies. The shared design and parity fixtures check covered cases; full runtime equivalence is not established.</p>
     <div class="qs-grid">
       <div class="qs-chips">
         <div class="qs-chipstack">
@@ -276,13 +276,13 @@ npm install llmrouter</pre>
           <button class="chip-copy mono" data-copy="npx llmrouter explain --prompt hi"><span class="dollar">$</span> npx llmrouter explain --prompt hi <span class="chip-act">copy</span></button>
         </div>
         <dl class="qs-facts">
-          <div class="qs-fact"><dt>Python</dt><dd class="mono">v0.5.0 &middot; pip</dd></div>
-          <div class="qs-fact"><dt>Node.js</dt><dd class="mono">v0.2.0 &middot; npm</dd></div>
+          <div class="qs-fact"><dt>Python</dt><dd class="mono">pip package</dd></div>
+          <div class="qs-fact"><dt>Node.js</dt><dd class="mono">npm package</dd></div>
           <div class="qs-fact"><dt>Dependencies</dt><dd class="mono">0 <span class="dim">/ 0</span></dd></div>
-          <div class="qs-fact"><dt>Tests</dt><dd class="mono">252 py &middot; 42 node</dd></div>
+          <div class="qs-fact"><dt>Tests</dt><dd class="mono">CI &middot; parity fixtures</dd></div>
           <div class="qs-fact"><dt>License</dt><dd class="mono">Apache-2.0</dd></div>
         </dl>
-        <p class="qs-note">The decision layer needs no API keys and never touches the network. Drive your own HTTP client from <code>decide()</code>, or use Python's <code>acomplete()</code> for retries, cross-model failover and usage-counter learning.</p>
+        <p class="qs-note">The default decision layer needs no API keys for local scoring. Drive your own HTTP client from <code>decide()</code>, or use Python's <code>acomplete()</code> for retries, cross-model failover and usage-counter learning.</p>
       </div>
       <div class="qs-code">
         <div class="seg" role="tablist" aria-label="Example language">
@@ -302,7 +302,7 @@ npm install llmrouter</pre>
 <section id="demo" class="section section-band">
   <div class="container">
     <h2 class="sec-title">Route something, right here</h2>
-    <p class="sec-lede">Not a mockup: this form runs the actual <code>llmrouter</code> decision engine &mdash; the same TypeScript modules published to npm &mdash; in your browser against the bundled price cards. Keep the session id and route twice to watch the cache warm up; raise the idle gap past five minutes and, when the winner is an Anthropic-backed model, the system segment steps up to the 1-hour tier.</p>
+    <p class="sec-lede">This form runs the bundled <code>llmrouter</code> decision engine in your browser against local price cards. Keep the session id and route again to see simulated reuse and cache affinity. Try a longer idle gap for providers with a mixed TTL policy. No provider call, actual cache hit or billing measurement is made.</p>
     <div class="lab-grid">
       <form class="plate lab-controls" id="lab-form" onsubmit="return false">
         <label for="demo-prompt">User message</label>
@@ -332,7 +332,7 @@ npm install llmrouter</pre>
         <label for="demo-gap">Idle gap between turns, seconds <span class="dim">(TTL policy)</span></label>
         <input id="demo-gap" type="number" min="0" step="30" value="90">
 
-        <label for="demo-system">System prompt <span class="dim">(the cacheable prefix; long enough to clear the provider's 1,024-token cache minimum)</span></label>
+        <label for="demo-system">System prompt <span class="dim">(sample prefix for estimating cache eligibility)</span></label>
         <textarea id="demo-system" rows="5" spellcheck="false">You are a senior support engineer for a payments platform. Answer with the relevant policy, the exact next steps, and the API calls required. Cite the policy id for every claim.
 
 REFUND POLICY (POL-101): Duplicate charges are refunded in full within 30 days of the second capture. Partial refunds follow the merchant agreement section 4.2. Refunds over $500 require a dispute-engineering review before submission. Process refunds against the original payment intent, never a new one, or reconciliation will double-count the payout.
@@ -372,8 +372,8 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
 <!-- ============ CONCEPTS: delegation tile + bento ============ -->
 <section id="concepts" class="section">
   <div class="container">
-    <h2 class="sec-title">Twelve ideas, each pinned by a test</h2>
-    <p class="sec-lede">A selection of what this router does that the category does not. Every claim has a matching assertion in both the Python and Node suites.</p>
+    <h2 class="sec-title">Routing ideas, backed by tests</h2>
+    <p class="sec-lede">Shared routing behavior is covered by Python and Node tests. Python also implements execution and delegation.</p>
 
     <article class="plate bento-hero reveal">
       <div class="bento-hero-copy">
@@ -392,15 +392,15 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
 
     <div class="bento">
       <article class="plate bento-tile reveal"><span class="kicker mono">policy.py</span><h3>Pairs, not models</h3><p>Quality, cost, latency, switch cost and measured affinity are scored per (model, backend) pair, so the workload axis and the deployment axis compose instead of being decided sequentially.</p></article>
-      <article class="plate bento-tile reveal"><span class="kicker mono">economics.py</span><h3>TTL per breakpoint</h3><p>Stable prefixes hold the 1-hour tier; append-only history holds the 5-minute one, because paying 2&times; to re-cache it is waste. The decision uses <code>expected_gap + generation_time</code>.</p></article>
-      <article class="plate bento-tile reveal"><span class="kicker mono">economics.py</span><h3>Stickiness with an amortization test</h3><p>A one-way migration must pay back its cold write inside the turns left (R&#42;). If it cannot, the session stays put and a <strong>stranded</strong> counter increments where you can see it. A session that already migrated never migrates again.</p></article>
+      <article class="plate bento-tile reveal"><span class="kicker mono">economics.py</span><h3>TTL per breakpoint</h3><p>For providers with mixed tiers, stable prefixes can use a longer TTL and append-only history a shorter one. The decision uses <code>expected_gap + generation_time</code>.</p></article>
+      <article class="plate bento-tile reveal"><span class="kicker mono">economics.py</span><h3>Stickiness with an amortization test</h3><p>A one-way migration must pay back its cold write inside the turns left (R&#42;). If it cannot, the session stays put and a <strong>stranded</strong> counter increments where you can see it. A no-oscillation rule constrains repeat cost-driven migrations; forced failover is distinct.</p></article>
       <article class="plate bento-tile reveal"><span class="kicker mono">types.py</span><h3>Rule F: cold on drift</h3><p>Tool schemas, image usage and thinking settings sit inside the provider's cache key. If they drift mid-session, every candidate scores cold for that turn and the decision says so.</p></article>
-      <article class="plate bento-tile reveal"><span class="kicker mono">policy.py</span><h3>Hard constraints, honest failure</h3><p>Pre-call context-window validation. Residency fails closed. Budget caps pick the cheapest violator and report it. Decision p50 under 10&nbsp;ms, enforced by the CI gate.</p></article>
+      <article class="plate bento-tile reveal"><span class="kicker mono">policy.py</span><h3>Hard constraints, honest failure</h3><p>Pre-call context-window validation. Declared residency constraints fail closed. If every viable candidate exceeds a soft cost cap, the router reports the cheapest violator. The eval suite can gate decision latency.</p></article>
       <article class="plate bento-tile reveal"><span class="kicker mono">learning.py</span><h3>Quality you can train</h3><p><code>llmrouter train</code> fits one logistic head per model from your feedback JSONL and ships a frozen 17-weight checkpoint. Blend: <code>prior + λ·(b + w·x)</code>, <code>λ = n/(n+k)</code> &mdash; no data, old behavior.</p></article>
       <article class="plate bento-tile reveal"><span class="kicker mono">router.py</span><h3>Streaming that respects the first token</h3><p><code>astream()</code> fails over while nothing has reached the caller and finishes with real usage counters. After the first token it raises rather than duplicating text you already rendered.</p></article>
-      <article class="plate bento-tile reveal"><span class="kicker mono">store.py</span><h3>State that outlives the process</h3><p>Session pins, hit-rate EWMAs, circuit health and pair economics fit one atomic JSON snapshot with every timestamp rebased on restore. Python and Node read the same file.</p></article>
-      <article class="plate bento-tile reveal"><span class="kicker mono">serve.py</span><h3>A gateway surface, not a rewrite</h3><p>Running LiteLLM, Bifrost or your own proxy? <code>llmrouter serve</code> answers <code>POST /decide</code> (single or <code>{"requests": [...]}</code> batch) with the full decision in one wire format, reports fleet size on <code>/healthz</code>, and learns from the provider counters you report back.</p></article>
-      <article class="plate bento-tile reveal"><span class="kicker mono">local.py</span><h3>The laptop is a backend</h3><p><code>Router.with_ollama()</code> prices GPUs in honest dollars: <code>$/MTok = rent / (tps × 3600) × 10&#8316;</code>. An 8-second timeout and capacity shedding beat the cascade trap; saturated local traffic fails over to the API and drains back.</p></article>
+      <article class="plate bento-tile reveal"><span class="kicker mono">store.py</span><h3>State that outlives the process</h3><p>Session pins, hit-rate EWMAs, circuit health and pair economics fit one atomic JSON snapshot with every timestamp rebased on restore. Covered fixtures exercise the shared snapshot format.</p></article>
+      <article class="plate bento-tile reveal"><span class="kicker mono">serve.py</span><h3>A decision sidecar for gateways</h3><p>Running LiteLLM, Bifrost or your own proxy? <code>llmrouter serve</code> answers <code>POST /decide</code> (single or <code>{"requests": [...]}</code> batch) with its routing recommendation and reports fleet size on <code>/healthz</code>. The gateway owns execution, credentials, rate limits, retries, and billing.</p></article>
+      <article class="plate bento-tile reveal"><span class="kicker mono">local.py</span><h3>The laptop is a backend</h3><p><code>Router.with_ollama()</code> prices GPUs in honest dollars: <code>$/MTok = rent / (tps × 3600) × 10&#8316;</code>. Local and cloud candidates can be scored together, with timeout and failover support in the Python execution layer.</p></article>
       <article class="plate bento-tile reveal"><span class="kicker mono">classifiers.py</span><h3>Turn-1 inference you can afford</h3><p>When rules and fingerprints abstain, a small &ldquo;System&nbsp;1&rdquo; model answers once: adapters for Laya, Codiv-hosted Verdict, GLiClass, or any callable, chained in your order. Failure is always a clean abstention.</p></article>
     </div>
   </div>
@@ -410,7 +410,7 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
 <section class="section section-band" aria-label="Routing policies at a glance">
   <div class="container">
     <h2 class="sec-title">Routing policy is data</h2>
-    <p class="sec-lede">Six decisions most routers make by instinct. Here each one is a named, testable rule with the arithmetic it runs on &mdash; not a vibe.</p>
+    <p class="sec-lede">Six named, testable routing policies and the arithmetic behind them.</p>
     <div class="policy-grid">
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 6 3 3H7l3-3-1-6Z"/><path d="M12 13v7"/></svg></span><span class="pc-n mono">01</span></div>
@@ -422,7 +422,7 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="5" rx="2.5"/><rect x="3" y="14" width="10" height="5" rx="2.5"/></svg></span><span class="pc-n mono">02</span></div>
         <h3>Mixed TTL policy</h3>
-        <p>System and tools hold the long tier; append-only history holds the short one.</p>
+        <p>Where supported, system and tools can use a longer tier; history a shorter one.</p>
         <code class="pc-mono">gap + generation_time &gt; 300s</code>
         <span class="pc-v">1h / 5m <em>per breakpoint</em></span>
       </article>
@@ -436,16 +436,16 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4-5"/></svg></span><span class="pc-n mono">04</span></div>
         <h3>Budget pacing</h3>
-        <p>Projected session spend against the remaining budget, priced into every score.</p>
+        <p>Estimate spend against a caller-specified budget; enforce hard limits at the gateway.</p>
         <code class="pc-mono">argmin cost  s.t.  quality &ge; floor</code>
-        <span class="pc-v">fails loud <em>not degraded</em></span>
+        <span class="pc-v">soft cap <em>reported if exceeded</em></span>
       </article>
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6l7-3Z"/></svg></span><span class="pc-n mono">05</span></div>
         <h3>Residency, fail closed</h3>
-        <p>No compliant candidate means the request is refused, not quietly degraded.</p>
+        <p>If no candidate matches the declared residency tags, the router refuses to recommend one.</p>
         <code class="pc-mono">region &isin; allowed set</code>
-        <span class="pc-v">0 leaks <em>or it doesn't run</em></span>
+        <span class="pc-v">no route <em>when unmatched</em></span>
       </article>
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M6.5 7.5 11 16m6.5-8.5L13 16"/></svg></span><span class="pc-n mono">06</span></div>
@@ -462,7 +462,7 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
 <section id="cli" class="section">
   <div class="container">
     <h2 class="sec-title">The learning layer, on the command line</h2>
-    <p class="sec-lede">Five commands that form the loop &mdash; inspect, gate, tune, learn, serve &mdash; all on the pure decision layer, no keys, no network. Identical in both runtimes.</p>
+    <p class="sec-lede">Inspect, gate, tune and serve decisions in either runtime. Train quality checkpoints in Python, then load them in either engine.</p>
     <div class="cli-flow">
       <article class="plate cli-card reveal">
         <div class="cc-head"><span class="cc-ix mono">01</span><h3 class="mono">explain</h3><span class="cc-role">inspect</span></div>
@@ -472,7 +472,7 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
       </article>
       <article class="plate cli-card reveal">
         <div class="cc-head"><span class="cc-ix mono">02</span><h3 class="mono">eval <span class="ok">--ci</span></h3><span class="cc-role">gate</span></div>
-        <p>Run a JSONL case file and gate it: exit 1 when quality drops below the floor, cases become unroutable, expected models disagree, or decision p50 passes 10&nbsp;ms. The pre-merge gate.</p>
+        <p>Run a JSONL case file and gate it: exit 1 when estimated quality drops below the floor, cases become unroutable, expected models disagree, or decision p50 passes 10&nbsp;ms. See the CI fixture gate.</p>
         <div class="cc-cmd"><span class="dollar">$</span><code>llmrouter eval --data cases.jsonl --ci --quality-floor 0.75</code><button class="cc-copy" data-copy="llmrouter eval --data cases.jsonl --ci --quality-floor 0.75" aria-label="Copy eval command">copy</button></div>
         <p class="cc-out"><span class="arw">&rarr;</span> avg quality 0.86 · p50 0.4ms · 200 routed · <span class="mint">gate passed</span></p>
       </article>
@@ -484,33 +484,33 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
       </article>
       <article class="plate cli-card reveal">
         <div class="cc-head"><span class="cc-ix mono">04</span><h3 class="mono">train</h3><span class="cc-role">learn</span></div>
-        <p>Fit logistic quality heads from feedback JSONL (pointwise or pairwise) and write a frozen checkpoint both engines load identically.</p>
-        <div class="cc-cmd"><span class="dollar">$</span><code>llmrouter train --data feedback.jsonl --out quality.json</code><button class="cc-copy" data-copy="llmrouter train --data feedback.jsonl --out quality.json" aria-label="Copy train command">copy</button></div>
+        <p>Fit logistic quality heads from feedback JSONL (pointwise or pairwise) in Python and write a checkpoint both engines can load.</p>
+        <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter train --data feedback.jsonl --out quality.json</code><button class="cc-copy" data-copy="python -m llmrouter train --data feedback.jsonl --out quality.json" aria-label="Copy train command">copy</button></div>
         <p class="cc-out"><span class="arw">&rarr;</span> wrote 2 quality head(s) &rarr; quality.json · eval acc 1.00</p>
       </article>
       <article class="plate cli-card reveal">
         <div class="cc-head"><span class="cc-ix mono">05</span><h3 class="mono">serve</h3><span class="cc-role">expose</span></div>
-        <p>The decision as an HTTP sidecar for LiteLLM, Bifrost or your own proxy; same wire format in both runtimes.</p>
+        <p>The decision as an HTTP sidecar for LiteLLM, Bifrost or your own proxy; shared decision wire format, not request execution.</p>
         <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter serve --port 8787</code><button class="cc-copy" data-copy="python -m llmrouter serve --port 8787" aria-label="Copy serve command">copy</button></div>
         <p class="cc-out"><span class="arw">&rarr;</span> decide-sidecar on http://127.0.0.1:8787 · POST /decide · batch</p>
       </article>
     </div>
-    <p class="cli-foot mono">both runtimes &middot; <span class="sky">python -m llmrouter …</span> and <span class="sky">npx llmrouter …</span> produce the same decision</p>
+    <p class="cli-foot mono">illustrative outputs &middot; train in <span class="sky">python -m llmrouter …</span>; evaluate decisions in both runtimes</p>
   </div>
 </section>
 
 <!-- ============ PACKAGES: parity + honesty ============ -->
 <section id="packages" class="section section-band">
   <div class="container">
-    <h2 class="sec-title">Same numbers, in either runtime</h2>
-    <p class="sec-lede">The paired test suites and a cross-runtime parity harness assert identical decisions, checkpoints and state formats &mdash; 252 Python tests, 42 Node tests, 14/14 parity.</p>
+    <h2 class="sec-title">Shared routing, checked by fixtures</h2>
+    <p class="sec-lede">Paired suites and a cross-runtime parity harness check covered decisions, checkpoints and state fixtures, not universal behavior or real-provider performance.</p>
     <div class="plate table-wrap">
       <table>
         <thead><tr><th scope="col">Capability</th><th scope="col">Python &middot; pip</th><th scope="col">Node.js &middot; npm</th></tr></thead>
         <tbody>
           <tr><td>Install</td><td><code>pip install llmrouter[http]</code></td><td><code>npm install llmrouter</code></td></tr>
           <tr><td>Decision engine (scoring, TTL, stickiness, Rule F, budget)</td><td>yes</td><td>yes</td></tr>
-          <tr><td>CLI (explain / eval / calibrate / train / serve / version)</td><td><code>python -m llmrouter</code></td><td><code>npx llmrouter</code></td></tr>
+          <tr><td>CLI (explain / eval / calibrate / serve / version)</td><td><code>python -m llmrouter</code></td><td><code>npx llmrouter</code></td></tr>
           <tr><td>Learned quality heads (train offline, infer in both)</td><td>train + infer</td><td>infer (same checkpoint)</td></tr>
           <tr><td>Durable state (<code>llmrouter-state-v1</code> snapshots)</td><td>yes</td><td>yes (same format)</td></tr>
           <tr><td>HTTP decide-sidecar (<code>POST /decide</code>, batch, <code>/healthz</code>)</td><td>yes</td><td>yes (same wire format)</td></tr>
@@ -524,7 +524,7 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
     </div>
     <aside class="plate honest">
       <h3 class="mono info">Honest expectations</h3>
-      <p>Budget <strong>30&ndash;40% cost reduction at &le;2% quality loss</strong>. Numbers like 85% come from easy benchmarks and input-only cost accounting. The arithmetic that actually decides: if your strong/weak price gap is under about 3&times;, routing cannot pay for itself. Ship the <code>eval --ci</code> gate and measure your own traffic.</p>
+      <p>A research target is <strong>30&ndash;40% lower cost with at most 2% quality loss</strong>, not a measured llmrouter result or guarantee. Fixture tests and estimated costs are not provider invoices or independent quality scores. Use <code>eval --ci</code>, then measure end-to-end cost, quality and latency against your own baseline before rollout.</p>
     </aside>
   </div>
 </section>
@@ -535,7 +535,7 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
     <div class="plate cta reveal">
       <div>
         <h2 class="cta-title">Stop paying frontier prices for classification.</h2>
-        <p>Route each request to the cheapest model that clears your quality bar &mdash; and keep the prompt cache warm while you do it.</p>
+        <p>Score eligible model/backend pairs on estimated quality, cost, latency and cache affinity, then let your gateway execute the selected route.</p>
       </div>
       <div class="cta-actions">
         <button class="chip-copy mono light" data-copy='pip install "llmrouter[http]"'><span class="dollar">$</span> pip install "llmrouter[http]" <span class="chip-act">copy</span></button>
