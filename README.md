@@ -172,4 +172,16 @@ reports the two independently versioned artifacts and source commit, installs
 with no registry credentials, and exercises the actual CLIs and authenticated
 local v2 receipt flow. It does not create a tag or publish to a registry.
 
-Apache-2.0.
+## Open source: contribute and shape the roadmap
+
+We welcome contributions to the independent routing core and optional integrations.
+Start with [good first issues](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
+Read the [contributing guide](CONTRIBUTING.md), [community code of conduct](CODE_OF_CONDUCT.md),
+and [security reporting policy](SECURITY.md).
+
+The [roadmap](ROADMAP.md) follows three modular stages: independent **router**,
+optional **gateway** layer through reuse and integrations, and optional **AI/API
+management** control plane. Later stages are open design proposals, not shipped
+capabilities or promised release dates.
+
+Licensed under [Apache 2.0](LICENSE).
