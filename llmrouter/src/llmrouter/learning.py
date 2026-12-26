@@ -367,11 +367,17 @@ def parse_feedback_line(obj: Mapping[str, Any], *,
     if not model:
         raise ValueError("feedback row needs 'model' or (model_a/model_b/winner)")
     raw_outcome = obj.get("outcome", 1)
-    if portable and isinstance(raw_outcome, float) and not math.isfinite(raw_outcome):
+    if portable and isinstance(raw_outcome, (int, float)):
         # The JSON parser accepts nonstandard NaN/Infinity and can overflow
-        # valid numeric literals (e.g. 1e309). Reject before legacy clamping
-        # erases the evidence and creates a fabricated training label.
-        raise ValueError("portable feedback outcome must be finite")
+        # valid numeric literals (e.g. 1e309). An arbitrary-size JSON integer
+        # can also overflow on conversion to the trainer's binary64 value.
+        # Reject all these before legacy clamping or conversion.
+        try:
+            finite = math.isfinite(raw_outcome)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ValueError("portable feedback outcome must be finite")
     return [FeedbackSample(x, str(model), _outcome(raw_outcome), checkpoint_format)]
 
 

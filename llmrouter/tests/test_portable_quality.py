@@ -121,7 +121,10 @@ def test_portable_checkpoint_rejects_bad_shrinkage():
         QualityModel.from_dict(bad)
 
 
-@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e309", "-1e309"])
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e309", "-1e309",
+                                     str(10**400), str(-(10**400))],
+                         ids=["nan", "positive-inf", "negative-inf", "positive-exp-overflow",
+                              "negative-exp-overflow", "positive-int-overflow", "negative-int-overflow"])
 def test_portable_cli_rejects_nonfinite_raw_labels(tmp_path, capsys, literal):
     dataset = tmp_path / "feedback.jsonl"
     output = tmp_path / "trained.json"
@@ -161,5 +164,14 @@ def test_portable_retains_finite_and_alias_label_semantics(value, expected):
 def test_legacy_nonfinite_label_semantics_remain_unchanged(value, legacy):
     row = {"text": "ok", "model": "a", "outcome": value}
     assert parse_feedback_line(row)[0].outcome == legacy
+    with pytest.raises(ValueError, match="portable feedback outcome must be finite"):
+        parse_feedback_line(row, checkpoint_format=PORTABLE_CHECKPOINT_FORMAT)
+
+
+@pytest.mark.parametrize("value", [10**400, -(10**400)], ids=["positive", "negative"])
+def test_portable_integer_overflow_does_not_change_legacy(value):
+    row = {"text": "ok", "model": "a", "outcome": value}
+    with pytest.raises(OverflowError):
+        parse_feedback_line(row)
     with pytest.raises(ValueError, match="portable feedback outcome must be finite"):
         parse_feedback_line(row, checkpoint_format=PORTABLE_CHECKPOINT_FORMAT)
