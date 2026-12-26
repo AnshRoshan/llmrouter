@@ -1,175 +1,120 @@
-/* llmrouter docs site — tabs, copy, stage viewer, code segments, strip, reveal */
+/* Static docs interactions. The live playground has its own ES module. */
 (() => {
   "use strict";
-
-  /* ------------------------- install tabs -------------------------- */
-  const tabs = [...document.querySelectorAll(".tabs .tab")];
-  tabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      tabs.forEach((t) => {
-        const on = t === tab;
-        t.setAttribute("aria-selected", String(on));
-        const panel = document.getElementById(t.getAttribute("aria-controls"));
-        if (panel) panel.hidden = !on;
+  function tabs(selector, activate) {
+    const controls = [...document.querySelectorAll(selector)];
+    const select = (at, focus = false) => {
+      controls.forEach((button, i) => {
+        button.tabIndex = i === at ? 0 : -1;
+        button.setAttribute("aria-selected", String(i === at));
+        button.classList.toggle("active", i === at);
+      });
+      activate(controls[at], at);
+      if (focus) controls[at].focus();
+    };
+    controls.forEach((button, i) => {
+      button.addEventListener("click", () => select(i));
+      button.addEventListener("keydown", (event) => {
+        const destinations = {ArrowRight: (i + 1) % controls.length,
+          ArrowLeft: (i + controls.length - 1) % controls.length, Home: 0, End: controls.length - 1};
+        if (event.key in destinations) {
+          event.preventDefault();
+          select(destinations[event.key], true);
+        }
       });
     });
-  });
+    if (controls.length) select(0);
+    return select;
+  }
 
-  /* ------------------------------ copy ------------------------------ */
-  const flash = (btn, label) => {
-    const el = btn.querySelector(".chip-act") || btn;
-    const prev = el.textContent;
-    el.textContent = label;
-    btn.classList.add("done");
-    setTimeout(() => { el.textContent = prev; btn.classList.remove("done"); }, 1500);
-  };
-  document.querySelectorAll("[data-copy]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        await navigator.clipboard.writeText(btn.dataset.copy);
-        flash(btn, "copied");
-      } catch {
-        flash(btn, "ctrl+c");
-      }
+  tabs(".tabs .tab", (current) => {
+    document.querySelectorAll(".install-command").forEach((panel) => {
+      panel.hidden = panel.id !== current.getAttribute("aria-controls");
     });
   });
 
-  /* -------------------------- stage viewer -------------------------- */
-  const STAGES = [
-    {
-      title: "Classify",
-      desc: "Structural rules and a prompt fingerprint pick the workload class for free — no model call, no network. Only when both abstain does the classifier hook run, once, on turn one, amortized over the whole session; adapters for Laya, Verdict, GLiClass or any callable ship for that slot.",
-      facts: ["Path A declared intent", "Fingerprint learns per application", "Clean abstention on failure"],
-    },
-    {
-      title: "Score",
-      desc: "Every (model, backend) pair is scored on estimated quality, cost, latency, switch cost and cache affinity. Residency, context window and tool support restrict candidates; a soft budget cap may be exceeded and reported. Local GPUs are priced in honest $/MTok from the GPU's hourly rent.",
-      facts: ["Pairs, not models", "Learned quality heads optional", "Cold rescore on cache-key drift"],
-    },
-    {
-      title: "Decide",
-      desc: "Sessions are sticky by default — rendezvous hashing survives backend changes. A migration must pay back the cache it destroys within the remaining requests (including the migration); if it cannot, the session stays put and a stranded counter increments where the operator can see it.",
-      facts: ["R* amortization test", "No-oscillation lock", "Mixed TTL per breakpoint"],
-    },
-    {
-      title: "Execute and learn",
-      desc: "Python executes with retries and cross-model failover that never breaks the first streamed token. Observed usage counters update the session's hit-rate estimate when available, feedback JSONL can train quality heads, and the eval --ci fixture gate checks regressions.",
-      facts: ["Streaming-safe failover", "Usage-counter learning", "Fixture-based CI gate"],
-    },
+  document.querySelectorAll("[data-copy]").forEach((button) => {
+    const label = button.textContent;
+    let reset;
+    button.addEventListener("click", async () => {
+      clearTimeout(reset);
+      try {
+        await navigator.clipboard.writeText(button.dataset.copy);
+        button.textContent = "copied";
+      } catch {
+        button.textContent = "select text";
+      }
+      reset = setTimeout(() => { button.textContent = label; }, 1500);
+    });
+  });
+
+  const stages = [
+    ["Classify", "Use a declared workload or infer it from request structure and prompt fingerprints. An optional configured classifier can handle abstentions.", ["Declared intent", "Local signals", "Optional classifier"]],
+    ["Score", "Rank eligible model and backend pairs using estimated quality, cost, latency, migration cost and cache affinity. The gateway still enforces which deployments are allowed.", ["Eligible pairs", "Quality floor", "Cache economics"]],
+    ["Decide", "Weigh the cost of moving a session against its expected remaining turns. Return a recommendation and cache tiers where the provider supports them.", ["Migration payback", "Session affinity", "Segment TTLs"]],
+    ["Observe", "The gateway executes the request. In supported modes, a trusted host can report what actually served, so measured usage informs subsequent routing. A recommendation alone is not a delivery receipt.", ["Actual served pair", "Gateway telemetry", "Independent quality labels"]],
   ];
   let stage = 0;
-  const plate = document.getElementById("stage-plate");
-  const pills = [...document.querySelectorAll(".pill-dot")];
-  const showStage = (i) => {
-    stage = (i + STAGES.length) % STAGES.length;
-    const s = STAGES[stage];
-    document.getElementById("stage-count").textContent =
-      String(stage + 1).padStart(2, "0") + " / 04";
-    document.getElementById("stage-title").textContent = s.title;
-    document.getElementById("stage-desc").textContent = s.desc;
-    document.getElementById("stage-facts").innerHTML =
-      s.facts.map((f) => `<li>${f}</li>`).join("");
-    pills.forEach((p, j) => {
-      p.classList.toggle("active", j === stage);
-      p.setAttribute("aria-selected", String(j === stage));
-    });
-    if (plate) {
-      plate.classList.remove("stage-fade");
-      void plate.offsetWidth; // restart the entrance
-      plate.classList.add("stage-fade");
-    }
-  };
-  pills.forEach((p) =>
-    p.addEventListener("click", () => showStage(Number(p.dataset.stage))));
-  const prev = document.getElementById("stage-prev");
-  const next = document.getElementById("stage-next");
-  if (prev) prev.addEventListener("click", () => showStage(stage - 1));
-  if (next) next.addEventListener("click", () => showStage(stage + 1));
-  if (plate) showStage(0);
+  const selectStage = tabs(".pill-dot", (button, i) => {
+    stage = i;
+    const [title, description, facts] = stages[i];
+    const get = (id) => document.getElementById(id);
+    get("stage-plate").setAttribute("aria-labelledby", button.id);
+    get("stage-count").textContent = `0${i + 1} / 04`;
+    get("stage-title").textContent = title;
+    get("stage-desc").textContent = description;
+    get("stage-facts").replaceChildren(...facts.map((text) => {
+      const li = document.createElement("li"); li.textContent = text; return li;
+    }));
+  });
+  document.getElementById("stage-prev").addEventListener("click", () => selectStage((stage + 3) % 4));
+  document.getElementById("stage-next").addEventListener("click", () => selectStage((stage + 1) % 4));
 
-  /* ------------------------- quickstart code ------------------------ */
-  const PY = `import asyncio
-from llmrouter import Message, Router
+  const examples = {
+    py: `from llmrouter import BackendSpec, Message, Router, RoutingRequest
 
-router = Router.with_defaults(
-    anthropic_key="sk-...", openai_key="sk-...",
-    sidekick_model="gpt-mini-class",
-)
-
-async def main():
-    out = await router.acomplete(
-        [Message("system", "You are a support bot."),
-         Message("user", "hi")],
-        session_id="user-42",   # keeps the prompt cache warm
-        workload="chat",
-    )
-    print(out.text)
-    print(router.explain())     # every decision is auditable
-
-asyncio.run(main())`;
-
-  const TS = `import {
+# Example fleet; decide() does not contact a provider.
+router = Router.with_defaults(extra_backends=[
+    BackendSpec("example", models=("gpt-mini-class",)),
+])
+request = RoutingRequest(messages=(Message("user", "Hello"),))
+decision = router.decide(request)
+print(decision.model_id, decision.backend_id)`,
+    ts: `// In npm/llmrouter after npm run build.
+import {
   Message, RoutingRequest, WorkloadClass, buildEngine,
-} from "llmrouter";
+} from "./dist/index.js";
 
-// Decision-only defaults: no provider credentials or calls.
 const engine = buildEngine();
 const request = new RoutingRequest(
-  [new Message("user", "refactor this function")],
-  WorkloadClass.Code,
-  "session-42",              // opaque session id
+  [new Message("user", "Hello")], WorkloadClass.Chat,
 );
 const decision = engine.decide(request);
-engine.recordDecision(request, decision);
-console.log(decision.explain());`;
-
-  const SH = `# the decide-sidecar (choose one runtime)
+console.log(decision.modelId, decision.backendId);`,
+    sh: `# Terminal 1: run one local source-built sidecar
 python -m llmrouter serve --port 8787
-npx llmrouter serve --port 8787
 
-curl -s localhost:8787/decide \\
+# Terminal 2: ask for a recommendation, not execution
+curl -s http://127.0.0.1:8787/decide \\
   -H 'content-type: application/json' \\
-  -d '{"messages":[{"role":"user",
-       "content":"extract fields"}],
-       "workload":"batch","session_id":"t-9"}'
-
-# Illustrative response keys (values depend on request/state):
-# model_id, backend_id, ttl_by_segment, candidates, reasons
-# Your gateway executes the recommended route.`;
-
-  const CODES = { py: PY, ts: TS, sh: SH };
-  const codeEl = document.getElementById("qs-code");
-  document.querySelectorAll(".seg-b").forEach((b) => {
-    b.addEventListener("click", () => {
-      document.querySelectorAll(".seg-b").forEach((x) => {
-        x.classList.toggle("active", x === b);
-        x.setAttribute("aria-selected", String(x === b));
-      });
-      if (codeEl) codeEl.textContent = CODES[b.dataset.code] ?? "";
-    });
+  -d '{"messages":[{"role":"user","content":"Hello"}],"workload":"chat"}'`,
+  };
+  tabs(".seg-b", (button) => {
+    const panel = document.getElementById("qs-code");
+    panel.textContent = examples[button.dataset.code];
+    panel.setAttribute("aria-labelledby", button.id);
   });
-  if (codeEl) codeEl.textContent = PY;
 
-  /* --------------------------- reveal on scroll --------------------- */
-  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const items = [...document.querySelectorAll(".reveal")];
-  if (reduce || !("IntersectionObserver" in window)) {
-    items.forEach((el) => el.classList.add("in"));
-  } else {
-    const io = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((e) => {
-          if (e.isIntersecting) {
-            e.target.classList.add("in");
-            io.unobserve(e.target);
-          }
-        });
-      },
-      { rootMargin: "0px 0px -8% 0px", threshold: 0.08 },
-    );
-    items.forEach((el, i) => {
-      el.style.transitionDelay = `${(i % 3) * 70}ms`;
-      io.observe(el);
-    });
+  const menu = document.querySelector(".mobile-menu");
+  menu.addEventListener("click", (event) => { if (event.target.closest("a")) menu.open = false; });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && menu.open) { menu.open = false; menu.querySelector("summary").focus(); }
+  });
+  document.addEventListener("click", (event) => { if (!menu.contains(event.target)) menu.open = false; });
+  function revealAnchor() {
+    const section = document.getElementById(location.hash.slice(1));
+    if (section?.matches("details.ref-item")) section.open = true;
   }
+  window.addEventListener("hashchange", revealAnchor);
+  revealAnchor();
 })();
