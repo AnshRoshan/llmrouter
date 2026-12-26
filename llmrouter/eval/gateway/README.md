@@ -217,6 +217,102 @@ scores for the first two turns, and deliberately missing usage/cost/quality
 on the third. It exists to make incomplete-data behavior reproducible; none
 of its apparent savings, latency deltas or quality scores is market evidence.
 
+## Worked example: an offline evaluation walkthrough
+
+The committed `example.synthetic.jsonl` is an invented fixture for the
+reporting contract, not an export from a live gateway. Every row declares
+`evidence: synthetic`; its costs and usage declare `source: fixture`. Use
+Python 3.10+ from the repository root, with no packages or provider keys:
+
+```sh
+python -B llmrouter/eval/gateway/report.py llmrouter/eval/gateway/example.synthetic.jsonl
+python -B -m unittest discover -s llmrouter/eval/gateway -p 'test_*.py' -v
+```
+
+Find the one group with `experiment_id: fixture-only`,
+`gateway: example-gateway`. Each arm has three cases (`turn-01` through
+`turn-03`). `paired_comparison.matched_cases` is 3, with zero arm-only
+cases. A matched case means both arms observed the same case ID; it does
+not mean both arms recorded every metric.
+
+Start with outcomes and coverage, before inspecting apparent savings:
+
+| Report value (synthetic fixture) | Native baseline | Sidecar |
+|---|---:|---:|
+| Successful logical requests | 2 of 3 | 2 of 3 |
+| Judgments for `fixture-task-pass-v1` | 2 of 3 | 2 of 3 |
+| Mean known fixture quality | 1.0 | 1.0 |
+| Requests with observed cost | 3 of 3 | 2 of 3 |
+| Successful-request latency p50 / p95 (ms) | 575 / 600 | 690 / 900 |
+| Successful-request TTFT p50 / p95 (ms) | 115 / 120 | 159 / 220 |
+| Response cache hits | 0 of 3 | 0 of 3 |
+| Prefix cache read hits (known rows) | 1 of 2 | 0 of 2 |
+
+The third case is cancelled in the native arm and fails in the sidecar arm.
+Its absent quality label is not an automatic zero or a success. The two
+paired quality judgments agree, but the fixture cannot establish
+end-to-end task success or a quality floor over the full cohort. For a real
+comparison, define a task-level success rubric and minimum acceptable quality
+before scoring (for example a predeclared pass-rate floor), use the same
+external evaluator/version for both arms and report missing outcomes.
+Do not treat an observed response or HTTP success as task correctness.
+
+Next, inspect `paired_comparison.cost_by_same_source.fixture`:
+
+- `paired_costs: 2`: turn 1 is $0.010 native vs $0.004 sidecar; turn 2 is
+  $0.005 native vs $0.009 sidecar.
+- `sidecar_minus_native_usd: -0.002` and
+  `paired_subset_savings_pct` about 13.33% describe those two priced pairs
+  only. `full_cohort_comparable: false` because turn 3 has no sidecar cost.
+- In each arm's `cost.by_source.fixture`, the native total is $0.015
+  (including an explicit zero for the cancellation) and
+  `usd_per_successful_request` is $0.0075. The sidecar observed subtotal is
+  $0.013, but `usd_per_successful_request` is `null`, not $0.0065: the
+  cost of the failed request is unknown.
+
+For cost per successful **task** (different from the request metric above),
+join complete task outcomes and logical-request costs externally. Sum all
+attributable costs across the evaluated cohort, including failed attempts,
+retries, fallbacks and billed classifier work, and divide by the number of
+externally verified successful tasks. Report coverage and withhold that ratio
+when costs or task outcomes are incomplete; omitting failed spend biases the
+cost comparison. The report does not implement task/session aggregation.
+
+Interpret latency and caching with the same care. Turn 1 is faster with the
+sidecar (480 vs 600 ms total), but turn 2 is slower after a fallback;
+the successful-request p95 is worse in the sidecar fixture. The paired
+latency delta includes all three matched cases; its p95 is +350 ms. The
+sidecar's p50 successful decision latency is 7.5 ms and is already within
+the logical-request time boundary. Native decision latency is not recorded,
+so its paired delta is unknown. Don't add decision time a second time.
+Timing does not imply throughput without a measured concurrency/load window.
+Prefix cache reads are distinct from response cache hits: native known
+read-token share is 8,000 / 12,000 (66.67%), while the sidecar share is zero
+on its known rows. Both have one missing usage row, and the sidecar
+explicit-cache hit token rate is unknown because no miss counts are
+recorded. A cache write is not a recorded cache miss.
+
+These synthetic rows demonstrate report mechanics and incomplete-data
+handling, not actual latency, quality or economic savings. For an actual
+comparison, pair the same replay cases against both the native default
+policy and the strongest applicable tuned native policy in separate
+experiments (same fleet, pricing snapshot, timing boundary and quality
+rubric as the corresponding sidecar arm). Record provenance, isolate cache
+namespaces between arms and measure real observed costs. See the checklist
+below for the full comparison design.
+
+To rerun the separate engine-contract regression gates against their
+existing committed baselines without installing an editable package, use
+a POSIX shell from the repository root:
+
+```sh
+(cd llmrouter && PYTHONPATH=src python -B -m llmrouter eval --data eval/v0/cases.jsonl --ci --json --baseline eval/v0/baseline.json)
+(cd llmrouter && PYTHONPATH=src python -B -m llmrouter eval --data eval/v0/cases-learned.jsonl --quality-model eval/v0/quality-checkpoint.json --ci --json --baseline eval/v0/baseline-learned.json)
+```
+
+Those commands check deterministic routing behavior; they do not call
+providers or measure generated-answer quality. Neither rewrites a baseline.
+
 ## Gateway integration seams and source mapping
 
 These are candidates for future adapters, **not** supported/shipped code.
