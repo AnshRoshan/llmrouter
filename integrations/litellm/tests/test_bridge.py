@@ -138,6 +138,7 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         requests = []
         C = Route(A.model_id, "azure", "azure/gpt-mini")
         chosen = [C.pair]
+        proof = [{"X-LLMRouter-Capabilities": "allowed_pairs_v1"}]
         async def decide(request):
             requests.append((request.method, request.url.path))
             self.assertEqual(request.headers.get("authorization"), "Bearer test-token")
@@ -148,7 +149,8 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(data["constraints"]["allowed_pairs"], [
                 {"model_id": C.model_id, "backend_id": C.backend_id},
             ])
-            return response({"model_id": chosen[0][0], "backend_id": chosen[0][1]})
+            return response({"model_id": chosen[0][0], "backend_id": chosen[0][1]},
+                            headers=proof[0])
         original = SidecarClient("http://127.0.0.1:8787/decide", "test-token",
                                  transport=httpx.MockTransport(decide))
         verified = await original.with_exact_pairs()
@@ -163,12 +165,21 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
         )
         scope = AuthorizationScope("tenant", frozenset([C.pair]))
         self.assertEqual(await self.call(bridge, scope), C.deployment_model)
-        # Downgraded/misbehaving endpoint must not bypass local pair check.
+        # Misbehaving endpoint claiming capability must not bypass pair check.
         chosen[0] = A.pair
         with self.assertRaises(RoutingDenied):
             await self.call(bridge, scope)
+        # A heterogeneous sidecar fleet can answer /healthz on one replica
+        # and /decide on another. Reject even an otherwise eligible decision
+        # if the actual response has no exact capability token.
+        chosen[0] = C.pair
+        for headers in ({}, {"X-LLMRouter-Capabilities": "allowed_pairs_v10"}):
+            proof[0] = headers
+            with self.assertRaises(RoutingUnavailable):
+                await self.call(bridge, scope)
         self.assertEqual(requests, [
             ("GET", "/healthz"), ("POST", "/decide"), ("POST", "/decide"),
+            ("POST", "/decide"), ("POST", "/decide"),
         ])
         self.assertEqual(bridge._router.invocations, [C.deployment_model])
 
@@ -196,6 +207,12 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
             self.bridge(model_list=[VIRTUAL_MODELS[0], VIRTUAL_MODELS[0]])
         with self.assertRaises(ValueError):
             self.bridge(routes=[A, Route(A.model_id, "other", A.deployment_model)])
+        with self.assertRaises(ValueError):
+            self.bridge(routes=[A, Route(A.model_id, "other", "openai/GPT-4O-MINI")])
+        with self.assertRaises(ValueError):
+            Route(A.model_id, A.backend_id, "gpt-4o-mini")
+        with self.assertRaises(ValueError):
+            self.bridge(virtual_model="openai/gpt-4o-mini")
         with self.assertRaises(ValueError):
             self.bridge(namespace_key=b"tiny")
         with self.assertRaises(ValueError):
@@ -322,6 +339,7 @@ class SidecarTest(unittest.IsolatedAsyncioTestCase):
         for url in ("http://example.invalid/decide", "http://localhost/decide",
                     "https://example.invalid/decide",
                     "http://127.0.0.1:8787/decide?token=secret",
+                    "http://127.0.0.1:8787/decide#",
                     "http://user:password@127.0.0.1/decide",
                     "http://127.0.0.1/admin", "ftp://127.0.0.1/decide"):
             with self.subTest(url=url):

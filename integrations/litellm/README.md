@@ -26,8 +26,8 @@ python -B -m unittest discover -s integrations/litellm/tests -v
 The bridge checks for the explicitly tested LiteLLM release, **1.115.1**.
 Do not deploy an untested version of this routing/filter contract. Review
 LiteLLM's current security advisories and release integrity, and re-run the
-real SDK smoke tests before upgrading. Testing uses synthetic inputs, mocked sidecar responses, one actual
-loopback HTTP sidecar, and LiteLLM's mocked providers, not paid model calls.
+real SDK smoke tests before upgrading. Testing uses synthetic inputs, mocked
+sidecar responses, one actual loopback HTTP sidecar, and LiteLLM's mocked providers, not paid model calls.
 The dedicated integration workflow runs these tests on relevant pull requests
 and main-branch pushes with a read-only token and no provider credentials.
 
@@ -47,7 +47,10 @@ from rotating credentials or a mutable endpoint, so native deployment identity
 and associated health/accounting keys can remain stable through credential
 rotation. This plugin narrows provider/model strings (the documented LiteLLM
 hook), not arbitrary deployment IDs: keep exactly one configured deployment
-per such string and rebuild the bridge when changing the fleet. No wildcard,
+per explicit provider/model string (case-ambiguous aliases are rejected) and
+rebuild the bridge when changing the fleet. A changed physical deployment needs
+a new deployment ID; preserve the ID only when rotating credentials for the
+same deployment. The virtual group must be a bare name. No wildcard,
 auto-router, or arbitrary request-supplied destination is allowed.
 
 The bundled sidecar uses representative model classes, not live provider model
@@ -181,11 +184,13 @@ This makes a bounded, authenticated GET to the same origin's `/healthz`. If the
 sidecar does not advertise the capability, negotiation fails and the original
 client is unchanged. The negotiated client sends non-empty
 `constraints.allowed_pairs` alongside the legacy model list on each decision.
-Re-negotiate whenever the sidecar deployment changes; this avoids claiming
-that older versions implement an unknown field. Exact-pair capability is
-only a routing optimization: the adapter always independently validates the
-selected pair, including after a downgrade, so no authorization depends on
-the sidecar's claims.
+Each successful decision response must also include the exact
+`allowed_pairs_v1` token in its `X-LLMRouter-Capabilities` header: a health
+check may have reached a different replica of a mixed-version fleet. Missing
+proof denies the request, not an implicit downgrade. Re-negotiate whenever
+the sidecar deployment changes. Exact-pair capability is only a routing
+optimization: the adapter always independently validates the selected pair,
+even when proof is present, so no authorization depends on the sidecar's claims.
 
 ## Integration boundaries and follow-ups
 

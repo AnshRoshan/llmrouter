@@ -59,6 +59,9 @@ class Route:
         if not all(_identifier(x) for x in (self.model_id, self.backend_id,
                                             self.deployment_model)):
             raise ValueError("route identifiers must be explicit nonempty names")
+        provider, sep, model = self.deployment_model.partition("/")
+        if not sep or not provider or not model or provider != provider.lower():
+            raise ValueError("route must use an explicit provider/model name")
 
     @property
     def pair(self) -> Pair:
@@ -120,7 +123,7 @@ class SidecarClient:
             raise ValueError("invalid sidecar endpoint") from None
         if (url.scheme not in ("http", "https") or not host
                 or url.username is not None or url.password is not None
-                or url.query or url.fragment or url.path != "/decide"
+                or "?" in self.endpoint or "#" in self.endpoint or url.path != "/decide"
                 or port == 0 or any(c.isspace() or ord(c) < 32 for c in self.endpoint)):
             raise ValueError("sidecar endpoint must be an absolute /decide URL")
         # No plaintext prompt transport to non-loopback hosts. Use literal
@@ -159,9 +162,10 @@ class SidecarClient:
         """Explicitly negotiate exact eligible pairs before enabling them.
 
         The trusted endpoint must advertise the versioned capability. This
-        check is an optimization contract, not a source of authorization; every
-        returned pair is still checked locally even if the sidecar is later
-        downgraded. Re-negotiate on deployment changes.
+        check is an optimization contract, not a source of authorization.
+        Every decision must also advertise the capability on its own response
+        and the selected pair is checked locally. Re-negotiate on deployment
+        changes.
         """
         health_url = self.endpoint.removesuffix("/decide") + "/healthz"
         result = await self._request_json("GET", health_url)
@@ -202,6 +206,16 @@ class SidecarClient:
                     response.headers.get("Content-Encoding", "identity").lower()
                     != "identity"):
                     raise RoutingUnavailable("sidecar unavailable")
+                if self._exact_pairs_verified and method == "POST":
+                    capabilities = {
+                        token.strip() for token in response.headers.get(
+                            "X-LLMRouter-Capabilities", "",
+                        ).split(",")
+                    }
+                    if "allowed_pairs_v1" not in capabilities:
+                        # /healthz and /decide can reach different replicas.
+                        # Never assume an older replica applied unknown fields.
+                        raise RoutingUnavailable("decision lacks exact-pair capability proof")
                 raw = bytearray()
                 async for chunk in response.aiter_raw(chunk_size=16384):
                     if len(raw) + len(chunk) > MAX_DECISION_BYTES:
@@ -338,12 +352,12 @@ class LiteLLMBridge:
         model_list: Sequence[Mapping[str, Any]], sidecar: SidecarClient,
         namespace_key: bytes, provider_budget_config: Mapping[str, Any] | None = None,
     ):
-        if not _identifier(virtual_model):
-            raise ValueError("virtual model must be an explicit model group")
+        if not _identifier(virtual_model) or "/" in virtual_model:
+            raise ValueError("virtual model must be a bare explicit model group")
         routes = tuple(routes)
         if (not routes or not all(isinstance(r, Route) for r in routes)
                 or len({r.pair for r in routes}) != len(routes)
-                or len({r.deployment_model for r in routes}) != len(routes)):
+                or len({r.deployment_model.casefold() for r in routes}) != len(routes)):
             raise ValueError("each configured pair must map to a unique provider model")
         if not isinstance(namespace_key, bytes) or len(namespace_key) < 32:
             raise ValueError("namespace_key must contain at least 32 random bytes")
@@ -370,9 +384,9 @@ class LiteLLMBridge:
             if not isinstance(info, Mapping):
                 raise ValueError("invalid deployment model_info")
             deployment_id = info.get("id")
-            if not _identifier(deployment_id) or deployment_id in deployment_ids:
+            if not _identifier(deployment_id) or deployment_id.casefold() in deployment_ids:
                 raise ValueError("each deployment requires a unique explicit model_info.id")
-            deployment_ids.add(deployment_id)
+            deployment_ids.add(deployment_id.casefold())
             configured.append(params["model"])
         if (len(configured) != len(set(configured))
                 or set(configured) != {r.deployment_model for r in routes}):
