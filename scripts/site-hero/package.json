@@ -1,0 +1,8 @@
+{
+  "name": "llmrouter-site-hero",
+  "private": true,
+  "description": "Optional build tools for the website illustration; not dependencies of LLM Router.",
+  "type": "module",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": { "esbuild": "0.25.12", "three": "0.180.0" }
+}

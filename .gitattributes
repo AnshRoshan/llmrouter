@@ -2,3 +2,6 @@
 # trailing spaces on wrapped generated constructor parameter lists.
 website/assets/engine/*.js linguist-generated=true whitespace=-blank-at-eol
 website/assets/llmrouter-demo.js linguist-generated=true
+
+# Built from scripts/site-hero/hero.js with its pinned dependencies.
+website/assets/hero/hero-bundle.js linguist-generated=true whitespace=-blank-at-eol
