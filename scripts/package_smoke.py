@@ -14,7 +14,7 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 TOKEN = "offline-package-smoke-token"
 
@@ -22,13 +22,36 @@ TOKEN = "offline-package-smoke-token"
 def request(base: str, path: str, body: dict | None = None) -> dict:
     data = None if body is None else json.dumps(body).encode()
     headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
-    with urlopen(Request(base + path, data=data, headers=headers), timeout=3) as resp:
+    # The sidecar is deliberately loopback-only; do not inherit an HTTP proxy.
+    with build_opener(ProxyHandler({})).open(Request(base + path, data=data, headers=headers), timeout=3) as resp:
         return json.load(resp)
+
+
+def exercise_eval(command: list[str], name: str, root: Path, env: dict[str, str]) -> None:
+    # Run the installed offline CLI, including the real stdin parser and its
+    # diagnostics (an import-only smoke would not exercise the command entry).
+    args = command + ["eval", "--data", "-", "--json"]
+    valid = json.dumps({"text": "offline artifact fixture", "workload": "chat"}) + "\n"
+    result = subprocess.run(args, input=valid, capture_output=True, encoding="utf-8",
+                            cwd=root, env=env, timeout=30, check=True)
+    report = json.loads(result.stdout)
+    assert report["schema"] == "llmrouter-eval-v1"
+    assert report["cases"] == report["routed"] == 1
+    for invalid, expected in (('{"text": "fixture-not-echoed"', "invalid JSON"),
+                              ("[]", "expected a JSON object")):
+        result = subprocess.run(args, input=valid + "# comment\n\n" + invalid,
+                                capture_output=True, encoding="utf-8", cwd=root, env=env,
+                                timeout=30, check=False)
+        assert result.returncode == 2, (name, result.returncode)
+        assert result.stdout == ""
+        assert result.stderr == f"error: line 4: {expected}\n", (name, result.stderr)
+    print(f"{name}: installed CLI stdin eval and malformed-row diagnostics PASS")
 
 
 def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
              fixture: Path, expected_version: str) -> None:
     # Run outside the checkout: only the installed artifacts may provide CLI modules.
+    exercise_eval(command, name, root, env)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -39,7 +62,7 @@ def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + 12
+            deadline = time.monotonic() + 30
             while True:
                 if proc.poll() is not None or time.monotonic() > deadline:
                     log.seek(0)
@@ -81,24 +104,77 @@ def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
                     proc.wait()
 
 
+def single_artifact(folder: Path, pattern: str) -> Path:
+    files = [p for p in folder.glob(pattern) if p.is_file()]
+    if len(files) != 1:
+        raise ValueError(f"expected exactly one {pattern} artifact in {folder}; found {len(files)}")
+    return files[0].resolve(strict=True)
+
+
+def artifacts_from_root(root: Path) -> tuple[Path, Path]:
+    # The workflow's default `python -m build` builds the wheel from its
+    # newly generated sdist. Require both artifacts, not a stale glob match.
+    single_artifact(root / "python", "*.tar.gz")
+    return single_artifact(root / "python", "*.whl"), single_artifact(root / "node", "*.tgz")
+
+
+def npm_install_command(npm: str, node: str, *, windows: bool) -> list[str]:
+    if windows:
+        # setup-node's Windows npm.cmd lives next to its npm-cli.js. Invoke
+        # the actual JS tool directly when available, rather than relying
+        # on command-shell quoting of file paths with spaces.
+        cli = Path(npm).resolve().parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+        if cli.is_file():
+            return [node, str(cli)]
+    return [npm]
+
+
+def installed_node_command(prefix: Path, node: str, *, windows: bool) -> list[str]:
+    modules = prefix / "node_modules"
+    entry = modules / "llmrouter" / "dist" / "cli.js"
+    shim = modules / ".bin" / ("llmrouter.cmd" if windows else "llmrouter")
+    if not entry.is_file() or not shim.is_file():
+        raise ValueError("installed npm package has no CLI entry or bin shim")
+    if windows:
+        # Verify npm installed the Windows shim, then run its installed JS
+        # entry through Node so Popen can terminate the actual sidecar.
+        return [node, str(entry)]
+    if shim.resolve() != entry.resolve():
+        raise ValueError("installed npm bin shim does not point to the CLI entry")
+    return [str(shim)]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wheel", type=Path, required=True)
-    parser.add_argument("--npm-package", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--wheel", type=Path)
+    source.add_argument("--artifact-root", type=Path, help="directory containing python/ and node/ build artifacts")
+    parser.add_argument("--npm-package", type=Path)
     parser.add_argument("--fleet", type=Path, required=True)
     args = parser.parse_args()
-    wheel, npm_pkg, fleet = (p.resolve(strict=True) for p in
-                            (args.wheel, args.npm_package, args.fleet))
+    if args.artifact_root is not None:
+        if args.npm_package is not None:
+            parser.error("--npm-package cannot be combined with --artifact-root")
+        wheel, npm_pkg = artifacts_from_root(args.artifact_root)
+    else:
+        if args.npm_package is None:
+            parser.error("--npm-package is required with --wheel")
+        wheel, npm_pkg = args.wheel.resolve(strict=True), args.npm_package.resolve(strict=True)
+    fleet = args.fleet.resolve(strict=True)
     with zipfile.ZipFile(wheel) as archive:
         matches = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
         if len(matches) != 1:
             raise ValueError("wheel must have one distribution metadata file")
         py_meta = Parser().parsestr(archive.read(matches[0]).decode("utf-8"))
+        assert "llmrouter/py.typed" in archive.namelist(), "wheel missing public type marker"
     with tarfile.open(npm_pkg, "r:gz") as archive:
         member = archive.extractfile("package/package.json")
         if member is None:
             raise ValueError("npm tarball has no package manifest")
         js_meta = json.load(member)
+        assert {"package/dist/index.js", "package/dist/index.d.ts", "package/dist/cli.js"} <= set(archive.getnames())
+    assert js_meta.get("bin", {}).get("llmrouter") in ("./dist/cli.js", "dist/cli.js")
+    assert not any(js_meta.get(field) for field in ("dependencies", "optionalDependencies", "peerDependencies")), "unexpected npm runtime dependencies"
     assert py_meta["Name"] == "llmrouter" and py_meta["Version"]
     assert js_meta["name"] == "llmrouter" and js_meta["version"]
     print(f"Built wheel: {py_meta['Name']} {py_meta['Version']} ({wheel.name})")
@@ -107,12 +183,13 @@ def main() -> None:
           subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip())
     # Prevent accidentally importing an editable checkout or inherited module path.
     env = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHONHOME", "NODE_PATH"):
+    for key in ("PYTHONPATH", "PYTHONHOME", "NODE_PATH", "NODE_OPTIONS"):
         env.pop(key, None)
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     npm = shutil.which("npm")
-    if npm is None:
-        raise RuntimeError("npm is required")
+    node = shutil.which("node")
+    if npm is None or node is None:
+        raise RuntimeError("npm and node are required")
     with tempfile.TemporaryDirectory(prefix="llmrouter-package-smoke-") as tmp:
         root = Path(tmp)
         env["npm_config_cache"] = str(root / "npm-cache")
@@ -120,18 +197,19 @@ def main() -> None:
         shutil.copyfile(fleet, fixture)
         pyenv = root / "python"
         subprocess.run([sys.executable, "-m", "venv", str(pyenv)], cwd=root, env=env,
-                       check=True, timeout=60)
+                       check=True, timeout=120)
         python = pyenv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         subprocess.run([str(python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel)],
                        cwd=root, env=env, check=True, timeout=60)
         exercise([str(python), "-m", "llmrouter"], "Python wheel", root, env, fixture, py_meta["Version"])
         prefix = root / "node"
         prefix.mkdir()
-        subprocess.run([npm, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
-                        "--prefix", str(prefix), str(npm_pkg)], cwd=root, env=env,
+        npm_cmd = npm_install_command(npm, node, windows=os.name == "nt")
+        subprocess.run(npm_cmd + ["install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+                                  "--prefix", str(prefix), str(npm_pkg)], cwd=root, env=env,
                        check=True, timeout=60)
-        node_cli = prefix / "node_modules" / ".bin" / "llmrouter"
-        exercise([str(node_cli)], "npm tarball", root, env, fixture, js_meta["version"])
+        node_cmd = installed_node_command(prefix, node, windows=os.name == "nt")
+        exercise(node_cmd, "npm tarball", root, env, fixture, js_meta["version"])
 
 
 if __name__ == "__main__":
