@@ -6,7 +6,8 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { roundEvalMetric } from "../dist/cli.js";
@@ -27,6 +28,30 @@ import {
 const EVAL_DIR = join(
   import.meta.dirname, "..", "..", "..", "llmrouter", "eval", "v0",
 );
+
+test("eval JSONL errors identify the physical line for files and stdin", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "llmrouter-invalid-eval-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = join(import.meta.dirname, "..", "dist", "cli.js");
+  const path = join(dir, "cases.jsonl");
+  for (const [row, error] of [
+    ['{"text": "fixture-marker"', "invalid JSON"],
+    ["null", "expected a JSON object"],
+    ["[]", "expected a JSON object"],
+  ]) {
+    const data = `{"text": "hello"}\n# a comment\n\n${row}\n`;
+    writeFileSync(path, data);
+    for (const source of [path, "-"]) {
+      const result = spawnSync(process.execPath, [cli, "eval", "--data", source], {
+        encoding: "utf8",
+        input: data,
+      });
+      assert.equal(result.status, 2, result.stderr);
+      assert.equal(result.stdout, "");
+      assert.equal(result.stderr, `error: line 4: ${error}\n`);
+    }
+  }
+});
 
 function makeEngine() {
   const prices = new PriceRegistry();
