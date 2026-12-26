@@ -1,189 +1,97 @@
-# LLM Router
+# <img src="website/assets/brand/readme-hero.svg" alt="LLM Router: cache-aware routing for your gateway" width="100%">
 
-Cache-aware LLM routing: pick the **(model, backend) pair**, keep sessions
-sticky when the prompt cache is economically valuable, and choose prompt-cache
-TTL **per breakpoint**. Balance expected cost, estimated quality, latency and capability constraints,
-rather than treating the cheapest listed model as the cheapest request.
+[![Test status](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml) [![Gateway observation eval](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml) [![License: Apache 2.0](website/assets/brand/license.svg)](LICENSE)
 
-## One decision engine, multiple gateways
+**[Try the playground](https://anshroshan.github.io/llmrouter/#demo)** · [Quick start](#quick-start) · [Gateway integrations](#gateway-integrations) · [Contribute](#contribute)
 
-LLM Router is a routing **brain**, not a replacement for an AI gateway.
-Use the decision engine directly from Python or Node.js, or run it as an
-HTTP sidecar alongside your gateway.
+LLM Router chooses a **model and backend together**. On the next turn, it weighs the value of a warm prompt cache against the cost of switching. For eligible prompt segments it recommends a cache lifetime (TTL), then explains the choice. Your gateway still decides who can send the request and where it may actually run.
 
-```text
-                          decision request
-                     +--------------------------+
-                     |                          v
- Client -----> AI gateway                 LLM Router
-               auth, policy,              cache economics,
-               retry, execution,          quality, affinity,
-               provider keys              route explanation
-                     |                          |
-                     |<----- recommendation ----+
-                     v
-                LLM provider
+Use the decision engine in **Python**, **Node.js**, or as a **private HTTP sidecar**. The default decision-only path needs no provider keys and makes no model call.
 
- Actual served route + usage + independent quality labels
-     ---> gateway telemetry / evaluation ---> routing feedback
-```
+## Quick start
 
-The gateway is the authority on access, eligible deployments, retries,
-actual execution and billing. The code and integrations described below are
-on the repository's main branch; published package versions may lag. The router specialises in choosing a route and
-explaining it. It does not need provider credentials to make a sidecar decision.
-A decision is a recommendation, not proof that a model served the request.
-
-| Part | What it is | Install |
-|---|---|---|
-| [`llmrouter/`](llmrouter/) | Python package: decision, optional execution and learning layers | `pip install llmrouter[http]` |
-| [`npm/llmrouter/`](npm/llmrouter/) | Node.js package: the decision engine, zero dependencies | `npm install llmrouter` |
-| [`website/`](website/) | Docs and routing playground | open `website/index.html` |
-| [`research/`](research/) | Research and design rationale | start at `MASTER-REPORT.md` |
-
-Both runtimes share price cards, scoring formulas (`R*` amortization,
-`E*` expiry threshold, mixed TTL policy), learned-quality checkpoints
-(`llmrouter-quality-v1`) and durable-state snapshot format (`llmrouter-state-v1`).
-The parity suite checks the engine's supported decision fixtures. Use an
-explicit, tenant-scoped session ID for interoperable gateway sessions. The
-default legacy implicit hashes remain runtime-specific; an opt-in
-[canonical-v2 identity namespace](docs/canonical-identity.md) gives both
-runtimes the same newly derived keys and invalidators without migrating
-existing snapshots. Full cross-runtime snapshot handoff is not supported in
-canonical-v2.
+Run a decision against the bundled example fleet. Start from source so the examples match this repository, independent of registry availability:
 
 ```bash
-# Python — decisions, async execution, CLI
-python -m llmrouter explain --prompt "hi" --workload chat
-
-# Node.js — decisions, CLI
-npx llmrouter explain --prompt "hi" --workload chat
-
-# Train from supplied feedback; evaluate routing decisions in CI
-python -m llmrouter train --data feedback.jsonl --out quality.json
-python -m llmrouter eval --data cases.jsonl --ci --quality-model quality.json
-
-# Gateway-agnostic decision sidecar (both runtimes; use current source)
-python -m llmrouter serve --port 8787        # POST /decide
-npx llmrouter serve --port 8787              # same wire format
-
-# Supply explicit operator-configured models, backend IDs and price cards:
-python -m llmrouter serve --port 8787 --fleet-config docs/fleet-config.example.json
-# The example contains invented IDs/rates; replace them before real traffic.
-
-# optional direct Python execution with local GPU + cloud
-python -c "from llmrouter import Router; Router.with_ollama(openai_key='...')"
-python -c "from llmrouter import Router; Router.with_deepseek(deepseek_key='...')"
+git clone https://github.com/AnshRoshan/llmrouter.git
+cd llmrouter
 ```
 
-The optional Python execution layer supports streaming (`router.astream`;
-failover before the first token) and persistence of session, hit-rate,
-backend-health and pair-economics state with
-`Router.with_defaults(state_store=FileStateStore("state.json"))`.
+**Python 3.10+** · From the repository root, create a virtual environment. Activate it with `source .venv/bin/activate` on macOS/Linux or `.\.venv\Scripts\Activate.ps1` in PowerShell.
+
+```bash
+python -m venv .venv
+# Activate .venv for your shell before continuing.
+python -m pip install -e ./llmrouter
+python -m llmrouter explain --prompt "Refactor this function" --workload code
+```
+
+**Node.js 20+** · From the same repository root:
+
+```bash
+cd npm/llmrouter
+npm ci --no-audit --no-fund
+npm run build
+node dist/cli.js explain --prompt "Refactor this function" --workload code
+```
+
+Look for `model=… backend=…` on the first line. Below it are the candidate scores, estimated cost, latency and cache assumptions. These are **routing estimates**, not responses, invoices or benchmark results. For a no-install first look, the [browser playground](https://anshroshan.github.io/llmrouter/#demo) runs the decision engine locally.
+
+## How a decision works
+
+1. **Filter the fleet.** Start with the gateway's allowed model/backend pairs, then enforce routing constraints such as capabilities, context and residency. The gateway must independently enforce authorization and hard budgets.
+2. **Score the eligible pairs.** Compare estimated quality, cost, latency and cache affinity. The cheapest listed model may not be the cheapest next turn if switching loses a paid-for prefix.
+3. **Return a plan.** Name the pair, recommend TTLs where supported and show the alternatives. The gateway executes the request, owns credentials and retries, and records which deployment actually served it.
+
+| If you need… | Start here |
+|---|---|
+| An in-process engine or optional Python execution, streaming and local state | [Python package](llmrouter/) |
+| A zero-runtime-dependency JavaScript/TypeScript decision engine | [Node.js package](npm/llmrouter/) |
+| A shared decision service alongside your gateway | [Sidecar wire contract](docs/sidecar-wire-contract.md) · [Operator fleet configuration](docs/fleet-config.md) |
+| The reasoning behind affinity, migration payback and cache expiry | [Research report](research/MASTER-REPORT.md) · [Routing observability](docs/gateway-routing-observability.md) |
+
+### Run the sidecar
+
+After the Python quick start, run this from the repository root:
+
+```bash
+python -m llmrouter serve --port 8787 --fleet-config docs/fleet-config.example.json
+```
+
+Send a decision request to `POST /decide`. The [wire contract](docs/sidecar-wire-contract.md) documents request/response fields, batching, health and metrics. The [example fleet](docs/fleet-config.example.json) uses invented deployment IDs and prices; supply your own exact mappings before real traffic. Keep the service on loopback or authenticated private transport. An empty `constraints.allowed_pairs` denies all routes; a recommendation never grants access.
 
 ## Gateway integrations
 
-The existing `POST /decide` endpoint is the standalone integration surface.
-It also accepts batched requests and exposes `/healthz`, `/stats`, `/metrics`
-and `/ui`. Run it on loopback or behind authenticated, private transport.
-Use [operator-owned fleet configuration](docs/fleet-config.md) and exact
-gateway deployment mappings; a bundled model price class is **not**
-necessarily an actual provider model ID. Both runtimes support the explicit
-`constraints.allowed_pairs` allowlist, intersected with other constraints.
-An empty pair list denies all routes. Integrations can negotiate and verify
-`allowed_pairs_v1` on the decision response, but must still independently
-enforce gateway policy. See the [wire contract](docs/sidecar-wire-contract.md).
+These adapters have deliberately different scopes. A pinned host and loopback provider tests verify the stated integration, not every gateway mode or production deployment.
 
-The [gateway integration epic](https://github.com/AnshRoshan/llmrouter/issues/1)
-tracks tested adapters and interoperability work. Adapters are optional; the
-three in this repository are deliberately scoped integrations, not general gateway
-replacements.
+| Gateway | Verified surface | Important limit |
+|---|---|---|
+| [Bifrost](integrations/bifrost/) | Go plugin in the ABI-matched HTTP host; exact authorized pairs, streaming and gateway-managed fallback | Pre-write hooks do not prove final downstream delivery. |
+| [LiteLLM](integrations/litellm/) | Pinned async SDK host; eligible logical deployments, HTTP/SSE tests, and separate opt-in, nonstream delivery-receipt and private affinity modes | Not generic Proxy YAML. The receipt identifies a logical deployment, not a physical endpoint or region. |
+| [Agentgateway](integrations/agentgateway/) | Native HTTP callout in the pinned gateway binary, with an authenticated sidecar and local providers | Requires an isolated static eligibility pool; not dynamic multi-tenant policy. |
 
-| Gateway | Integration status |
-|---|---|
-| [Bifrost](integrations/bifrost/) | Pinned Go plugin. ABI-matched full HTTP host compiled and passed twice on hosted CI; native authorization, exact-pair routing, streaming and gateway-managed fallback verified against local mock providers. No production deployment or final-delivery receipt claim. |
-| [LiteLLM](integrations/litellm/) | Pinned async SDK routing integration; authenticated sidecar and loopback HTTP/SSE smoke tests, strict eligible deployments. Explicit nonstream v2 delivery receipts in a dedicated trusted no-redirect host; logical-deployment rather than physical-route proof. Generic Proxy YAML and non-text routes are not claimed. |
-| [Agentgateway](integrations/agentgateway/) | Configuration-only native HTTP callout, tested with pinned real gateway binary, authenticated sidecar and loopback providers. Static isolated eligibility pool; not generic dynamic multi-tenant policy. |
-| [Envoy / Agent Router](https://www.envoyproxy.io/) | External-processing bridge evaluated; deferred pending verified pre-route/auth ordering. |
-| [Kong](https://developer.konghq.com/ai-gateway/architecture/) | Candidate policy/plugin extensions; deferred pending supported phase and entitlement verification. |
-| [Apache APISIX](https://apisix.incubator.apache.org/ai-gateway/) | Candidate custom plugin seam; deferred until authoritative pre-balancer routing can be verified. |
+[Envoy/Agent Router](https://github.com/AnshRoshan/llmrouter/issues/85) and [Kong/Apache APISIX](https://github.com/AnshRoshan/llmrouter/issues/86) are **design proposals**, not supported adapters. All integrations must recheck the exact deployment, bound sidecar waits and preserve gateway policy on failure.
 
-Adapters should be opt-in and bounded by a timeout. They must revalidate
-the recommended exact deployment against the gateway's authenticated
-eligibility constraints and never bypass policy on timeout or failure.
-Provider keys and raw provider errors do not belong in the sidecar.
+## What counts as evidence?
 
-## Evaluation and the feedback loop
+A recommendation, an HTTP 200 and a successfully served response are three different things. For an evaluation, join actual gateway attempts and final delivery with observed usage, latency and independent task-quality labels. Use the [offline scorecard](llmrouter/eval/gateway/) to compare matched workloads against native defaults **and** tuned native routing at a comparable quality floor. Keep the fleet, eligibility and retry policy fixed.
 
-The local `eval --ci` suite measures routing contract regressions; it does not
-prove real-world answer quality or provider savings. For product-level claims,
-record **actual** gateway outcomes and join them with independent quality labels:
+Local `eval --ci` checks routing regressions; synthetic fixtures do not demonstrate production savings or answer quality. Price cards and migration payback estimates are not provider bills, and the cache-prefix model does not predict a complete task's realized cost.
 
-- cost per successful multi-turn task, at a comparable quality floor;
-- prompt cache read/write tokens and charges (separate from response-cache hits);
-- latency (including p95 first-token time), throughput, errors and fallback rate;
-- actual model and backend per attempt, with correlation to the recommendation.
+<details>
+<summary><strong>Feedback, identity and persistence boundaries</strong></summary>
 
-Use the [offline gateway-observation scorecard](llmrouter/eval/gateway/) to compare
-matched workloads with both native default and strongest appropriate native
-affinity/routing settings, keeping fleet, eligibility and retry policy fixed.
-Distinguish actual provider observations from synthetic examples; request-level
-success is not externally judged task/session success.
+- **Legacy v1:** `observed_usage` is sequential next-request feedback. Do not treat the recommendation as a record of actual execution.
+- **Stateless v2:** the private opt-in attempt/final ledger correlates successful attempts with host-confirmed delivery and detects replay. It does not learn affinity or quality. See the [outcome ledger](GATEWAY-OUTCOMES.md).
+- **Authoritative affinity v2:** a separate, experimental [loopback-only mode](docs/authoritative-affinity-http.md) can use explicit final delivery and measured cache observations on the next plan. It is process-local, not durable or distributed. The [dedicated LiteLLM SDK path](integrations/litellm/README.md) verifies a trusted, nonstream host with local mock providers.
+- **Across runtimes:** Python and Node share scoring formulas, learned-quality checkpoint and snapshot formats, with parity tests on supported fixtures. Use explicit tenant-scoped session IDs. Legacy implicit hashes differ; opt-in [canonical-v2 identity](docs/canonical-identity.md) does not migrate old state or support a full cross-runtime snapshot handoff.
 
-The v1 `observed_usage` next-request feedback remains a legacy, sequential
-mechanism. The private authenticated, opt-in v2 prototype exposes
-`/decide/v2`, `/feedback/v2` and `/feedback/v2/final` for bounded,
-process-local attempt attribution, authoritative final-served receipts and
-replay detection. Finalization must reference a known successful attempt;
-upstream success alone is not evidence of the response actually served.
-Those stateless v2 endpoints do not apply affinity or quality learning. The
-separate experimental [private authoritative affinity-v2 mode](docs/authoritative-affinity-http.md)
-uses explicit host-attested final delivery to bootstrap or update a private
-process-local session and consume measured affinity on the next plan. It is
-loopback-only, opt-in, and not a durable gateway or a provider-savings claim.
-See the [wire contract](docs/sidecar-wire-contract.md) and
-[outcome-ledger design](GATEWAY-OUTCOMES.md), including capacity sizing and
-restart limits. Most adapter paths use the v1 decision endpoint. The pinned
-LiteLLM SDK now has an explicit opt-in, nonstream [v2 host receipt path](integrations/litellm/README.md),
-with a host-confirmed delivery boundary and stable receipt replay without
-repeating model execution. It does not automatically learn affinity in this
-mode. Never infer a request winner from a model recommendation, an HTTP
-status or the last successful provider attempt; Bifrost's pre-write hooks
-and Agentgateway's access logs are not universal final-delivery proof.
+</details>
 
-The research corpus discusses why prompt-cache economics, learned quality and
-session affinity may improve routing. Competitor results are not measurements
-of this project, and no universal savings or superiority is guaranteed. The
-bundled price cards are estimates; validate list/off-peak prices and cache
-semantics against the provider and actual invoices. Routing quotes include
-estimated ordinary input as well as eligible cache-prefix charges. The
-migration payback model now weights recommended cache-write tiers and
-configured pair-level rate factors using an estimated request horizon. It is
-still a prefix-only model; provider cache layout, realized TTL and complete
-whole-task cost are not inferred. Session horizon advances on explicit
-logical-turn records, not repeated previews or prior usage reports.
-The [gateway-native routing observability guide](docs/gateway-routing-observability.md)
-explains how to distinguish modeled priced coverage from actual bills.
+## Contribute
 
-## Installation and release checks
+Pick a [good first issue](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), browse [help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22), or follow the [routing and integrations epic](https://github.com/AnshRoshan/llmrouter/issues/1). The [contributing guide](CONTRIBUTING.md) covers local tests and the fork-to-PR workflow. Please use the [security policy](SECURITY.md) for sensitive reports and follow the [code of conduct](CODE_OF_CONDUCT.md).
 
-The [no-publish release validation workflow](.github/workflows/release-validation.yml)
-checks the built wheel and npm tarball from outside the checkout on the
-minimum supported Python/Node versions and current consumer runtimes. It
-reports the two independently versioned artifacts and source commit, installs
-with no registry credentials, and exercises the actual CLIs and authenticated
-local v2 receipt flow. It does not create a tag or publish to a registry.
+The [roadmap](ROADMAP.md) keeps three layers separate: **router** (active), **gateway integrations/distribution** (design), and **AI/API management** (design). The latter two are opportunities to build on existing tools, not promised features. Existing adapters remain usable without either future layer.
 
-## Open source: contribute and shape the roadmap
-
-We welcome contributions to the independent routing core and optional integrations.
-Start with [good first issues](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) or [help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
-Read the [contributing guide](CONTRIBUTING.md), [community code of conduct](CODE_OF_CONDUCT.md),
-and [security reporting policy](SECURITY.md).
-
-The [roadmap](ROADMAP.md) follows three modular stages: independent **router**,
-optional **gateway** layer through reuse and integrations, and optional **AI/API
-management** control plane. Later stages are open design proposals, not shipped
-capabilities or promised release dates.
-
-Licensed under [Apache 2.0](LICENSE).
+[Apache License 2.0](LICENSE) · [Release validation](.github/workflows/release-validation.yml) builds and tests the independently versioned Python and npm artifacts without publishing either.
