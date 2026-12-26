@@ -29,7 +29,8 @@ HTTP sidecar alongside your gateway.
 ```
 
 The gateway is the authority on access, eligible deployments, retries,
-actual execution and billing. The router specialises in choosing a route and
+actual execution and billing. The code and integrations described below are
+on the repository's main branch; published package versions may lag. The router specialises in choosing a route and
 explaining it. It does not need provider credentials to make a sidecar decision.
 A decision is a recommendation, not proof that a model served the request.
 
@@ -59,9 +60,13 @@ npx llmrouter explain --prompt "hi" --workload chat
 python -m llmrouter train --data feedback.jsonl --out quality.json
 python -m llmrouter eval --data cases.jsonl --ci --quality-model quality.json
 
-# Gateway-agnostic decision sidecar (both runtimes)
+# Gateway-agnostic decision sidecar (both runtimes; use current source)
 python -m llmrouter serve --port 8787        # POST /decide
 npx llmrouter serve --port 8787              # same wire format
+
+# Supply explicit operator-configured models, backend IDs and price cards:
+python -m llmrouter serve --port 8787 --fleet-config docs/fleet-config.example.json
+# The example contains invented IDs/rates; replace them before real traffic.
 
 # optional direct Python execution with local GPU + cloud
 python -c "from llmrouter import Router; Router.with_ollama(openai_key='...')"
@@ -78,17 +83,23 @@ backend-health and pair-economics state with
 The existing `POST /decide` endpoint is the standalone integration surface.
 It also accepts batched requests and exposes `/healthz`, `/stats`, `/metrics`
 and `/ui`. Run it on loopback or behind authenticated, private transport.
-Use explicit gateway-defined deployment mappings; a bundled model price class
-is **not** necessarily an actual provider model ID.
+Use [operator-owned fleet configuration](docs/fleet-config.md) and exact
+gateway deployment mappings; a bundled model price class is **not**
+necessarily an actual provider model ID. Both runtimes support the explicit
+`constraints.allowed_pairs` allowlist, intersected with other constraints.
+An empty pair list denies all routes. Integrations can negotiate and verify
+`allowed_pairs_v1` on the decision response, but must still independently
+enforce gateway policy. See the [wire contract](docs/sidecar-wire-contract.md).
 
 The [gateway integration epic](https://github.com/AnshRoshan/llmrouter/issues/1)
-tracks tested adapters and interoperability work. These links describe the
-gateway extension points, not a claim that every adapter already ships.
+tracks tested adapters and interoperability work. Adapters are optional; the
+two in this repository are deliberately scoped prototypes, not general gateway
+replacements.
 
-| Gateway | Integration direction |
+| Gateway | Integration status |
 |---|---|
-| [Bifrost](https://docs.getbifrost.ai/plugins/writing-go-plugin) | Opt-in pre-request routing plugin; keep Bifrost execution, governance and native telemetry. |
-| [LiteLLM](https://docs.litellm.ai/docs/router/learn/strategies) | Supported routing group/filter extension, preserving its eligible deployments and fallback policies. |
+| [Bifrost](integrations/bifrost/) | Experimental pinned Go plugin. Compiled and tested against both actual sidecar runtimes and mock hook execution; full-host plugin load and Bifrost-managed streaming/fallback remain unverified. |
+| [LiteLLM](integrations/litellm/) | Pinned asynchronous SDK routing integration, tested with authenticated loopback sidecar and mocked provider calls. Preserves eligible deployments; generic Proxy YAML and non-text routes are not claimed. |
 | [Envoy / Agent Router](https://www.envoyproxy.io/) and [agentgateway](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/traffic-management/extproc/) | Evaluate each gateway's external processing bridge separately. |
 | [Kong](https://developer.konghq.com/ai-gateway/architecture/) | Assess supported AI policy and plugin extension points. |
 | [Apache APISIX](https://apisix.incubator.apache.org/ai-gateway/) | Assess gateway plugin/external runner compatibility. |
@@ -109,11 +120,20 @@ record **actual** gateway outcomes and join them with independent quality labels
 - latency (including p95 first-token time), throughput, errors and fallback rate;
 - actual model and backend per attempt, with correlation to the recommendation.
 
-Compare the same workloads with the target gateway's native routing and with
-LLM Router enabled; distinguish synthetic/offline results from paid provider
-traces. The current `observed_usage` next-request feedback is a legacy
-sequential mechanism: it is not a general, idempotent per-attempt gateway
-outcome contract. Work toward that contract is tracked in the epic.
+Use the [offline gateway-observation scorecard](llmrouter/eval/gateway/) to compare
+matched workloads with both native default and strongest appropriate native
+affinity/routing settings, keeping fleet, eligibility and retry policy fixed.
+Distinguish actual provider observations from synthetic examples; request-level
+success is not externally judged task/session success.
+
+The v1 `observed_usage` next-request feedback remains a legacy, sequential
+mechanism. The private authenticated, opt-in v2 prototype exposes
+`/decide/v2` and `/feedback/v2` for bounded, process-local attempt attribution
+and replay detection. It is stateless with respect to v1 sessions and does not
+yet apply cache/quality learning; it is not a replacement for v1 affinity.
+See the [wire contract](docs/sidecar-wire-contract.md) and
+[outcome-ledger design](GATEWAY-OUTCOMES.md), including capacity sizing and
+restart limits. Gateway adapters continue to use the v1 decision endpoint.
 
 The research corpus discusses why prompt-cache economics, learned quality and
 session affinity may improve routing. Competitor results are not measurements
