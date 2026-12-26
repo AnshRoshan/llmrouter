@@ -1,12 +1,46 @@
-# <picture><source media="(max-width: 600px)" srcset="website/assets/brand/readme-hero-compact.svg"><img src="website/assets/brand/readme-hero.svg" alt="LLM Router: cache-aware routing for your gateway" width="100%"></picture>
+<div align="center">
 
-[![Test status](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml) [![Gateway observation eval](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml) [![License: Apache 2.0](website/assets/brand/license.svg)](LICENSE)
+<a href="https://anshroshan.github.io/llmrouter/"><img src="docs/assets/readme/prism-mark.svg" width="58" height="58" alt="LLM Router prism mark"></a>
 
-**[Try the playground](https://anshroshan.github.io/llmrouter/#demo)** · [Quick start](#quick-start) · [Gateway integrations](#gateway-integrations) · [Own a major feature](ROADMAP.md#own-a-major-feature) · [Contribute](#contribute)
+# LLM Router
+
+**Find the right route.**
+
+A cache-aware model and backend decision engine for the gateway you already use.
+
+**[Website](https://anshroshan.github.io/llmrouter/) · [Try the playground](https://anshroshan.github.io/llmrouter/#demo) · [Quick start](#quick-start) · [Gateway integrations](#gateway-integrations)**
+
+[![Test status](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/test.yml)
+[![Gateway observation eval](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml/badge.svg?branch=main)](https://github.com/AnshRoshan/llmrouter/actions/workflows/gateway-eval.yml)
+[![License: Apache 2.0](website/assets/brand/license.svg)](LICENSE)
+
+<a href="https://anshroshan.github.io/llmrouter/"><img src="docs/assets/readme/routing-optics.png" width="600" alt="Original LLM Router website illustration: one white gateway request refracts into a continuous symbolic color fan. A glass Decision selector passes one fading mint route toward the Sonnet example pair; dotted candidate guides are inactive. No provider calls."></a>
+
+<sub>One request · Compare eligible routes · Select one model and backend</sub>
+
+**Python 3.10+ · Node.js 20+ · Private HTTP sidecar**
+
+**[How a decision works](#how-a-decision-works) · [Evidence](#what-counts-as-evidence) · [Roadmap](#roadmap)**
+
+**[Own a major feature](ROADMAP.md#own-a-major-feature) · [Help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) · [Contribute](#contribute)**
+
+</div>
+
+---
+
+## About
 
 LLM Router chooses a **model and backend together**. On the next turn, it weighs the value of a warm prompt cache against the cost of switching. For eligible prompt segments it recommends a cache lifetime (TTL), then explains the choice. Your gateway still decides who can send the request and where it may actually run.
 
 Use the decision engine in **Python**, **Node.js**, or as a **private HTTP sidecar**. The default decision-only path needs no provider keys and makes no model call.
+
+| <img src="docs/assets/readme/cache.svg" width="25" height="25" alt=""> **Keep warm context** | <img src="docs/assets/readme/pair.svg" width="25" height="25" alt=""> **Choose the exact pair** |
+|---|---|
+| Compare cache-affinity value against switching cost, and recommend TTL only for eligible supported prompt segments.<br>[Decision model →](#how-a-decision-works) | Filter the gateway's allowed pairs, score estimated cost, latency, quality and cache affinity, and explain the recommendation.<br>[Decision model →](#how-a-decision-works) |
+| <img src="docs/assets/readme/gateway.svg" width="25" height="25" alt=""> **Use your existing gateway** | <img src="docs/assets/readme/evidence.svg" width="25" height="25" alt=""> **Measure actual outcomes** |
+| Run in-process or as a private sidecar. Your gateway owns authorization, credentials, retries, hard budgets and execution.<br>[Verified adapters →](#gateway-integrations) | Evaluate observed attempts and final delivery separately from estimates. Synthetic fixtures are not proof of production savings or quality.<br>[Evaluation boundaries →](#what-counts-as-evidence) |
+
+---
 
 ## Quick start
 
@@ -88,13 +122,23 @@ Local `eval --ci` checks routing regressions; synthetic fixtures do not demonstr
 
 </details>
 
+## Roadmap
+
+**[Own a major feature →](ROADMAP.md#own-a-major-feature)**
+
+| Layer | Status | Focus |
+|---|---|---|
+| [01 · Router](ROADMAP.md#stage-1--router) | **Active** | Routing policy, cache-aware decisions, fleet intelligence and evidence. |
+| [02 · Gateway integrations/distribution](ROADMAP.md#stage-2--gateway) | Design | Build on established gateways and optional self-hostable integration/distribution, not a second required gateway. |
+| [03 · AI/API management](ROADMAP.md#stage-3--aiapi-management) | Design | Explore the management layer only after the decision and gateway evidence foundations are reliable. |
+
+The [roadmap](ROADMAP.md) keeps three layers separate: **router** (active), **gateway integrations/distribution** (design), and **AI/API management** (design). The latter two are opportunities to build on existing tools, not promised features. Existing adapters remain usable without either future layer.
+
 ## Contribute
 
 **[Own a major feature](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap+label%3A%22help+wanted%22)** — help build the next major capabilities, from [routing policy and fleet intelligence](ROADMAP.md#stage-1--router) to a [self-hostable gateway stack](ROADMAP.md#stage-2--gateway) and [AI API management](ROADMAP.md#stage-3--aiapi-management). The [feature roadmap](ROADMAP.md#own-a-major-feature) lists specific implementation milestones and dependencies. Experienced contributors are welcome to propose and own a workstream across multiple PRs; comment with your implementation plan before starting.
 
 New to the project? Pick a [good first issue](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22), browse [help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22), or follow the [routing and integrations epic](https://github.com/AnshRoshan/llmrouter/issues/1). For an eligible unassigned community issue, comment exactly `/assign me` to request assignment. See [how to claim a task](CONTRIBUTING.md#claim-a-task) for eligibility and the fork-to-PR workflow. Please use the [security policy](SECURITY.md) for sensitive reports and follow the [code of conduct](CODE_OF_CONDUCT.md).
-
-The [roadmap](ROADMAP.md) keeps three layers separate: **router** (active), **gateway integrations/distribution** (design), and **AI/API management** (design). The latter two are opportunities to build on existing tools, not promised features. Existing adapters remain usable without either future layer.
 
 Maintainers: [open the maintainer desk](docs/MAINTAINER_PLAYBOOK.md#maintainer-desk) for the live contributor and review queues.
 
