@@ -70,8 +70,9 @@ h1,h2,h3{font-family:var(--display);line-height:1.08;letter-spacing:-.048em}h1{f
 #routing-optic[data-phase="decision"] .op-filter-label .op-over{color:var(--op-selected)}
 @media(prefers-reduced-motion:reduce){#routing-optic .op-node .op-over{transition:none}}
 
-/* V6: broader spectral fan, six named demo model/backend pairs and one tilted cold-glass optic. */
-#routing-optic .op-source{top:51%;left:3.2%}
+/* Original V6 optics, with clear label space above the refracted request. */
+#routing-optic .op-source{top:46%;left:3.2%}
+#routing-optic:not([data-optic="ready"]) .op-motion{display:none}
 #routing-optic .op-stage{height:clamp(290px,54cqw,375px)}
 #routing-optic .op-lens-label{left:29%;top:79%}
 #routing-optic .op-filter-label{left:59%;top:83%}
