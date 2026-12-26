@@ -90,8 +90,65 @@ priced usage rows, not total gateway spend. It is `null` (displayed as
 `cost_coverage` object counts `usage_rows`, `priced_rows`, and
 `unpriced_rows`; any unpriced row means the subtotal is incomplete. The text
 and HTML reports show that coverage, and the chart only plots priced rows.
-This change does not change the existing live sidecar `/stats` or
-`/metrics` API; use the gateway's authoritative billing data for real cost.
+
+
+## Live cost estimate and coverage
+
+`GET /stats` retains the historical numeric `estimated_cost_usd` for old
+clients. Do not infer availability from it: it can be zero without usage
+and, in Python, may include a legacy counter loaded from state. New clients
+use `cost_estimate`, a process-local snapshot:
+
+```json
+{
+  "scope": "process_local_usage_reports",
+  "subtotal_usd": null,
+  "usage_rows": 0,
+  "priced_rows": 0,
+  "unpriced_rows": 0,
+  "available": false,
+  "complete": false
+}
+```
+
+`subtotal_usd` is the sum of usable modeled prices from the **priced**
+reports, not the sum of every routed request or an invoice. A valid explicit
+priced zero is available. Without any priced report it is null/unknown.
+`complete` means every tracked report was priced, not that every decision
+executed or that the gateway reported every billable event.
+
+For legacy `observed_usage`, the sidecar prices the known previous pair only
+when that pair is still configured and permitted by the current model/pair
+constraints. Unknown sessions and stale/ineligible prior pairs are counted
+as unpriced diagnostics without creating cache learning or an attributed
+cost row. Coverage does not disclose session or pair identifiers. V1 still
+relies on a trusted gateway to authenticate and namespace its sessions; it
+is not a tenant authorization mechanism. Reports with only cache-learning
+metadata and no explicit billing buckets remain unpriced. For compatibility,
+once at least one disjoint billing counter is explicitly provided, other
+omitted/null billing counters default to zero. Invalid/non-finite rates
+also remain unpriced. Python execution completions without provider billing
+counter evidence are unpriced. Decisions (including v2 ledger decisions)
+and v2 outcome receipts alone do not increase price coverage. A v2
+receipt is not a verified invoice or legacy usage report.
+
+Pricing uses the same configured card and disjoint token calculation for
+the live subtotal and trace usage row even when trace logging is disabled.
+Rates are approximate (e.g., list prices when observation time is unknown),
+not provider invoices. Report counts are process-local and reset on restart,
+even if routing sessions or a historical numeric counter are restored.
+
+The existing `/ui` renders unknown or the modeled subtotal and its pricing
+coverage. `/metrics` exposes `llmrouter_cost_estimate_available` and
+`llmrouter_cost_estimate_complete` gauges and
+`llmrouter_cost_usage_rows_total`, `llmrouter_cost_priced_rows_total`, and
+`llmrouter_cost_unpriced_rows_total` counters. The legacy
+`llmrouter_cost_usd_total` sample is intentionally **absent** while no price
+is available; when present, it is the process-local modeled subtotal of
+priced reports. It may decrease/reset when the process restarts. Alerting
+should use the availability and coverage metrics rather than treating an
+absent cost sample as zero. For real billed spend and upstream execution
+outcomes, use the gateway's authoritative billing and observability data.
 
 The local JSONL trace and `llmrouter trace` inspector remain available for
 router debugging/training. That legacy trace can contain prompt text and

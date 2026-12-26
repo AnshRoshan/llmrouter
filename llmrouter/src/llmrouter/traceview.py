@@ -445,15 +445,32 @@ def _cell(k: str, v: Any, cls: str = "") -> str:
             f"<div class='v {cls}'>{_esc(str(v))}</div></div>")
 
 
+def _live_cost_view(stats: Mapping[str, Any]) -> tuple[float | None, Mapping[str, Any] | None]:
+    """Do not infer pricing availability from the historical numeric field."""
+    estimate = stats.get("cost_estimate")
+    if (not isinstance(estimate, Mapping)
+            or any(type(estimate.get(name)) is not int or estimate[name] < 0
+                   for name in ("usage_rows", "priced_rows", "unpriced_rows"))
+            or estimate["priced_rows"] + estimate["unpriced_rows"] != estimate["usage_rows"]):
+        return None, None
+    subtotal = (_priced_usage_cost({"cost_usd": estimate.get("subtotal_usd")})
+                if estimate.get("available") is True else None)
+    return subtotal, estimate
+
+
 def render_live_html(stats: Mapping[str, Any], version: str) -> str:
     """The sidecar's `/ui`: the live stats() snapshot as HTML. Auto-refreshes
     via meta refresh (zero JS). Same design language as the report."""
     sessions = stats.get("sessions", {})
     backends = stats.get("backends", {})
+    subtotal, estimate = _live_cost_view(stats)
+    coverage = (f"{estimate['priced_rows']}/{estimate['usage_rows']} usage reports priced. "
+                "Modeled subtotal, not billed cost; unpriced or absent usage is excluded."
+                if estimate is not None else "Pricing coverage unavailable in legacy stats.")
     body = [
         "<div class='grid'>",
         _cell("decisions", stats.get("decisions", 0)),
-        _cell("estimated cost", f"${stats.get('estimated_cost_usd', 0):,.6f}", "acc"),
+        _cell("estimated cost subtotal", format_cost_subtotal(subtotal), "acc"),
         _cell("misroutes", stats.get("misroutes", 0),
               "ok" if not stats.get("misroutes") else ""),
         _cell("live sessions", sessions.get("sessions", 0)),
@@ -461,6 +478,7 @@ def render_live_html(stats: Mapping[str, Any], version: str) -> str:
               f"{sessions.get('avg_hit_rate', 0) * 100:.1f}%", "ok"),
         _cell("delegations", stats.get("delegations", 0)),
         "</div>",
+        "<p class='foot'>" + _esc(coverage) + "</p>",
         "<div class='card'><h2>cache hit rate by workload source</h2>",
         _table(["source", "hit rate"],
                [[k, f"{v * 100:.1f}%"]
@@ -509,9 +527,28 @@ def metrics_text(stats: Mapping[str, Any]) -> str:
     metric("llmrouter_decisions_total", "counter",
            "Routing decisions made since process start.",
            [("", stats.get("decisions", 0))])
-    metric("llmrouter_cost_usd_total", "counter",
-           "Estimated spend priced from provider usage counters.",
-           [("", stats.get("estimated_cost_usd", 0.0))])
+    subtotal, estimate = _live_cost_view(stats)
+    metric("llmrouter_cost_estimate_available", "gauge",
+           "1 when any usage report has a usable modeled price.",
+           [("", int(subtotal is not None))])
+    metric("llmrouter_cost_estimate_complete", "gauge",
+           "1 when all tracked usage reports are priced; not coverage of all traffic.",
+           [("", int(subtotal is not None and estimate is not None
+                     and estimate.get("complete") is True))])
+    if estimate is not None:
+        for field, name, help_text in (
+            ("usage_rows", "llmrouter_cost_usage_rows_total",
+             "Usage reports considered for pricing since process start."),
+            ("priced_rows", "llmrouter_cost_priced_rows_total",
+             "Usage reports with usable modeled price since process start."),
+            ("unpriced_rows", "llmrouter_cost_unpriced_rows_total",
+             "Unpriced or unattributable usage reports since process start."),
+        ):
+            metric(name, "counter", help_text, [("", estimate[field])])
+    if subtotal is not None:
+        metric("llmrouter_cost_usd_total", "counter",
+               "Modeled subtotal of priced usage reports since process start; not billed cost.",
+               [("", subtotal)])
     metric("llmrouter_misroutes_total", "counter",
            "Judgements reported as misrouted.",
            [("", stats.get("misroutes", 0))])

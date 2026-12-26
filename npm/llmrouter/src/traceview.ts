@@ -58,6 +58,26 @@ function table(headers: string[], rows: (string | number)[][], numCols: number[]
   return `<table><tr>${head}</tr>${body}</table>`;
 }
 
+function liveCostView(stats: Stats): { subtotal: number | null; estimate: Stats | null } {
+  const value = stats.cost_estimate;
+  if (!value || typeof value !== "object"
+    || ["usage_rows", "priced_rows", "unpriced_rows"].some(
+      (name) => !Number.isSafeInteger(value[name]) || value[name] < 0)
+    || value.priced_rows + value.unpriced_rows !== value.usage_rows) {
+    return { subtotal: null, estimate: null };
+  }
+  const subtotal = value.available === true && typeof value.subtotal_usd === "number"
+    && Number.isFinite(value.subtotal_usd) && value.subtotal_usd >= 0
+    ? value.subtotal_usd : null;
+  return { subtotal, estimate: value };
+}
+
+function formatCostSubtotal(subtotal: number | null): string {
+  if (subtotal === null) return "unknown";
+  if (subtotal > 0 && subtotal < 1e-6) return "<$0.000001";
+  return `$${subtotal.toFixed(6)}`;
+}
+
 export function metricsText(stats: Stats): string {
   const sessions = stats.sessions ?? {};
   const backends = stats.backends ?? {};
@@ -70,9 +90,26 @@ export function metricsText(stats: Stats): string {
   metric("llmrouter_decisions_total", "counter",
     "Routing decisions made since process start.",
     [["", stats.decisions ?? 0]]);
-  metric("llmrouter_cost_usd_total", "counter",
-    "Estimated spend priced from provider usage counters.",
-    [["", stats.estimated_cost_usd ?? 0]]);
+  const { subtotal, estimate } = liveCostView(stats);
+  metric("llmrouter_cost_estimate_available", "gauge",
+    "1 when any usage report has a usable modeled price.",
+    [["", subtotal !== null ? 1 : 0]]);
+  metric("llmrouter_cost_estimate_complete", "gauge",
+    "1 when all tracked usage reports are priced; not coverage of all traffic.",
+    [["", subtotal !== null && estimate?.complete === true ? 1 : 0]]);
+  if (estimate) {
+    for (const [field, name, help] of [
+      ["usage_rows", "llmrouter_cost_usage_rows_total",
+        "Usage reports considered for pricing since process start."],
+      ["priced_rows", "llmrouter_cost_priced_rows_total",
+        "Usage reports with usable modeled price since process start."],
+      ["unpriced_rows", "llmrouter_cost_unpriced_rows_total",
+        "Unpriced or unattributable usage reports since process start."],
+    ]) metric(name, "counter", help, [["", estimate[field]]]);
+  }
+  if (subtotal !== null) metric("llmrouter_cost_usd_total", "counter",
+    "Modeled subtotal of priced usage reports since process start; not billed cost.",
+    [["", subtotal]]);
   metric("llmrouter_misroutes_total", "counter",
     "Judgements reported as misrouted.", [["", stats.misroutes ?? 0]]);
   metric("llmrouter_sessions", "gauge",
@@ -98,16 +135,21 @@ export function renderLiveHtml(stats: Stats): string {
   const sessions = stats.sessions ?? {};
   const backends = stats.backends ?? {};
   const bySource = Object.entries(sessions.hit_rate_by_source ?? {});
+  const { subtotal, estimate } = liveCostView(stats);
+  const coverage = estimate
+    ? `${estimate.priced_rows}/${estimate.usage_rows} usage reports priced. Modeled subtotal, not billed cost; unpriced or absent usage is excluded.`
+    : "Pricing coverage unavailable in legacy stats.";
   const body =
     `<div class='grid'>` +
     cell("decisions", stats.decisions ?? 0) +
-    cell("estimated cost", `$${Number(stats.estimated_cost_usd ?? 0).toFixed(6)}`, "acc") +
+    cell("estimated cost subtotal", formatCostSubtotal(subtotal), "acc") +
     cell("misroutes", stats.misroutes ?? 0,
       Number(stats.misroutes ?? 0) === 0 ? "ok" : "") +
     cell("live sessions", sessions.sessions ?? 0) +
     cell("avg hit rate",
       `${(Number(sessions.avg_hit_rate ?? 0) * 100).toFixed(1)}%`, "ok") +
     `</div>` +
+    `<p class='foot'>${esc(coverage)}</p>` +
     `<div class='card'><h2>cache hit rate by workload source</h2>` +
     (bySource.length > 0
       ? table(["source", "hit rate"],
