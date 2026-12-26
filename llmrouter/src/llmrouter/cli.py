@@ -694,7 +694,11 @@ def cmd_trace(args: argparse.Namespace) -> int:
                    if cache["hit_rate"] is not None else "n/a")
             print(f"cache: read={cache['read_tokens']:,} "
                   f"write={cache['write_tokens']:,} hit={hit}")
-            print(f"cost (usage): ${report['cost_usd']:.6f}")
+            from .traceview import format_cost_subtotal
+            coverage = report["cost_coverage"]
+            print(f"modeled cost subtotal: {format_cost_subtotal(report['cost_usd'])} "
+                  f"({coverage['priced_rows']}/{coverage['usage_rows']} usage rows priced; "
+                  "not billed cost)")
             lat = report["latency_ms"]
             if lat["n"]:
                 print(f"latency (measured): p50={lat['p50']:.1f}ms "

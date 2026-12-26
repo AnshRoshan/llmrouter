@@ -12,12 +12,13 @@
  * The one rule that shapes the API: observability must never break routing.
  * A failing sink disables itself after one stderr warning.
  */
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import type { Decision, RoutingRequest } from "./types.js";
 
 export const TRACE_FORMAT = "llmrouter-trace-v1";
+export const GATEWAY_EXPLANATION_FORMAT = "llmrouter-gateway-explanation-v1";
 export const DEFAULT_MAX_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_MAX_FILES = 10;
 
@@ -40,13 +41,22 @@ export class TraceSink {
     this.sampleRate = Math.max(1, Math.floor(this.sampleRate));
   }
 
-  /** Merge `fields` into the NEXT event written (e.g. the sidecar tags a
-   * gateway `request_id` onto the decision it is about to cause). */
+  /** Merge fields into the NEXT attempted event, even if it is sampled out.
+   * This is only for synchronous use; prefer explicit correlation fields in
+   * write() when calls may overlap asynchronously. Clear in a finally block
+   * if the operation can fail before writing its intended event. */
   annotate(fields: Record<string, unknown>): void {
     Object.assign(this.pending, fields);
   }
 
+  /** Discard any unconsumed annotation. */
+  clearAnnotation(): void {
+    this.pending = {};
+  }
+
   write(event: string, fields: Record<string, unknown>): void {
+    const pending = this.pending;
+    this.clearAnnotation();
     if (this.disabled) return;
     if (event === "decision" && this.sampleRate > 1) {
       this.seenDecisions += 1;
@@ -56,19 +66,16 @@ export class TraceSink {
       schema: TRACE_FORMAT,
       ts: new Date().toISOString(),
       event,
-      ...this.pending,
+      ...pending,
       ...fields,
     };
-    this.pending = {};
     if (this.redact && typeof row.text === "string") {
       row.text = createHash("sha256").update(row.text).digest("hex").slice(0, 16);
     }
     try {
       if (this.bytes >= this.maxBytes) this.rotate();
       const line = JSON.stringify(row) + "\n";
-      const fh = openSync(this.path, "a");
-      appendFileSync(fh, line, "utf8");
-      closeSync(fh);
+      appendFileSync(this.path, line, "utf8");
       this.bytes = existsSync(this.path) ? statSync(this.path).size : 0;
     } catch (err) {
       this.disable(`trace sink ${this.path} failed (${err}); tracing disabled`);
@@ -121,7 +128,10 @@ export function decisionFields(
   req: RoutingRequest,
   decision: Decision,
 ): Record<string, unknown> {
-  const picked = decision.candidates[0] ?? null;
+  const picked = decision.candidates.find(
+    (candidate) => candidate.modelId === decision.modelId
+      && candidate.backendId === decision.backendId,
+  ) ?? null;
   return {
     model_id: decision.modelId,
     backend_id: decision.backendId,
@@ -144,6 +154,7 @@ export function decisionFields(
           cost_usd: picked.costUsd,
           latency_ms: picked.latencyMs,
           affinity: picked.affinity,
+          switch_cost_usd: picked.switchCostUsd,
         }
       : null,
     n_candidates: decision.candidates.length,
@@ -164,8 +175,11 @@ export function usageFields(
     outputTokens?: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    cacheMissTokens?: number;
+    cacheWrite1hTokens?: number;
   },
   costUsd: number | null,
+  correlation: { request_id?: string; backend_id?: string } = {},
 ): Record<string, unknown> {
   return {
     session_key: sessionKey,
@@ -174,6 +188,105 @@ export function usageFields(
     output_tokens: Number(usage.outputTokens ?? 0),
     cache_read_tokens: Number(usage.cacheReadTokens ?? 0),
     cache_write_tokens: Number(usage.cacheWriteTokens ?? 0),
+    ...(usage.cacheMissTokens != null ? { cache_miss_tokens: usage.cacheMissTokens } : {}),
+    ...(usage.cacheWrite1hTokens != null ? { cache_write_1h_tokens: usage.cacheWrite1hTokens } : {}),
     cost_usd: costUsd,
+    // Only callers who know the execution being reported can set these.
+    ...(correlation.request_id !== undefined ? { request_id: correlation.request_id } : {}),
+    ...(correlation.backend_id !== undefined ? { backend_id: correlation.backend_id } : {}),
+  };
+}
+
+// Gateway-native logs are a different surface from the raw training trace.
+// Never spread the response payload or arbitrary reasons into these logs.
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+~%-]{0,127}$/;
+const WORKLOADS = ["agent", "chat", "rag", "batch", "code", "vision", "unknown"];
+const WORKLOAD_SOURCES = ["explicit_tag", "agent_profile", "fingerprint",
+  "structural", "classifier", "default"];
+const TTL_SEGMENTS = ["tools", "system", "retrieved", "history", "user"];
+
+function safeId(value: unknown): string | null {
+  // Match the entire value, including rejecting any trailing line terminators.
+  return typeof value === "string" && SAFE_ID.exec(value)?.[0] === value ? value : null;
+}
+
+function finite(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function choice(value: unknown, options: readonly string[]): string | null {
+  return typeof value === "string" && options.includes(value) ? value : null;
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function candidateExplanation(row: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (row === null) return null;
+  return {
+    model_id: safeId(row.model_id),
+    backend_id: safeId(row.backend_id),
+    score: finite(row.score),
+    estimated_quality: finite(row.quality),
+    estimated_cost_usd: finite(row.cost_usd),
+    estimated_latency_ms: finite(row.latency_ms),
+    affinity: finite(row.affinity),
+    estimated_switch_cost_usd: finite(row.switch_cost_usd),
+  };
+}
+
+/** Project a /decide wire payload into a bounded, prompt-free routing log.
+ * Same schema/allowlist as Python's gateway_explanation. IDs must identify
+ * non-sensitive configured names or opaque request IDs; never credentials.
+ * Unknown values are null, and cost/latency/quality are estimates, not bills.
+ */
+export function gatewayExplanation(
+  value: unknown,
+  requestId?: string,
+): Record<string, unknown> {
+  const payload = record(value) ? value : {};
+  const modelId = payload.model_id, backendId = payload.backend_id;
+  const validPair = typeof modelId === "string" && typeof backendId === "string";
+  const rawCandidates = payload.candidates;
+  const candidates = Array.isArray(rawCandidates) ? rawCandidates : [];
+  let selected: Record<string, unknown> | null = null;
+  let alternative: Record<string, unknown> | null = null;
+  for (const candidate of candidates) {
+    if (!record(candidate)) continue;
+    const model = candidate.model_id, backend = candidate.backend_id;
+    if (typeof model !== "string" || typeof backend !== "string") continue;
+    if (validPair && model === modelId && backend === backendId) {
+      selected ??= candidate;
+    } else {
+      alternative ??= candidate;
+    }
+    if (selected !== null && alternative !== null) break;
+  }
+  const ttls: Record<string, string> = {};
+  if (record(payload.ttl_by_segment)) {
+    for (const segment of TTL_SEGMENTS) {
+      const ttl = choice(payload.ttl_by_segment[segment], ["5m", "1h"]);
+      if (ttl !== null) ttls[segment] = ttl;
+    }
+  }
+  const flag = (key: string): boolean | null =>
+    typeof payload[key] === "boolean" ? payload[key] as boolean : null;
+  return {
+    schema: GATEWAY_EXPLANATION_FORMAT,
+    request_id: safeId(requestId),
+    model_id: safeId(modelId),
+    backend_id: safeId(backendId),
+    workload: choice(payload.workload, WORKLOADS),
+    workload_source: choice(payload.workload_source, WORKLOAD_SOURCES),
+    workload_confidence: finite(payload.workload_confidence),
+    is_first_turn: flag("is_first_turn"),
+    reused_session: flag("reused_session"),
+    switched: flag("switched"),
+    stranded: flag("stranded"),
+    ttl_recommendation: ttls,
+    candidate_count: Array.isArray(rawCandidates) ? rawCandidates.length : null,
+    selected: candidateExplanation(selected),
+    ranked_alternative: validPair ? candidateExplanation(alternative) : null,
   };
 }

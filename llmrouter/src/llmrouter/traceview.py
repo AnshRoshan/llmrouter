@@ -14,6 +14,7 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+import math
 import os
 import statistics
 from collections import Counter
@@ -94,11 +95,33 @@ def iter_events(path: str) -> Iterator[dict[str, Any]]:
             continue
 
 
+def _priced_usage_cost(row: Mapping[str, Any]) -> float | None:
+    """A known nonnegative modeled price, distinct from unpriced usage."""
+    value = row.get("cost_usd")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        amount = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
+def format_cost_subtotal(value: float | None) -> str:
+    """Format a priced usage subtotal without rounding tiny prices to zero."""
+    if value is None or not math.isfinite(value):
+        return "unknown"
+    if 0 < value < 1e-6:
+        return "<$0.000001"
+    return f"${value:,.6f}"
+
+
 def summarize(path: str) -> dict[str, Any]:
     """One streaming pass -> the aggregate behind `trace summarize`/`report`.
 
-    Real cost and real latency live in USAGE events (the execution layer folds
-    provider counters back); decision events carry the pick and its estimate.
+    Usage events carry provider counters, cost priced off the cards (not a
+    billing export) and measured latency when available; decision events carry
+    the pick and its estimate.
     """
     events = Counter()
     mix: Counter = Counter()
@@ -107,7 +130,8 @@ def summarize(path: str) -> dict[str, Any]:
     sessions: Counter = Counter()
     first_ts = last_ts = None
     cost_total = 0.0
-    cache_read = cache_write = 0
+    priced_rows = 0
+    cache_read = cache_write = cache_miss = 0
     latencies: list[float] = []
     reused = switched = 0
     outcome_sum = 0.0
@@ -131,9 +155,17 @@ def summarize(path: str) -> dict[str, Any]:
             for r in row.get("reasons") or []:
                 reasons[r] += 1
         elif event == "usage":
-            cost_total += row.get("cost_usd") or 0.0
+            cost = _priced_usage_cost(row)
+            if cost is not None:
+                cost_total += cost
+                priced_rows += 1
             cache_read += row.get("cache_read_tokens") or 0
-            cache_write += row.get("cache_write_tokens") or 0
+            writes = row.get("cache_write_tokens") or 0
+            cache_write += writes
+            misses = row.get("cache_miss_tokens")
+            # New adapters explicitly report misses, including unbilled misses
+            # on implicit caches. Older traces used cache writes as a proxy.
+            cache_miss += misses if misses is not None else writes
             lat = row.get("latency_ms")
             if isinstance(lat, (int, float)):
                 latencies.append(float(lat))
@@ -145,7 +177,13 @@ def summarize(path: str) -> dict[str, Any]:
             outcome_sum += value
             outcome_n += 1
 
-    cache_total = cache_read + cache_write
+    cache_total = cache_read + cache_miss
+    usage_rows = events.get("usage", 0)
+    # Preserve sub-micro-dollar prices rather than silently rounding to zero.
+    priced_total = None
+    if priced_rows and math.isfinite(cost_total):
+        priced_total = (cost_total if 0 < cost_total < 1e-6
+                        else round(cost_total, 6))
     return {
         "file": path,
         "first_ts": first_ts,
@@ -162,9 +200,15 @@ def summarize(path: str) -> dict[str, Any]:
         "cache": {
             "read_tokens": cache_read,
             "write_tokens": cache_write,
+            "miss_tokens": cache_miss,
             "hit_rate": round(cache_read / cache_total, 4) if cache_total else None,
         },
-        "cost_usd": round(cost_total, 6),
+        "cost_usd": priced_total,  # subtotal of priced rows, not provider billing
+        "cost_coverage": {
+            "usage_rows": usage_rows,
+            "priced_rows": priced_rows,
+            "unpriced_rows": usage_rows - priced_rows,
+        },
         "latency_ms": {
             "n": len(latencies),
             "p50": round(statistics.median(latencies), 2) if latencies else None,
@@ -315,31 +359,32 @@ def _page(title: str, subtitle: str, body: str) -> str:
 
 
 def _cost_over_time_svg(path: str) -> str:
-    """Cost per minute from usage events, as a minimal SVG sparkline-bars."""
+    """Priced usage subtotal per minute; unpriced rows are not zero bars."""
     buckets: Counter = Counter()
-    first_min = None
     for row in iter_events(path):
         if row.get("event") != "usage":
+            continue
+        cost = _priced_usage_cost(row)
+        if cost is None:
             continue
         try:
             minute = datetime.fromisoformat(str(row["ts"]).replace("Z", "+00:00")
                                             ).strftime("%Y-%m-%d %H:%M")
         except (ValueError, KeyError):
             continue
-        buckets[minute] += row.get("cost_usd") or 0.0
-        if first_min is None or minute < first_min:
-            first_min = minute
-    if not buckets:
-        return '<div class="foot">no usage events</div>'
-    minutes = sorted(buckets)
-    peak = max(buckets.values()) or 1e-12
+        buckets[minute] += cost
+    minutes = sorted(minute for minute, amount in buckets.items()
+                     if math.isfinite(amount))
+    if not minutes:
+        return '<div class="foot">no priced usage rows to plot</div>'
+    peak = max(buckets[minute] for minute in minutes) or 1e-12
     span_w, span_h, bw = 900, 90, max(3, 880 // max(1, len(minutes)))
     bars = []
     for i, m in enumerate(minutes):
         h = buckets[m] / peak * (span_h - 16)
         bars.append(f"<rect x='{6 + i * bw:.0f}' y='{span_h - 6 - h:.0f}' "
                     f"width='{bw - 2}' height='{max(1, h):.0f}' fill='#3b6bff' "
-                    f"rx='2'><title>{_esc(m)}  ${buckets[m]:.6f}</title></rect>")
+                    f"rx='2'><title>{_esc(m)}  {_esc(format_cost_subtotal(buckets[m]))}</title></rect>")
     return (f"<svg viewBox='0 0 {span_w} {span_h}' style='width:100%;display:block'>"
             + "".join(bars)
             + f"<text x='6' y='{span_h - 6 + 0}' fill='#71717a' font-size='10' "
@@ -353,10 +398,19 @@ def render_report_html(summary: Mapping[str, Any]) -> str:
     cache = summary.get("cache", {})
     lat = summary.get("latency_ms", {})
     decisions = events.get("decision", 0)
+    coverage = summary.get("cost_coverage")
+    if isinstance(coverage, Mapping):
+        priced = coverage.get("priced_rows", 0)
+        total = coverage.get("usage_rows", 0)
+        cost_note = (f"{priced}/{total} usage rows priced from configured cards. "
+                     "Subtotal excludes unpriced rows; it is not a billed amount.")
+    else:
+        cost_note = "Pricing coverage unavailable in this older summary."
     body = [
         "<div class='grid'>",
         _cell("decisions", decisions),
-        _cell("cost (usage)", f"${summary.get('cost_usd', 0):,.6f}", "acc"),
+        _cell("modeled cost subtotal",
+              format_cost_subtotal(_priced_usage_cost(summary)), "acc"),
         _cell("cache hit rate",
               f"{cache.get('hit_rate') * 100:.1f}%" if cache.get("hit_rate")
               is not None else "n/a", "ok"),
@@ -369,7 +423,8 @@ def render_report_html(summary: Mapping[str, Any]) -> str:
         _bars(list(summary.get("routing_mix", {}).items())), "</div>",
         "<div class='card'><h2>workload split</h2>",
         _bars(list(summary.get("per_workload", {}).items())), "</div>",
-        "<div class='card'><h2>cost over time (usage, $/minute)</h2>",
+        "<div class='card'><h2>priced usage subtotal over time ($/minute)</h2>",
+        "<p class='foot'>" + _esc(cost_note) + "</p>",
         _cost_over_time_svg(str(summary.get("file", ""))), "</div>",
         "<div class='card'><h2>top reasons</h2>",
         _table(["reason", "count"],
