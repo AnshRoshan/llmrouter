@@ -28,6 +28,7 @@ const engine = new PolicyEngine(
 
 const $ = (id) => document.getElementById(id);
 
+let initialExample = true;
 function route() {
   const prompt = $("demo-prompt").value.trim() || "hello";
   const system = $("demo-system").value;
@@ -66,10 +67,12 @@ function route() {
     $("demo-out").innerHTML =
       `<div class="demo-fail"><span class="df-title">unroutable</span>` +
       `<span class="df-msg">${esc(err.message)}</span></div>`;
+    if (!initialExample) globalThis.route3DReset?.();
     return;
   }
   const decideMs = performance.now() - t0;
   render(decision, decideMs);
+  if (!initialExample) globalThis.route3DSetSelected?.(decision.modelId, decision.backendId);
 }
 
 function render(d, decideMs) {
@@ -152,3 +155,4 @@ for (const id of ["demo-prompt", "demo-workload", "demo-session",
   if (el) el.addEventListener("input", rerouteSoon);
 }
 route();
+initialExample = false;
