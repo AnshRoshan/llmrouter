@@ -30,3 +30,6 @@ export { VERSION } from "./version.js";
 
 // Opt-in gateway outcome protocol; the HTTP endpoint is not enabled.
 export * from "./outcomes.js";
+
+// Guarded final-served affinity learning (opt-in, not HTTP).
+export * from "./final_affinity.js";
