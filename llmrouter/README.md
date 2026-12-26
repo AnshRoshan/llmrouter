@@ -286,7 +286,7 @@ decision.model_id, decision.backend_id, decision.ttl_by_segment
 ## The CLI: `explain` / `calibrate` / `eval` / `train` / `serve` / `trace`
 
 A router you cannot interrogate is a router you cannot trust. The CLI runs the
-pure decision layer — no keys, no network:
+default pure decision layer — no keys or upstream calls for these examples:
 
 ```bash
 python -m llmrouter explain --system "You are a support bot" --prompt "hi"
@@ -306,9 +306,9 @@ python -m llmrouter serve --port 8787   # HTTP decide-sidecar for your gateway
   quality-prior rank), `expected_workload` (tests the classifier ladder),
   `expect_reused_session` / `expect_switch` (affinity on session sequences),
   and `pair_id`+`perturbed` (surface perturbations must not flip the pick).
-  With `--ci` it **exits non-zero** when quality drops below the floor, cases
+  With `--ci` it **exits non-zero** when estimated quality drops below the floor, cases
   become unroutable, any assertion fails, or the decision p50 exceeds 10 ms —
-  the pre-merge gate for any routing change. `--baseline report.json` adds the
+  the CI fixture gate for routing changes. `--baseline report.json` adds the
   **drift gate**: quality, selection rate, savings, and violation counts must
   not regress against a committed report (`--write-baseline` accepts an
   intentional change). A versioned engine-contract suite ships in
@@ -403,8 +403,8 @@ keeping the full schema. CSV remains an export format for spreadsheets
 
 ### The trace
 
-Pass a `TraceSink` and every decision, usage report, and feedback judgement is
-appended to one JSONL flight recorder — audit log and training corpus in the
+Pass a `TraceSink` and recorded decisions, usage reports, and feedback judgements
+are appended to one JSONL flight recorder — audit log and training corpus in the
 same file (`llmrouter train` reads it directly):
 
 ```python
@@ -413,9 +413,10 @@ router = Router.pure(trace=TraceSink("trace.jsonl"))
 ```
 
 Each row carries `schema: llmrouter-trace-v1`, a timestamp, and an event
-discriminator (`decision` | `usage` | `feedback`) with the full auditable
-fields of `Decision.to_payload` — the same shapes the TypeScript sidecar
-writes, so either runtime feeds the same parser. A failing sink degrades to
+discriminator (`decision` | `usage` | `feedback`). Decision rows record the
+selected pair and its estimates, reasons and session metadata; they are not
+the complete `Decision.to_payload` candidate list. The TypeScript sidecar
+writes compatible JSONL records. A failing sink degrades to
 one stderr warning; it never breaks routing. On the sidecar:
 `llmrouter serve --trace trace.jsonl`, with `--trace-max-mb` / `--trace-files`
 (rotation), `--trace-sample N` (trace every Nth decision; usage/feedback are
@@ -437,12 +438,20 @@ dashboard of `stats()` that refreshes every 5 seconds, zero JS — and
 **`GET /metrics`** — Prometheus text exposition (`llmrouter_decisions_total`,
 `llmrouter_cost_usd_total`, `llmrouter_cache_hit_rate`,
 `llmrouter_backend_circuit_open`, …), so Grafana or any scraper picks it up
-with a plain HTTP check. Gateway correlation: `POST /decide` accepts an
-optional top-level `"request_id"`, echoed into the trace event and back as an
-`X-Request-Id` response header, so gateway logs and trace rows join on one key.
+with a plain HTTP check. Sidecar live cost counters do not represent gateway
+billing or necessarily include previous-turn usage; use priced trace
+observations and the gateway's actual billing records. Gateway correlation: `POST /decide` accepts an
+optional top-level `"request_id"` on a single request, echoed in its
+successful decision trace row (if retained after sampling) and back as an
+`X-Request-Id` header. Batch items may carry their own IDs. A sampled or failed
+decision can have no decision row; previous-turn usage must not inherit the
+current decision's ID.
 
-Traces contain prompt text (that is what makes them replayable as training
-data) unless `--trace-redact` — point the sink somewhere with sane permissions.
+Raw traces can contain prompt text, free-form reasons, and session/client
+identifiers. `--trace-redact` hashes the text field only, at the cost of
+trainability; it is not blanket PII or credential redaction. Set restrictive
+file permissions and retention, use non-sensitive opaque IDs, and never
+place provider credentials in a decision payload.
 
 ```python
 router.stats()
@@ -480,7 +489,8 @@ a model with no feedback behaves exactly like before; the learned delta only
 talks as loudly as its sample count earns. The feature vector is 17 bounded
 numbers derived from the request shape — the inference is 17 multiply-adds,
 so it stays inside the zero-dependency cold-path rule. The Node engine loads
-the same checkpoint and decides identically (asserted by `scripts/parity.mjs`).
+the same checkpoint; `scripts/parity.mjs` checks covered fixture decisions.
+Real-provider quality and universal runtime equivalence are not established.
 
 ## Streaming
 
@@ -504,8 +514,10 @@ router = Router.with_defaults(..., state_store=FileStateStore("state.json"))
 ```
 
 Without it, a restart converts a warm cache into a cold one the router thinks
-is cold. The format (`llmrouter-state-v1`) is shared with the Node engine, so
-replicas in either language can follow the same file.
+is cold. The format (`llmrouter-state-v1`) is shared with the Node engine and covered
+restore fixtures. Format compatibility is not concurrent shared-file safety.
+Use one writer per state file and separately manage shared state and session
+identity across workers.
 
 ## The decide-sidecar (`serve`)
 
@@ -514,8 +526,14 @@ Running your own gateway (LiteLLM, Bifrost, Envoy, your proxy)? Point it at
 full Decision (pair, TTLs, candidate scores, reasons); `GET /stats` and
 `GET /healthz` complete the surface. Binds localhost by default, `--token` for
 bearer auth, `--state` to keep affinity durable, `--trace` for the JSONL
-flight recorder, and a following request's `observed_usage` feeds the provider
-counters back into the learned hit rate — decide with us, execute wherever.
+flight recorder. The gateway owns execution, provider credentials, retries,
+rate limits, policy and billing. A following request's `observed_usage` feeds
+the prior completed turn's provider counters back into the learned hit rate,
+only when the previous selected pair actually served the known serialized
+session. Do not submit usage for failed, ambiguous or speculative decisions,
+or retransmit observations after an ambiguous HTTP retry; v1 feedback is not
+retry-idempotent. A usage trace price is
+modeled from configured price cards, not a billed amount.
 
 ## The laptop is a backend: Ollama and self-hosted fleets
 
@@ -550,15 +568,16 @@ no cache counters, so those sessions lean on the workload priors.
 
 The decision engine is also available for Node.js: [`npm/llmrouter`](../npm/llmrouter)
 (`npm install llmrouter`) is a zero-dependency TypeScript port of this package's
-decision layer — same price cards, same formulas, same decisions, asserted by a
-paired test suite. The documentation site in [`website/`](../website) covers
+decision layer — shared price cards, formulas and parity checks for covered
+fixtures, not a guarantee of identical decisions for all requests or states.
+The documentation site in [`website/`](../website) covers
 both packages side by side.
 
 ## Development
 
 ```bash
 pip install -e ".[dev]"
-pytest            # 252 tests
+pytest            # run the current Python suite
 ```
 
 ## Caveats
@@ -570,8 +589,9 @@ pytest            # 252 tests
   (see `../research/11-market-landscape-2026.md`).
 - **Quality priors are placeholders.** Calibrate them on your own traffic; the
   bundled numbers are not benchmarks.
-- **The session store is in-process.** For multi-process deployments, back it
-  with Redis — affinity is only useful if the state is shared.
+- **The session store is in-process.** Distributed state and synchronized
+  multi-worker routing require an external integration; a shared snapshot file
+  is not a distributed coordinator.
 - **TTLs do not translate across providers.** A `cache_control` ttl is dropped
   toward OpenAI, which has its own `prompt_cache_options`. The TTL decision is
   backend-specific.
@@ -612,7 +632,9 @@ Bifrost's CVE-2026-90898 define what an LLM gateway must NOT do; see
 `../research/12-security-posture.md` for the mapping. In short: zero runtime
 dependencies, no eval/templates/plugin-loading, loopback-only by default
 (non-loopback binds without a token are refused), constant-time bearer auth,
-body/batch/concurrency caps, terse errors, and keys that never touch logs.
+and body/batch/concurrency caps. Do not put provider
+keys, secrets or sensitive identifiers in prompts, routing payloads, or raw
+trace fields; the optional trace text hash is not comprehensive redaction.
 
 ## License
 
