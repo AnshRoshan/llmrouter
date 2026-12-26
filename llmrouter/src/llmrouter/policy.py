@@ -286,6 +286,8 @@ class PolicyEngine:
         )
         gen_s = req.expected_generation_s or 0.0
         turns = req.expected_turns or TURNS_PRIOR.get(workload, 5)
+        # Estimated inclusive request horizon. Legacy session lookups may
+        # advance turns_seen; exact completed-turn accounting is separate.
         turns_remaining = max(1, turns - (session.turns_seen if session else 0))
 
         # ---- 3. affinity ---------------------------------------------- #
@@ -364,7 +366,7 @@ class PolicyEngine:
                 if (session is not None and not is_warm and cache_eligible
                         and not rule_f_invalidated):
                     switch_cost = self._switch_cost(
-                        session, card, prefix_tokens, workload
+                        session, card, prefix_tokens, workload, at_utc
                     )
 
                 quality = self._quality(card, workload, features)
@@ -478,6 +480,11 @@ class PolicyEngine:
                     verdict = economics.evaluate_switch(
                         cur, tgt, prefix_tokens, turns_remaining,
                         already_switched=session.already_switched,
+                        at_utc=at_utc,
+                        current_cold=rule_f_invalidated or not any(
+                            (s.candidate.model_id, s.candidate.backend_id)
+                            == (session.pinned_model, session.pinned_backend) for s in scored
+                        ),
                     )
                     if verdict.should_switch:
                         switched = True
@@ -507,21 +514,7 @@ class PolicyEngine:
                     current=session.pinned_backend,
                 ) or chosen_backend
 
-        # ---- 6. TTL policy per breakpoint ------------------------------ #
-        segment_tokens = self.segment_tokens(req, prefix_tokens)
-        # Under a strict pair allowlist the final sticky selection is known
-        # eligible; generate TTL instructions for that chosen model.
-        sem = (self.prices.require(chosen_model).cache
-               if req.constraints.allowed_pairs is not None else best.card.cache)
-        ttl_by_segment = economics.choose_ttl_by_segment(
-            sem, segment_tokens, gap_s, gen_s
-        )
-        if sem.supports_mixed_ttl and any(v == "1h" for v in ttl_by_segment.values()):
-            reasons.append(
-                f"mixed TTL: {', '.join(k.value + '=' + v for k, v in ttl_by_segment.items())}"
-            )
-
-        # ---- 7. build the decision ------------------------------------ #
+        # ---- 6. Resolve the final eligible pair ----------------------- #
         ordered = tuple(s.candidate for s in scored)
         final = next(
             (c for c in ordered
@@ -547,6 +540,18 @@ class PolicyEngine:
                     )
             chosen_backend = final.backend_id
 
+        # ---- 7. TTL uses the actual selected model --------------------- #
+        # A sticky or fallback choice can differ from the ranked leader.
+        sem = self.prices.require(final.model_id).cache
+        ttl_by_segment = {
+            key: ttl for key, ttl in economics.choose_ttl_by_segment(
+                sem, self.segment_tokens(req, prefix_tokens), gap_s, gen_s
+            ).items() if ttl in sem.ttl_options
+        }
+        if sem.supports_mixed_ttl and any(v == "1h" for v in ttl_by_segment.values()):
+            reasons.append(
+                f"mixed TTL: {', '.join(k.value + '=' + v for k, v in ttl_by_segment.items())}"
+            )
         return Decision(
             model_id=final.model_id,
             backend_id=final.backend_id,
@@ -631,16 +636,12 @@ class PolicyEngine:
         return base + queue + cold
 
     def _switch_cost(self, session: SessionPolicy, tgt: PriceCard,
-                     prefix_tokens: int, workload: WorkloadClass) -> float:
-        """Cost of abandoning the warm cache: a cold write on the target.
-
-        Note this is provider-specific in a way that surprises people: OpenAI
-        charges no write premium, so switching onto an OpenAI-backed model is
-        nearly free, while Anthropic charges 1.25×.
-        """
+                     prefix_tokens: int, workload: WorkloadClass,
+                     at_utc: datetime | None = None) -> float:
+        """Modeled cold-write charge on the eligible target prefix."""
         if workload == WorkloadClass.BATCH:
             return 0.0
-        return tgt.cache_write_cost(prefix_tokens, "5m")
+        return tgt.cache_write_cost(prefix_tokens, "5m", at_utc=at_utc)
 
     def segment_tokens(self, req: RoutingRequest,
                         prefix_tokens: int) -> dict[SegmentKind, int]:

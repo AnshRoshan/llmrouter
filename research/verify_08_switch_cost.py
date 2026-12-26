@@ -29,12 +29,12 @@ def switch_cost_formula(S: int, cur: CachePricing, tgt: CachePricing) -> float:
 
 
 def per_turn_saving(S: int, cur: CachePricing, tgt: CachePricing) -> float:
-    return (cur.base_input_per_tok - tgt.base_input_per_tok) * cur.read_mult * S
+    return (cur.base_input_per_tok * cur.read_mult - tgt.base_input_per_tok * tgt.read_mult) * S
 
 
 def break_even_turns(cur: CachePricing, tgt: CachePricing) -> float:
-    """R* from 08 §8.3. Note: prices the migration against a READ on the old model."""
-    denom = (cur.base_input_per_tok - tgt.base_input_per_tok) * cur.read_mult
+    """R*: following reads after the migration request, with each model’s rates."""
+    denom = cur.base_input_per_tok * cur.read_mult - tgt.base_input_per_tok * tgt.read_mult
     if denom <= 0:
         return float("inf")
     return (tgt.base_input_per_tok * tgt.write_mult - cur.base_input_per_tok * cur.read_mult) / denom
@@ -74,8 +74,11 @@ results.append(("saving", f"{100 * (1 - sw5 / stay30):.1f}%", "corrected: 30.9%"
 
 # OpenAI-backed target: no write premium
 oai_target = CachePricing(0.50 / 1e6, 1.00, 0.10)
-results.append(("R* Sonnet->OpenAI-backed (no write premium)",
-                f"{break_even_turns(sonnet, oai_target):.2f} turns", "doc says 0.8"))
+oai_legacy = CachePricing(0.50 / 1e6, 1.00, 0.50)
+results.append(("R* Sonnet->OpenAI-backed 90% read discount",
+                f"{break_even_turns(sonnet, oai_target):.2f} followups", "0.80 (2 inclusive)"))
+results.append(("R* Sonnet->OpenAI-backed 50% read discount",
+                f"{break_even_turns(sonnet, oai_legacy):.2f} followups", "4.00 (5 inclusive)"))
 
 # Oscillation: A->B->A->B on a 50k prefix = 4 cold writes
 osc = 4 * S * sonnet.base_input_per_tok * sonnet.write_mult
@@ -101,6 +104,9 @@ assert abs(r_star - 4.75) < 0.01, r_star
 assert abs(stay30 - 0.6225) < 0.0001, stay30
 assert abs(sw5 - 0.4300) < 0.0001, sw5
 assert abs(break_even_turns(sonnet, oai_target) - 0.8) < 0.01
+assert abs(break_even_turns(sonnet, oai_legacy) - 4.0) < 0.01
+assert prefix_cost(S, oai_legacy, 2) > 2 * S * sonnet.base_input_per_tok * sonnet.read_mult
+assert abs(prefix_cost(S, oai_legacy, 5) - 5 * S * sonnet.base_input_per_tok * sonnet.read_mult) < 1e-12
 assert abs(osc - 0.75) < 0.0001, osc
 assert osc > stay30, "oscillation should exceed the cost of never switching"
 assert abs(five_min - 2.0025) < 0.0001, five_min

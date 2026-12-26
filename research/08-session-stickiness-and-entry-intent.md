@@ -101,22 +101,24 @@ Notation, per session with `S` tokens of shared prefix and `T` turns:
 |---|---|
 | `c`, `c'` | base **input** $/token, current model / target model |
 | `w'` | cache-**write** multiplier of the target model's provider + TTL tier |
-| `r` | cache-**read** multiplier (0.1 Anthropic, 0.1 or 0.5 OpenAI by model) |
-| `R` | turns remaining after the switch |
+| `r`, `r'` | current / target cache-**read** multipliers (model-specific) |
+| `N=T−k` | inclusive remaining requests on the target (migration + following reads) |
+| `R=N−1` | subsequent reads after the migration request |
 
 Cost of the cached portion of the prefix:
 
 ```
 stay:          S·c·( w + (T−1)·r )
-switch at k:   S·c·( w + (k−1)·r ) + S·c'·( w' + R·r )        R = T − k
+switch at k:   S·c·( w + (k−1)·r ) + S·c'·( w' + (N−1)·r' )    N = T − k
 ```
 
-One-time cost of switching = `S·(c'·w' − c·r)`; per-turn saving = `(c − c')·r·S`. Therefore:
+One-time cost of switching = `S·(c'·w' − c·r)`; per-following-turn saving =
+`(c·r − c'·r')·S`. Therefore (issue #46 cross-provider correction):
 
 ```
                     c'·w' − c·r
-  R* = ─────────────────────────────────────         ← turns needed to pay back a migration
-              (c − c')·r
+  R* = ─────────────────────────────────────         ← following reads needed AFTER migration
+              c·r − c'·r'
 ```
 
 ### Worked: Sonnet → Haiku, 50k-token prefix, Anthropic pricing
@@ -125,7 +127,7 @@ One-time cost of switching = `S·(c'·w' − c·r)`; per-turn saving = `(c − c
 illustrative choice, not measured):
 
 ```
-R* = (1·1.25 − 3·0.1) / ((3 − 1)·0.1) = 0.95 / 0.2 = 4.75 turns
+R* = (1·1.25 − 3·0.1) / (3·0.1 − 1·0.1) = 0.95 / 0.2 = 4.75 following reads
 ```
 
 Cross-check by direct summation over `T = 30` turns (switch at `k = 5` ⇒ 5 turns on Sonnet, 25 on
@@ -144,19 +146,27 @@ saving  : 30.9% of the cached-input line
 > convention is now asserted in the script (`stay_turns + remaining == total_turns`) so it cannot
 > drift back.
 
-(The two disagree slightly because `R*` prices the migration against a *read* on the old model, not
-against an uncached write; the direct sum is the trustworthy one. Ship the direct sum.)
+The migration request itself consumes one turn. From an already warm source,
+4.75 following reads means at least 6 inclusive remaining requests. The direct
+sum remains the check on the amortization decision.
 
 ### Now the same switch onto an OpenAI-backed target
 
-`w' = 1.0` (no write premium, pre-GPT-5.6), `c' = $0.5/M` hypothetical:
+`w' = 1.0` (no write premium, pre-GPT-5.6), `c' = $0.5/M` hypothetical.
+The result depends on that target's own cache discount:
 
 ```
-R* = (0.5·1.0 − 3·0.1) / ((3 − 0.5)·0.1) = 0.2 / 0.25 = 0.8 turns
+r'=0.1: R* = (0.5·1.0 − 3·0.1) / (3·0.1 − 0.5·0.1) = 0.8 following reads
+r'=0.5: R* = (0.5·1.0 − 3·0.1) / (3·0.1 − 0.5·0.5) = 4.0 following reads
 ```
 
-**The migration pays back inside a single turn.** Rule B's absolute would have forbidden the single
-cheapest move available.
+The earlier 0.8 value assumed identical read multipliers and omitted the
+migration request from the horizon. That case needs 2 inclusive requests;
+the legacy 50%-read tier needs 5. If a target's warmed price is equal to or
+greater than the current warmed price, it offers no recurring prefix saving.
+This corrects the earlier blanket "inside a single turn" conclusion without
+restoring Rule B's absolute ban. These are illustrative prefix-only modeled
+costs, not provider invoices or whole-task savings.
 
 ### And the case that genuinely loses money — oscillation
 
@@ -322,8 +332,8 @@ change mid-session**, and the router must not thrash when it does.
 |---|---|---|
 | `workload_class` unchanged | stay pinned | default |
 | classifier now disagrees, confidence < τ_high | **stay pinned**, log disagreement | a cheap correction signal is not worth a cache write |
-| classifier disagrees, confidence ≥ τ_high, **and** `R_remaining ≥ R*` | migrate **once**, set `switched_at`, forbid return | amortization test passes |
-| classifier disagrees, `R_remaining < R*` | stay pinned, log as `stranded` | migration cannot pay back — this is a real, measurable loss you should surface |
+| classifier disagrees, confidence ≥ τ_high, **and** `N_remaining−1 ≥ R*` | migrate **once**, set `switched_at`, forbid return | amortization test passes |
+| classifier disagrees, `N_remaining−1 < R*` | stay pinned, log as `stranded` | migration cannot pay back — this is a real, measurable loss you should surface |
 | explicit trigger (tool failure, verification drift — arXiv:2607.11399) | prefer a **sub-agent** on a stronger model over a mid-session switch | `07` §7.2(a); the sub-agent gets its own fresh prefix, so no write penalty on the parent session |
 | task boundary / new sub-agent | re-decide freely | no cache to lose |
 | **any** migration request when `switched_at` is set | **refuse** (no-oscillation lock) | §8.3 — oscillation costs more than never routing |
@@ -489,7 +499,7 @@ revives it; §8.2 explains why turn 1 is different and step 40 is not.
    error, because it is invisible at request granularity.
 3. **Oscillation rate.** Count sessions with ≥2 migrations. Target: **exactly 0** (the lock enforces
    it, so a nonzero value is a bug).
-4. **`stranded` rate.** Fraction of sessions where `R_remaining < R*` at the moment a better model
+4. **`stranded` rate.** Fraction of sessions where `N_remaining−1 < R*` at the moment a better model
    became available.
 5. **Fingerprint cardinality per client.** Unbounded growth ⇒ the client's prompts contain volatile
    content ⇒ their cache is broken regardless of what the router does. Surface as a warning.

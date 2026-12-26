@@ -82,10 +82,10 @@ class TestBreakEven:
         # (1.0*1.25 - 3.0*0.1) / ((3.0-1.0)*0.1) = 4.75 turns
         assert break_even_turns(SONNET, HAIKU) == pytest.approx(4.75, abs=0.01)
 
-    def test_switch_onto_openai_pays_back_inside_one_turn(self):
-        # No write premium => 0.8 turns. This is why "never switch mid-session"
-        # is wrong as an absolute rule.
-        assert break_even_turns(SONNET, OPENAI_TARGET) == pytest.approx(0.8, abs=0.01)
+    def test_switch_onto_openai_uses_its_own_cached_read_price(self):
+        # Legacy target cache reads cost .50*0.5=.25/M, not .50*0.1.
+        # (.50*1-.3)/(.3-.25)=4 following reads (5 inclusive requests).
+        assert break_even_turns(SONNET, OPENAI_TARGET) == pytest.approx(4.0, abs=0.01)
 
     def test_more_expensive_target_never_pays_back(self):
         assert break_even_turns(HAIKU, SONNET) == float("inf")

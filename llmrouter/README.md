@@ -147,22 +147,27 @@ Never oscillate: four legs of A→B→A→B on a 50k prefix costs **more than ne
 routing at all**. A one-way migration is evaluated against
 
 ```
-R* = (c'·w' − c·r) / ((c − c')·r)      # turns needed to pay back
+R* = (c'·w' − c·r) / (c·r − c'·r')     # additional reads after migration
 ```
 
-which is why the policy is provider-specific: Anthropic charges a 1.25× cache
-write, **OpenAI charges none** — so with the bundled cards a migration from
-sonnet-class to haiku-class needs **4.75 turns** to pay back, while the same
-migration onto `gpt-mini-class` needs only **2.00**. On a cheaper OpenAI target
-the pay-back can fall inside a single turn.
+Each model uses its own effective input price and cache-read multiplier (r/r').
+With a warm eligible prefix, the numerator compares the target's cold write
+with the current read; evaluate the **inclusive** remaining request count minus
+the migration request against R*. With bundled illustrative rates, Sonnet-class
+to Haiku-class needs **4.75 following reads** (six total requests), while the
+same switch onto `gpt-mini-class` needs **2.00 following reads** (three total).
+A cheaper list price or no write premium does not make migration free: a
+target's warmed rate can still exceed the current model. Below a model's
+cache minimum, ordinary input rates replace cached rates. With a time stamp,
+the calculation freezes effective rates at that instant.
 
-Note the asymmetry: a migration onto a no-write-premium provider is nearly free,
-while oscillating between two Anthropic models is not. Four legs of A→B→A→B on a
-50k prefix costs **$0.75** against **$0.62** for never routing at all.
-
-If a migration cannot pay back in the turns remaining, the router stays put and
-increments a **`stranded`** counter, so you can see the money it wanted to save
-and could not.
+If a migration cannot pay back the modeled prefix cost within the estimated
+horizon, the router stays pinned and increments a **`stranded`** counter.
+This estimate does not establish whole-task savings: fresh input, generated
+output, quality, later price changes and the gateway's actual execution/billing
+can differ. Legacy session counters provide an estimated rather than exact
+remaining horizon (issue #45). Forced eligible-route failover remains
+independent of the cost amortization lock.
 
 ### 4. TTL chosen per prompt segment
 

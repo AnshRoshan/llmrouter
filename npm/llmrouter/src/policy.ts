@@ -238,6 +238,8 @@ export class PolicyEngine {
     const session = useSession ? this.sessions.get(stickyKey, now) : null;
     const pinnedModel = session?.pinnedModel ?? null;
     const pinnedBackend = session?.pinnedBackend ?? null;
+    // Estimated inclusive request horizon; legacy lookup-count semantics
+    // are not exact completed-turn accounting.
     const turnsRemaining = Math.max(1, turns - (session?.turnsSeen ?? 0));
 
     // ---- 3b. Rule F: cache-invalidating fields ----------------------------
@@ -293,7 +295,7 @@ export class PolicyEngine {
         let switchCost = 0.0;
         if (session && !isWarm && cacheEligible && !ruleFInvalidated) {
           if (workload !== WorkloadClass.Batch) {
-            switchCost = card.cacheWriteCost(prefixTokens, "5m");
+            switchCost = card.cacheWriteCost(prefixTokens, "5m", atUtc);
           }
         }
 
@@ -398,7 +400,9 @@ export class PolicyEngine {
         const tgt = best.card;
         if (cur && tgt) {
           const verdict = evaluateSwitch(
-            cur, tgt, prefixTokens, turnsRemaining, session.alreadySwitched,
+            cur, tgt, prefixTokens, turnsRemaining, session.alreadySwitched, atUtc,
+            ruleFInvalidated || !scored.some(s => s.candidate.modelId === session.pinnedModel
+              && s.candidate.backendId === session.pinnedBackend),
           );
           if (verdict.shouldSwitch) {
             switched = true;
@@ -430,21 +434,7 @@ export class PolicyEngine {
       }
     }
 
-    // ---- 6. TTL policy per breakpoint --------------------------------------
-    const segmentTokens = this.segmentTokens(req, prefixTokens);
-    const sem = req.constraints.allowedPairs !== undefined
-      ? this.prices.require(chosenModel).cache : best.card.cache;
-    const ttlBySegment = chooseTtlBySegment(sem, segmentTokens, gapS, genS);
-    if (
-      sem.supportsMixedTtl &&
-      [...ttlBySegment.values()].includes("1h")
-    ) {
-      reasons.push(
-        `mixed TTL: ${[...ttlBySegment.entries()].map(([k, v]) => `${k}=${v}`).join(", ")}`,
-      );
-    }
-
-    // ---- 7. build the decision ----------------------------------------------
+    // ---- 6. Resolve the final eligible pair ---------------------------
     const ordered = scored.map((s) => s.candidate);
     let final =
       ordered.find(
@@ -465,6 +455,16 @@ export class PolicyEngine {
         }
       }
       chosenBackend = final.backendId;
+    }
+
+    // ---- 7. TTL uses the actual selected model -------------------------
+    // A sticky/fallback choice may differ from the ranked leader.
+    const sem = this.prices.require(final.modelId).cache;
+    const ttlBySegment = new Map([...chooseTtlBySegment(
+      sem, this.segmentTokens(req, prefixTokens), gapS, genS,
+    ).entries()].filter(([, ttl]) => sem.ttlOptions.includes(ttl)));
+    if (sem.supportsMixedTtl && [...ttlBySegment.values()].includes("1h")) {
+      reasons.push("mixed TTL: " + [...ttlBySegment.entries()].map(([k, v]) => k + "=" + v).join(", "));
     }
 
     return new Decision(
