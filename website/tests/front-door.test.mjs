@@ -62,20 +62,122 @@ test("source-first install controls reference the exact visible code", () => {
   assert.match(script, /document\.getElementById\(b\.dataset\.clip\)\.textContent/);
 });
 
+// Exercise the shipped handlers, using the site's own destinations and tab groups.
+function loadPage(hash) {
+  const location = { hash };
+  const window = Object.assign(new EventTarget(), { scrollTo() {} });
+  const document = new EventTarget();
+  function element(dataset = {}) {
+    return Object.assign(new EventTarget(), {
+      dataset,
+      setAttribute(key, value) { this[key] = value; },
+      removeAttribute(key) { delete this[key]; },
+      focus() { document.activeElement = this; },
+    });
+  }
+
+  const views = attrs(/data-view="([^"]+)"/g).map(view => element({ view }));
+  const menus = attrs(/<nav\b[^>]*>([\s\S]*?)<\/nav>/g)
+    .map(nav => attrs(/data-dest="([^"]+)"/g, nav).map(dest => element({ dest })))
+    .filter(links => links.length);
+  const links = attrs(/data-ch="([^"]+)"/g).map(ch => element({ ch }));
+  const chapters = attrs(/data-content="([^"]+)"/g).map(content => {
+    const heading = element();
+    return Object.assign(element({ content }), { querySelector: () => heading });
+  });
+  const panels = new Map(attrs(/id="(qp-[^"]+)"/g).map(id => ["#" + id, { hidden: true }]));
+  const groups = attrs(/<div [^>]*class="switch"[^>]*>([\s\S]*?)<\/div>/g).map(group => {
+    const buttons = attrs(/<button\b([^>]+)>/g, group).map(tag => {
+      const [panel] = attrs(/data-panel="([^"]+)"/g, tag);
+      const [controls] = attrs(/aria-controls="([^"]+)"/g, tag);
+      return Object.assign(element({ panel }), { controls });
+    });
+    return { buttons, querySelectorAll: () => buttons };
+  });
+
+  const collections = {
+    "[data-view]": views, "[data-dest]": menus.flat(), "[data-ch]": links,
+    "[data-content]": chapters, ".switch": groups,
+  };
+  document.querySelectorAll = selector => collections[selector] ?? [];
+  document.getElementById = () => element();
+  document.querySelector = selector => {
+    const name = selector.match(/^\[data-content="([^"]+)"\]$/)?.[1];
+    if (name) return chapters.find(c => c.dataset.content === name);
+    if (selector.startsWith("#qp-")) return panels.get(selector);
+    if (selector === "#community" || selector === ".plan")
+      return { scrollIntoView() { document.scrolled = selector; } };
+    return element();
+  };
+  runInNewContext(script, { document, window, location, requestAnimationFrame: fn => fn() });
+  return {
+    document, groups, panels,
+    navigate(next) {
+      location.hash = next;
+      window.dispatchEvent(new Event("hashchange"));
+    },
+    check(page, chapter) {
+      assert.deepEqual(views.filter(v => !v.hidden).map(v => v.dataset.view), [page]);
+      assert.equal(menus.length, 2);
+      for (const menu of menus) {
+        assert.deepEqual(menu.filter(a => a["aria-current"] === "page").map(a => a.dataset.dest), [page]);
+      }
+      if (chapter) {
+        assert.deepEqual(chapters.filter(c => !c.hidden).map(c => c.dataset.content), [chapter]);
+        assert.deepEqual(links.filter(a => a["aria-current"] === "location").map(a => a.dataset.ch), [chapter]);
+      }
+    },
+  };
+}
+
+test("fresh bookmarks select the right view, section and reference chapter", () => {
+  loadPage("#demo").check("playground");
+  for (const [hash, target] of [["#community", "#community"], ["#mission", ".plan"]]) {
+    const site = loadPage(hash);
+    site.check("home");
+    assert.equal(site.document.scrolled, target, hash);
+  }
+  for (const chapter of ["evidence", "cli"]) loadPage("#reference/" + chapter).check("reference", chapter);
+});
+
 test("unknown fragments, including inherited names, default to the overview", () => {
-  for (const hash of ["#not-a-page", "#constructor", "#__proto__", "#toString/chapter", "#demo"]) {
-    const views = ["home", "playground", "quickstart", "integrations", "reference"]
-      .map(view => ({ dataset: { view } }));
-    const element = { addEventListener() {}, focus() {} };
-    const document = {
-      querySelectorAll: selector => selector === "[data-view]" ? views : [],
-      querySelector: () => element,
-      getElementById: () => element,
-      addEventListener() {},
-    };
-    const window = { addEventListener() {}, scrollTo() {} };
-    runInNewContext(script, { document, window, location: { hash } });
-    const expected = hash === "#demo" ? "playground" : "home";
-    assert.deepEqual(views.filter(view => !view.hidden).map(view => view.dataset.view), [expected], hash);
+  for (const hash of ["#not-a-page", "#constructor", "#__proto__", "#toString/chapter"]) {
+    loadPage(hash).check("home");
+  }
+});
+
+test("hash changes replace the previous current page and chapter", () => {
+  const site = loadPage("#demo");
+  for (const chapter of ["evidence", "cli"]) {
+    site.navigate("#reference/" + chapter);
+    site.check("reference", chapter);
+  }
+  site.navigate("#community");
+  site.check("home");
+  assert.equal(site.document.scrolled, "#community");
+});
+
+test("Quickstart keyboard selection moves focus and reveals just the matching panel per group", () => {
+  const { document, groups, panels } = loadPage("#quickstart");
+  assert.equal(groups.length, 2);
+  for (const { buttons } of groups) {
+    const last = buttons.length - 1;
+    assert.ok(last >= 1);
+    buttons[0].focus();
+    const steps = [
+      ["ArrowLeft", last], ["ArrowRight", 0], ["ArrowRight", 1],
+      ["ArrowLeft", 0], ["End", last], ["Home", 0],
+    ];
+    for (const [key, index] of steps) {
+      const event = Object.assign(new Event("keydown", { cancelable: true }), { key });
+      document.activeElement.dispatchEvent(event);
+      assert.ok(event.defaultPrevented, key);
+      assert.equal(document.activeElement, buttons[index], key);
+      buttons.forEach((button, i) => {
+        assert.equal(button.tabIndex, i === index ? 0 : -1, key);
+        assert.equal(button["aria-selected"], String(i === index), key);
+        assert.equal(panels.get("#" + button.controls).hidden, i !== index, key);
+      });
+    }
   }
 });
