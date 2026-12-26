@@ -1,0 +1,292 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/maximhq/bifrost/core/schemas"
+)
+
+type grant struct {
+	schemas.Grant
+	access   schemas.Access
+	identity schemas.Identity
+}
+
+func (g grant) Access() schemas.Access     { return g.access }
+func (g grant) Identity() schemas.Identity { return g.identity }
+
+type identity struct {
+	schemas.Identity
+	id string
+}
+
+func (i identity) VirtualKey() *schemas.EntityRef { return &schemas.EntityRef{ID: i.id} }
+func (i identity) User() *schemas.UserRef         { return nil }
+func (i identity) Project() *schemas.EntityRef    { return nil }
+func (i identity) Presented() bool                { return true }
+
+type access struct {
+	schemas.Access
+	allowed map[target]bool
+}
+
+func (a access) IsProviderAllowed(p string) bool {
+	for t := range a.allowed {
+		if t.Provider == p {
+			return true
+		}
+	}
+	return false
+}
+func (a access) IsModelAllowed(p, m string) bool { return a.allowed[target{p, m}] }
+
+func setup(t *testing.T, handler http.HandlerFunc, timeout int) settings {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	t.Setenv("TEST_ROUTER_TOKEN", "dummy-test-secret")
+	cfg := settings{Endpoint: srv.URL + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", TimeoutMS: timeout, Deployments: []deployment{
+		{BackendID: "openai", ModelID: "gpt-frontier-class", Provider: "openai", Model: "model-a"},
+		{BackendID: "azure", ModelID: "gpt-frontier-class", Provider: "azure", Model: "model-a-azure"},
+		{BackendID: "anthropic", ModelID: "claude-sonnet-class", Provider: "anthropic", Model: "model-b"},
+	}}
+	if err := Init(cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = Cleanup() })
+	return cfg
+}
+func chat(provider schemas.ModelProvider, model string) *schemas.BifrostRequest {
+	question := "test prompt"
+	return &schemas.BifrostRequest{RequestType: schemas.ChatCompletionRequest, ChatRequest: &schemas.BifrostChatRequest{
+		Provider: provider, Model: model, Input: []schemas.ChatMessage{{Role: schemas.ChatMessageRoleUser, Content: &schemas.ChatMessageContent{ContentStr: &question}}},
+	}}
+}
+func ctxFor(id string, allowed map[target]bool) *schemas.BifrostContext {
+	ctx := schemas.NewBifrostContext(nil, time.Time{})
+	ctx.SetGrant(grant{access: access{allowed: allowed}, identity: identity{id: id}})
+	ctx.SetValue(schemas.BifrostContextKeySessionID, "same-session")
+	ctx.SetValue(schemas.BifrostContextKeyRequestID, "bad\r\nheader")
+	return ctx
+}
+func TestRouteAndGuard(t *testing.T) {
+	var mu sync.Mutex
+	var captured []request
+	var calls atomic.Int32
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/decide" || r.Method != http.MethodPost || r.Header.Get("Authorization") != "Bearer dummy-test-secret" {
+			t.Error("invalid sidecar call")
+		}
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		captured = append(captured, req)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai","reasons":["ignored"]}`))
+	}, 300)
+	allow := map[target]bool{{"openai", "model-a"}: true}
+	for _, tenant := range []string{"tenant-a", "tenant-b"} {
+		ctx := ctxFor(tenant, allow)
+		req := chat("", defaultAlias)
+		if err := PreRequestHook(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		p, m, _ := req.GetRequestFields()
+		if p != "openai" || m != "model-a" {
+			t.Fatalf("bad route %s/%s", p, m)
+		}
+		if *req.ChatRequest.Input[0].Content.ContentStr != "test prompt" {
+			t.Fatal("input mutated")
+		}
+		if _, short, err := PreLLMHook(ctx, req); err != nil || short != nil {
+			t.Fatalf("permitted request rejected: %v %v", short, err)
+		}
+		// Downstream changes must not escape the preapproved pair list.
+		req.SetProvider("azure")
+		req.SetModel("model-a-azure")
+		if _, short, _ := PreLLMHook(ctx, req); short == nil || short.Error == nil || *short.Error.AllowFallbacks {
+			t.Fatal("unmapped fallback escaped guard")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls.Load() != 2 || len(captured) != 2 {
+		t.Fatalf("expected one decision per request, got %d", calls.Load())
+	}
+	if captured[0].SessionID == captured[1].SessionID {
+		t.Fatal("tenant session collisions")
+	}
+	for _, r := range captured {
+		if !reflect.DeepEqual(r.Constraints.AllowedModels, []string{"gpt-frontier-class"}) {
+			t.Fatalf("bad constraints %v", r.Constraints.AllowedModels)
+		}
+		if len(r.SessionID) != 64 || len(r.RequestID) != 64 || strings.Contains(r.RequestID, "header") {
+			t.Fatal("unsafe correlation IDs")
+		}
+	}
+}
+func TestExplicitModelsAreUntouched(t *testing.T) {
+	var calls atomic.Int32
+	setup(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(500) }, 300)
+	for _, req := range []*schemas.BifrostRequest{chat("openai", "model-a"), chat("", "model-b"), chat("openai", defaultAlias)} {
+		beforeP, beforeM, _ := req.GetRequestFields()
+		ctx := ctxFor("tenant", nil)
+		if err := PreRequestHook(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		if _, short, _ := PreLLMHook(ctx, req); short != nil {
+			t.Fatal("explicit route blocked")
+		}
+		p, m, _ := req.GetRequestFields()
+		if p != beforeP || m != beforeM {
+			t.Fatal("explicit route mutated")
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("explicit model contacted sidecar")
+	}
+}
+func TestSameSymbolicModelUnauthorizedBackend(t *testing.T) {
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"azure"}`))
+	}, 300)
+	ctx := ctxFor("only-openai", map[target]bool{{"openai", "model-a"}: true})
+	req := chat("", defaultAlias)
+	if err := PreRequestHook(ctx, req); err == nil {
+		t.Fatal("unauthorized sidecar result accepted")
+	}
+	if _, short, _ := PreLLMHook(ctx, req); short == nil || short.Error == nil || *short.Error.StatusCode != 503 {
+		t.Fatal("failed open")
+	}
+}
+func TestUnresolvedGrantAndUnsupportedContentNeverSend(t *testing.T) {
+	var calls atomic.Int32
+	setup(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(500) }, 300)
+	req := chat("", defaultAlias)
+	ctx := schemas.NewBifrostContext(nil, time.Time{})
+	if err := PreRequestHook(ctx, req); err == nil {
+		t.Fatal("unresolved tenant accepted")
+	}
+	if _, short, _ := PreLLMHook(ctx, req); short == nil {
+		t.Fatal("unresolved tenant not blocked")
+	}
+	ctx = ctxFor("tenant", map[target]bool{{"openai", "model-a"}: true})
+	req = chat("", defaultAlias)
+	req.ChatRequest.Input[0].Content = &schemas.ChatMessageContent{ContentBlocks: []schemas.ChatContentBlock{{Type: schemas.ChatContentBlockTypeImage}}}
+	if err := PreRequestHook(ctx, req); err == nil {
+		t.Fatal("image silently routed as text")
+	}
+	if calls.Load() != 0 {
+		t.Fatal("invalid request reached sidecar")
+	}
+}
+func TestTimeoutRedirectAndOversize(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"timeout", func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(500 * time.Millisecond):
+			}
+		}},
+		{"redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/never-follow", 302) }},
+		{"too-large", func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(strings.Repeat("a", maxResponse+1)))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			timeout := 300
+			if tc.name == "timeout" {
+				timeout = 40
+			}
+			setup(t, tc.handler, timeout)
+			req := chat("", defaultAlias)
+			ctx := ctxFor("tenant", map[target]bool{{"openai", "model-a"}: true})
+			start := time.Now()
+			if err := PreRequestHook(ctx, req); err == nil {
+				t.Fatal("failed response accepted")
+			}
+			if tc.name == "timeout" && time.Since(start) > 450*time.Millisecond {
+				t.Fatal("decision timeout not enforced")
+			}
+			if _, short, _ := PreLLMHook(ctx, req); short == nil {
+				t.Fatal("failed response leaked past guard")
+			}
+		})
+	}
+}
+func TestConfigValidation(t *testing.T) {
+	t.Setenv("TEST_ROUTER_TOKEN", "dummy")
+	valid := settings{TokenEnv: "TEST_ROUTER_TOKEN", Deployments: []deployment{{"b", "m", "openai", "real-model"}}}
+	for _, endpoint := range []string{"http://example.com/decide", "https://user:pass@example.com/decide", "https://example.com/decide?foo=x", "http://127.0.0.1:9/no"} {
+		cfg := valid
+		cfg.Endpoint = endpoint
+		if _, err := newSelector(cfg); err == nil {
+			t.Errorf("unsafe endpoint accepted: %s", endpoint)
+		}
+	}
+	if _, err := newSelector(valid); err != nil {
+		t.Fatal(err)
+	}
+	bad := valid
+	bad.Deployments = append(append([]deployment{}, valid.Deployments...), valid.Deployments[0])
+	if _, err := newSelector(bad); err == nil {
+		t.Fatal("duplicate pair mapping accepted")
+	}
+}
+
+// Exercise the hooks as a gateway-facing boundary with two local HTTP
+// services. The fake provider is called only after a permitted route; this is
+// a hook-level harness, not the Bifrost HTTP binary or its retry engine.
+func TestMockProviderBoundary(t *testing.T) {
+	var providerCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		providerCalls.Add(1)
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["model"] != "model-a" {
+			t.Error("wrong concrete model reached mock provider")
+		}
+		_, _ = w.Write([]byte(`{"id":"test","choices":[{"message":{"role":"assistant","content":"mock"}}]}`))
+	}))
+	defer upstream.Close()
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai"}`))
+	}, 300)
+	attempt := func(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) {
+		_ = PreRequestHook(ctx, req)
+		if _, short, _ := PreLLMHook(ctx, req); short != nil {
+			return
+		}
+		p, m, _ := req.GetRequestFields()
+		if p != "openai" {
+			t.Fatalf("wrong provider: %s", p)
+		}
+		body, _ := json.Marshal(map[string]string{"model": m})
+		resp, err := upstream.Client().Post(upstream.URL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	attempt(ctxFor("allowed", map[target]bool{{"openai", "model-a"}: true}), chat("", defaultAlias))
+	attempt(ctxFor("denied", map[target]bool{{"anthropic", "model-b"}: true}), chat("", defaultAlias))
+	if providerCalls.Load() != 1 {
+		t.Fatalf("expected one mock provider call, got %d", providerCalls.Load())
+	}
+}

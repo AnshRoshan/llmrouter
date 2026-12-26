@@ -1,0 +1,49 @@
+name: Bifrost integration prototype
+
+on:
+  pull_request:
+    paths:
+      - 'integrations/bifrost/**'
+      - 'llmrouter/src/**'
+      - '.github/workflows/bifrost-integration.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'integrations/bifrost/**'
+      - 'llmrouter/src/**'
+      - '.github/workflows/bifrost-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinned-plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: integrations/bifrost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: integrations/bifrost/go.mod
+          cache-dependency-path: integrations/bifrost/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned module downloads
+        run: |
+          go mod download
+          go mod verify
+      - name: Test hooks, mock provider boundary, and real Python sidecar
+        env:
+          LLMROUTER_TEST_PYTHON: '1'
+        run: |
+          go test -v -mod=readonly ./...
+          go vet -mod=readonly ./...
+      - name: Compile shared object (schema compatibility, not runtime deployment)
+        env:
+          CGO_ENABLED: '1'
+        run: go build -mod=readonly -buildmode=plugin -o "${RUNNER_TEMP}/llmrouter.so" .
