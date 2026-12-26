@@ -537,12 +537,14 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             req, usage, request_id = _parse_request(payload, self.server.router)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            return self._send(400, {"error": str(exc)})
+            return self._send(400, {"error": ("invalid request"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         try:
             with self.server.lock:
                 decision = self._apply(req, usage, request_id)
         except RuntimeError as exc:  # every candidate filtered out
-            return self._send(422, {"error": str(exc)})
+            return self._send(422, {"error": ("unroutable"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         headers = {CAPABILITY_HEADER: ",".join(self.server.capabilities)}
         if request_id is not None:
             headers["X-Request-Id"] = request_id
@@ -557,14 +559,16 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             prepared = [_parse_request(item, self.server.router) for item in requests]
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            return self._send(400, {"error": str(exc)})
+            return self._send(400, {"error": ("invalid request"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         try:
             with self.server.lock:
                 decisions = [self._apply(*row) for row in prepared]
         except RuntimeError as exc:
             # No partial response; accepted prefix operations may already
             # have updated state. A batch is not a transaction.
-            return self._send(422, {"error": str(exc)})
+            return self._send(422, {"error": ("unroutable"
+                if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         return self._send(200, {"decisions": decisions},
                           extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
 

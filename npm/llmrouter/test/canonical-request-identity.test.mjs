@@ -70,3 +70,34 @@ test("canonical engine rejects shared session store",async()=>{
   const id=identityConfig("canonical-v2","test-tenant");
   assert.throws(()=>new PolicyEngine(old.prices,old.backends,undefined,undefined,old.sessions,null,id),/new engine-owned session store/);
 });
+
+test("invalid canonical snapshot files refuse load and direct save",async()=>{
+  const {writeFileSync}=await import("node:fs");
+  const folder=mkdtempSync(join(tmpdir(),"canonical-state-"));
+  try {
+    const identity=identityConfig("canonical-v2","test-tenant"), engine=buildEngine(null,undefined,null,identity);
+    const state=join(folder,"bad.json"), valid=Buffer.from(JSON.stringify(takeSnapshot(engine)));
+    const prefixes=[
+      '"identity_namespace":"wrong",','"identity\\u005fnamespace":"wrong",',
+      '"format":"llmrouter-state-v1",','"writer_runtime":"wrong",',
+      '"nested":{"a":1,"\\u0061":2},','"nonfinite":NaN,','"overflow":1e999,',
+      '"invalid_scalar":"\\ud800",',Buffer.concat([Buffer.from('"bad":"'),Buffer.from([0xff]),Buffer.from('",')]),
+    ];
+    for (const prefix of prefixes) {
+      const raw=Buffer.concat([Buffer.from("{"),Buffer.from(prefix),valid.subarray(1)]);
+      writeFileSync(state,raw);
+      assert.throws(()=>loadSnapshotFile(state,engine),/invalid state snapshot JSON/);
+      assert.equal(engine.sessions.size,0);
+      assert.throws(()=>saveSnapshotFile(state,engine),/invalid state snapshot JSON/);
+      assert.deepEqual(readFileSync(state),raw);
+    }
+    const legacy=buildEngine();
+    const downgraded=Buffer.concat([valid.subarray(0,-1),Buffer.from(',"format":"llmrouter-state-v1"}')]);
+    writeFileSync(state,downgraded);
+    assert.throws(()=>loadSnapshotFile(state,legacy),/state snapshot/);
+    assert.throws(()=>saveSnapshotFile(state,legacy),/state snapshot/);
+    assert.deepEqual(readFileSync(state),downgraded);
+    writeFileSync(state,JSON.stringify(takeSnapshot(legacy)));
+    assert.equal(loadSnapshotFile(state,legacy),true);
+  } finally { rmSync(folder,{recursive:true,force:true}); }
+});

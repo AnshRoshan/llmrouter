@@ -74,6 +74,11 @@ def scenario(runtime: str, folder: Path) -> list[str]:
         assert raw(base, b'{"messages":[{"role":"user","content":"one","content":"two"}]}') == 400
         assert raw(base, b'{"messages":[{"role":"user","content":"\\ud800"}]}') == 400
         assert raw(base, b'{"messages":[{"role":"user","content":"ok"}],"tools":[{"x":NaN}]}') == 400
+        marker = "PRIVATE_CANONICAL_ERROR_MARKER"
+        for bad_request in ({"messages":[{"role":"user","content":"ok"}],"workload":marker},
+                            {"requests":[row("must-not-mutate"), {"messages":[{"role":"user","content":"ok"}],"workload":marker}]}):
+            status, body, _ = call(base, "/decide", bad_request)
+            assert status == 400 and marker not in json.dumps(body), (status,body)
         assert state.read_bytes() == before
         # Prior usage in the same canonical context is learned exactly as v1.
         prior = {**valid, "observed_usage":{"cache_read_tokens":900,"cache_write_tokens":100}}
@@ -87,6 +92,35 @@ def scenario(runtime: str, folder: Path) -> list[str]:
         assert math.isclose(json.loads(state.read_text())["sessions"][decisions[0]]["observed_cache_hit_rate"], 0.9)
     require_refused(runtime, state, ())
     require_refused(runtime, state, FLAGS[:-1] + ("different-namespace",))
+    # Ambiguous headers must never be silently normalized/overwritten by
+    # either loader, including escaped spellings of duplicate keys.
+    good = state.read_bytes()
+    prefix_variants = (
+        b'"identity_namespace":"wrong-namespace",',
+        b'"identity\\u005fnamespace":"wrong-namespace",',
+        b'"format":"llmrouter-state-v1",',
+        b'"writer_runtime":"other",',
+        b'"version":1,',
+        b'"nested":{"x":1,"\\u0078":2},',
+        b'"overflow":1e999,',
+        b'"nonfinite":NaN,',
+        b'"invalid_scalar":"\\ud800",',
+        b'"invalid_utf8":"\xff",',
+    )
+    for index, prefix in enumerate(prefix_variants):
+        bad_path = folder / f"{runtime}-bad-{index}.json"
+        bad_path.write_bytes(b'{' + prefix + good[1:])
+        require_refused(runtime, bad_path, FLAGS)
+        if index < 6:
+            require_refused(runtime, bad_path, ())
+    reversed_header = folder / f"{runtime}-bad-reversed.json"
+    reversed_header.write_bytes(good.rstrip()[:-1] + b',"identity_namespace":"wrong"}')
+    require_refused(runtime, reversed_header, FLAGS)
+    require_refused(runtime, reversed_header, ())
+    # Even a canonical format hidden by a last-wins legacy header is refused.
+    legacy_alias = folder / f"{runtime}-bad-downgrade.json"
+    legacy_alias.write_bytes(good.rstrip()[:-1] + b',"format":"llmrouter-state-v1"}')
+    require_refused(runtime, legacy_alias, ())
     print(f"{runtime}: golden keys, preflight, usage/restart, and byte-preserving mismatch passed")
     return decisions
 

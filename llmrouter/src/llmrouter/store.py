@@ -23,6 +23,7 @@ Redis/S3 adapter against the same take_snapshot/restore_snapshot pair.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any, Mapping
@@ -249,8 +250,50 @@ def _validate_snapshot_identity(router: Any, snap: Mapping[str, Any]) -> None:
                 or snap.get("identity_namespace") != identity.namespace
                 or snap.get("writer_runtime") != "python"):
             raise ValueError("canonical-v2 state scheme, namespace or runtime mismatch; use a fresh state path")
-    elif snap.get("format") != SNAPSHOT_FORMAT:
+    elif (snap.get("format") != SNAPSHOT_FORMAT
+          or "identity_namespace" in snap or "writer_runtime" in snap):
         raise ValueError("not an llmrouter state snapshot for legacy-v1; use the original identity scheme")
+
+
+def _unique_snapshot_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # A duplicate format/namespace/runtime key is ambiguous even when the
+    # last value matches. Valid snapshots never contain duplicates.
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate state snapshot key")
+        out[key] = value
+    return out
+
+
+def _validate_canonical_snapshot_values(value: Any) -> None:
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            item.encode("utf-8", errors="strict")
+        elif type(item) in (int, float):
+            if not math.isfinite(item):
+                raise ValueError("nonfinite state snapshot number")
+        elif isinstance(item, dict):
+            for key, entry in item.items():
+                stack.extend((key, entry))
+        elif isinstance(item, list):
+            stack.extend(item)
+
+
+def _decode_snapshot(router: Any, raw: bytes) -> Mapping[str, Any]:
+    try:
+        # UTF-8 is fatal (never replacement). Reject ambiguous object keys
+        # before either scheme can accept a hidden conflicting envelope.
+        snap = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_snapshot_object)
+        if not isinstance(snap, dict):
+            raise ValueError("state snapshot must be an object")
+        if getattr(router, "identity", DEFAULT_IDENTITY).scheme == CANONICAL_V2:
+            _validate_canonical_snapshot_values(snap)
+        return snap
+    except (ValueError, OverflowError, RecursionError):
+        raise ValueError("invalid state snapshot JSON") from None
 
 
 class FileStateStore:
@@ -290,20 +333,22 @@ class FileStateStore:
         destination = (self.path, identity)
         if self._validated_destination != destination:
             if os.path.exists(self.path):
-                with open(self.path, encoding="utf-8") as f:
-                    _validate_snapshot_identity(router, json.load(f))
+                with open(self.path, "rb") as f:
+                    _validate_snapshot_identity(router, _decode_snapshot(router, f.read()))
         snap = take_snapshot(router)
+        if identity.scheme == CANONICAL_V2:
+            _validate_canonical_snapshot_values(snap)
         tmp = f"{self.path}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(snap, f, sort_keys=True)
+            json.dump(snap, f, sort_keys=True, allow_nan=identity.scheme != CANONICAL_V2)
         os.replace(tmp, self.path)
         self._validated_destination = destination
 
     def load(self, router: Any) -> bool:
         if not os.path.exists(self.path):
             return False
-        with open(self.path, encoding="utf-8") as f:
-            restore_snapshot(router, json.load(f))
+        with open(self.path, "rb") as f:
+            restore_snapshot(router, _decode_snapshot(router, f.read()))
         self._validated_destination = (self.path, getattr(router, "identity", DEFAULT_IDENTITY))
         return True
 

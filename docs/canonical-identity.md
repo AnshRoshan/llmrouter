@@ -31,7 +31,8 @@ a new multitenant state service.
 Opted-in sidecars advertise `canonical_identity_v2` on `/healthz` and successful
 decision response capability headers. The operator's config, never an HTTP
 body field, selects the scheme. On canonical-v2, `/decide` also uses the strict
-JSON parser (duplicate keys, invalid Unicode and nonfinite numbers rejected).
+JSON parser (duplicate keys, invalid Unicode and nonfinite numbers rejected);
+semantic error responses are sanitized in this opt-in mode.
 V2 outcome endpoints remain stateless and their feedback semantics unchanged.
 
 ## Exact encoding and digest
@@ -100,7 +101,9 @@ or mutable learning registries across operator namespaces.
   uses `llmrouter-state-canonical-v2`, version 2, an `identity_namespace`
   and `writer_runtime` header. State is explicitly single-writer.
 - A sidecar refuses startup if the path holds a snapshot with another scheme,
-  namespace or runtime. A direct file-store save also checks compatibility
+  namespace or runtime. Duplicate JSON object keys are ambiguous and rejected
+  by both loaders, including differently escaped spellings; canonical snapshots
+  also require strict UTF-8, Unicode scalars and finite numeric values. A direct file-store save also checks compatibility
   before first use of a destination. Choose a fresh state path; never edit
   the headers to relabel legacy learned state. Changing namespace requires
   another new file. Roll back by using the old config **and original file**.

@@ -426,14 +426,16 @@ function decideBatch(
   try {
     prepared = requests.map((item) => prepare(item, engine));
   } catch (err) {
-    return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    return send(res, 400, { error: engine.identity.scheme === CANONICAL_V2
+      ? "invalid request" : err instanceof Error ? err.message : String(err) });
   }
   try {
     const decisions = prepared.map((row) => decideOne(engine, row, trace, statePath));
     return send(res, 200, { decisions }, { [CAPABILITY_HEADER]: capabilities.join(",") });
   } catch (err) {
     // No partial response; accepted prefix operations may have updated state.
-    return send(res, 422, { error: err instanceof Error ? err.message : String(err) });
+    return send(res, 422, { error: engine.identity.scheme === CANONICAL_V2
+      ? "unroutable" : err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -666,7 +668,8 @@ export function createDecideServer(options: {
       try {
         prepared = prepare(payload, engine);
       } catch (err) {
-        return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        return send(res, 400, { error: engine.identity.scheme === CANONICAL_V2
+      ? "invalid request" : err instanceof Error ? err.message : String(err) });
       }
       try {
         const decision = decideOne(engine, prepared, trace, sidecar.statePath);
@@ -676,7 +679,8 @@ export function createDecideServer(options: {
         });
       } catch (err) {
         return send(res, 422, {
-          error: err instanceof Error ? err.message : String(err),
+          error: engine.identity.scheme === CANONICAL_V2 ? "unroutable"
+            : err instanceof Error ? err.message : String(err),
         });
       }
     }
@@ -721,6 +725,25 @@ export function createDecideServer(options: {
 // Paths are exclusively owned by a single engine instance. Remember only
 // paths successfully validated by that engine, never a process-global scheme.
 const validatedStatePaths = new WeakMap<PolicyEngine, Set<string>>();
+
+function decodeSnapshotFile(path: string, engine: PolicyEngine): Snapshot {
+  const bytes = readFileSync(path); // preserve ENOENT for first boot
+  try {
+    const canonical = engine.identity.scheme === CANONICAL_V2;
+    // Keep legacy's normal decoding; canonical mode rejects replacement
+    // characters and retains an unexpected BOM so JSON.parse fails closed.
+    const text = canonical ? new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(bytes)
+      : bytes.toString("utf8");
+    const snap: unknown = JSON.parse(text);
+    if (!isObject(snap)) throw new Error("invalid snapshot object");
+    // Check before either scheme trusts JSON.parse's last-wins envelope.
+    rejectDuplicateKeys(text);
+    if (canonical) validateUnicode(snap, true);
+    return snap as Snapshot;
+  } catch {
+    throw new Error("invalid state snapshot JSON");
+  }
+}
 function markStatePath(engine: PolicyEngine, path: string): void {
   let paths = validatedStatePaths.get(engine);
   if (!paths) { paths = new Set(); validatedStatePaths.set(engine, paths); }
@@ -730,20 +753,22 @@ function markStatePath(engine: PolicyEngine, path: string): void {
 export function saveSnapshotFile(path: string, engine: PolicyEngine): void {
   if (!validatedStatePaths.get(engine)?.has(path)) {
     try {
-      validateSnapshotIdentity(engine, JSON.parse(readFileSync(path, "utf8")) as Snapshot);
+      validateSnapshotIdentity(engine, decodeSnapshotFile(path, engine));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
+  const snap = takeSnapshot(engine);
+  if (engine.identity.scheme === CANONICAL_V2) validateUnicode(snap, true);
   const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(takeSnapshot(engine), null, 1));
+  writeFileSync(tmp, JSON.stringify(snap, null, 1));
   renameSync(tmp, path);
   markStatePath(engine, path);
 }
 
 export function loadSnapshotFile(path: string, engine: PolicyEngine): boolean {
   try {
-    const snap = JSON.parse(readFileSync(path, "utf8")) as Snapshot;
+    const snap = decodeSnapshotFile(path, engine);
     restoreSnapshot(engine, snap);
     markStatePath(engine, path);
     return true;

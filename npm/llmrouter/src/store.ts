@@ -94,7 +94,8 @@ export function validateSnapshotIdentity(engine: PolicyEngine, snap: Snapshot): 
         || snap.identity_namespace !== engine.identity.namespace || snap.writer_runtime !== "node") {
       throw new Error("canonical-v2 state scheme, namespace or runtime mismatch; use a fresh state path");
     }
-  } else if (snap.format !== SNAPSHOT_FORMAT) {
+  } else if (snap.format !== SNAPSHOT_FORMAT || Object.hasOwn(snap, "identity_namespace")
+      || Object.hasOwn(snap, "writer_runtime")) {
     throw new Error("not an llmrouter state snapshot for legacy-v1; use the original identity scheme");
   }
 }

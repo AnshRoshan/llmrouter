@@ -91,3 +91,44 @@ def test_canonical_router_rejects_shared_session_store():
     old = Router.pure()
     with pytest.raises(ValueError, match="new engine-owned session store"):
         Router(old.prices, old.backends, sessions=old.sessions, identity=identity)
+
+
+@pytest.mark.parametrize("prefix", [
+    b'"identity_namespace":"wrong",',
+    b'"identity\\u005fnamespace":"wrong",',
+    b'"format":"llmrouter-state-v1",',
+    b'"writer_runtime":"wrong",',
+    b'"nested":{"a":1,"\\u0061":2},',
+    b'"nonfinite":NaN,',
+    b'"overflow":1e999,',
+    b'"bad":"\\ud800",',
+    b'"bad":"\xff",',
+])
+def test_invalid_canonical_snapshot_file_refuses_load_and_direct_save(tmp_path, prefix):
+    state = tmp_path / "bad.json"
+    identity = IdentityConfig(CANONICAL_V2, "test-tenant")
+    router = Router.pure(identity=identity)
+    raw = b"{" + prefix + json.dumps(take_snapshot(router)).encode()[1:]
+    state.write_bytes(raw)
+    with pytest.raises(ValueError, match="invalid state snapshot JSON"):
+        FileStateStore(str(state)).load(router)
+    assert not len(router.sessions)
+    with pytest.raises(ValueError, match="invalid state snapshot JSON"):
+        FileStateStore(str(state)).save(router)
+    assert state.read_bytes() == raw
+
+
+def test_canonical_marker_cannot_be_relabelled_as_legacy(tmp_path):
+    state = tmp_path / "bad.json"
+    canonical = Router.pure(identity=IdentityConfig(CANONICAL_V2, "test-tenant"))
+    legacy = Router.pure()
+    raw = json.dumps(take_snapshot(canonical)).encode()[:-1] + b',"format":"llmrouter-state-v1"}'
+    state.write_bytes(raw)
+    with pytest.raises(ValueError, match="state snapshot"):
+        FileStateStore(str(state)).load(legacy)
+    with pytest.raises(ValueError, match="state snapshot"):
+        FileStateStore(str(state)).save(legacy)
+    assert state.read_bytes() == raw
+    # A genuine legacy snapshot still loads under the original configuration.
+    state.write_text(json.dumps(take_snapshot(legacy)))
+    assert FileStateStore(str(state)).load(legacy)
