@@ -229,3 +229,112 @@ def test_adapters_parse_stream_event_ties():
     assert ev.text_delta == " world"
     o = OpenAIAdapter()
     assert o.parse_stream_event({"choices": [{"delta": {}}]}).text_delta == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_path", ["cancel_unary", "cancel_before_chunk", "close_after_chunk"])
+async def test_abandoned_half_open_attempt_allows_another_real_probe(exit_path):
+    import time
+    from llmrouter.backends import CIRCUIT_FAILURE_THRESHOLD
+
+    entered = asyncio.Event()
+
+    class PausedClient(FakeStreamingClient):
+        async def post(self, *args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()  # cancelled by the caller
+
+        pause_stream = False
+
+        def stream(self, *args, **kwargs):
+            if not self.pause_stream:
+                return super().stream(*args, **kwargs)
+
+            @asynccontextmanager
+            async def waiting():
+                entered.set()
+                await asyncio.Event().wait()
+                yield  # pragma: no cover - the request is cancelled
+            return waiting()
+
+    client = PausedClient(ANTHROPIC_LINES)
+    router = Router.with_defaults(anthropic_key="k", transport=client)
+    health = router.backends.health("anthropic")
+    for _ in range(CIRCUIT_FAILURE_THRESHOLD):
+        health.record_failure("past outage", now=time.monotonic() - 120)
+    assert health.is_half_open()
+
+    messages = [Message("user", "synthetic request")]
+    if exit_path != "close_after_chunk":
+        client.pause_stream = exit_path == "cancel_before_chunk"
+        call = anext(router.astream(messages)) if client.pause_stream else router.acomplete(messages)
+        task = asyncio.create_task(call)
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        assert (health.in_flight, health.half_open_probes) == (1, 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        stream = router.astream(messages)
+        assert (await anext(stream)).text == "Hello"
+        assert (health.in_flight, health.half_open_probes) == (1, 1)
+        await stream.aclose()
+
+    # The next real request, not the cancellation, must close the circuit.
+    assert (health.in_flight, health.half_open_probes) == (0, 0)
+    assert health.is_half_open() and health.successes == 0
+    assert health.failures == CIRCUIT_FAILURE_THRESHOLD
+    client.pause_stream = False
+    _, final = await _collect(router.astream(messages))
+    assert final.text == "Hello world"
+    assert not health.is_half_open() and health.successes == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["acomplete", "astream"])
+async def test_prepare_error_preserves_another_active_request(monkeypatch, method):
+    from llmrouter import ConfigurationError
+
+    router = Router.with_defaults(anthropic_key="k", transport=FakeStreamingClient(ANTHROPIC_LINES))
+    messages = [Message("user", "synthetic request")]
+    stream = router.astream(messages)
+    try:
+        await anext(stream)
+        health = router.backends.health("anthropic")
+        assert health.in_flight == 1
+
+        def bad_configuration(*args, **kwargs):
+            raise ConfigurationError("fixture: adapter is not configured")
+
+        monkeypatch.setattr(router, "_prepare_call", bad_configuration)
+        with pytest.raises(ConfigurationError, match="fixture"):
+            if method == "astream":
+                await _collect(router.astream(messages))
+            else:
+                await router.acomplete(messages)
+        assert health.in_flight == 1
+        assert health.failures == 0
+    finally:
+        await stream.aclose()
+    assert health.in_flight == 0
+
+
+def test_old_attempt_cannot_release_another_recovery_probe():
+    from contextlib import ExitStack
+    import time
+    from llmrouter.backends import BackendHealth, CIRCUIT_FAILURE_THRESHOLD
+
+    health = BackendHealth("fixture")
+    now = time.monotonic()
+    for _ in range(CIRCUIT_FAILURE_THRESHOLD):
+        health.record_failure("first outage", now=now - 120)
+    with ExitStack() as old:
+        old.enter_context(health.active_attempt())
+        # A previously active request failed in between. The newer circuit
+        # has its own deadline and was reopened independently of the old probe.
+        health.record_failure("second outage", now=now - 60)
+        with health.active_attempt():
+            assert (health.in_flight, health.half_open_probes) == (2, 1)
+            old.close()
+            assert (health.in_flight, health.half_open_probes) == (1, 1)
+        assert (health.in_flight, health.half_open_probes) == (0, 0)
