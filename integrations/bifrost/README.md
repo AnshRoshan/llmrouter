@@ -11,7 +11,9 @@ For local development on Linux with CGO and the pinned Go toolchain:
 ```sh
 cd integrations/bifrost
 go test ./...
-LLMROUTER_TEST_PYTHON=1 go test -v ./... # real Python /decide, no provider credentials
+LLMROUTER_TEST_PYTHON=1 go test -v ./... # real Python /decide, including proof or old-server denial
+# On a sidecar build expected to implement exact pairs:
+LLMROUTER_TEST_PYTHON=1 LLMROUTER_REQUIRE_LIVE_EXACT_PAIRS=1 go test -v ./...
 CGO_ENABLED=1 go build -buildmode=plugin -o /tmp/llmrouter.so .
 ```
 
@@ -45,6 +47,7 @@ Follow Bifrost's release-specific build instructions for its HTTP binary and use
     "identity_key_env": "LLMROUTER_ID_KEY",
     "virtual_model": "llmrouter-auto",
     "timeout_ms": 300,
+    "require_exact_pairs": false,
     "deployments": [
       {
         "backend_id": "openai",
@@ -84,10 +87,10 @@ Before enabling user traffic, exercise the reserved alias with a mock local prov
 ## Behavior and limits
 
 - One authenticated decision POST per virtual request. No provider URLs, credentials, or routing fallback chain are accepted from the sidecar; only a known pair in the deployment table can select a concrete route. The adapter requires a one-to-one symbolic pair to concrete provider/model table; duplicate concrete mappings (including case variants), wildcard IDs, and invalid decisions are rejected. Tenant/project, session and request IDs are domain-separated HMACs using the independent identity secret. Only Bifrost's active, explicit or harness-supplied session ID participates in affinity; absent or opted-out sessions receive a fresh cryptographically random identifier, so independent identical prompts never share a v1 sticky session. Raw session IDs are never sent to the sidecar; prompt contents are never used to invent a session ID.
-- Existing v1 `constraints.allowed_models` filters symbolic models, **not individual backend/model pairs**. If the sidecar returns a disallowed pair sharing an allowed model class, the adapter rejects it. This may reject requests for which a second admissible pair exists; it is safer than executing an unauthorized provider.
+- Legacy mode (the default) sends v1 `constraints.allowed_models`, which filters symbolic models, **not individual backend/model pairs**. If the sidecar returns a disallowed pair sharing an allowed model class, the adapter rejects it. This may reject requests for which a second admissible pair exists; it is safer than executing an unauthorized provider. For sidecars that implement exact pair filtering, set `require_exact_pairs: true`. This adds `constraints.allowed_pairs` with the locally authorized symbolic pairs. The **same successful decision response** must include the exact comma-delimited token `allowed_pairs_v1` in `X-LLMRouter-Capabilities`; otherwise the request is denied, with no retry in legacy mode. The adapter always locally checks the selected pair, even with proof. There is no additional health-check round trip and no separate-replica capability race. An old replica may still process/record the decision, but it cannot cause an upstream provider call through this plugin. Use strict mode once the sidecar deployment supports the additive pair-filter capability; no assumption of support is made by default.
 - A routing failure marks the request denied before returning. Bifrost's `PreRequestHook` error is advisory rather than rejecting, so a `PreLLMHook` guard prevents any resulting upstream attempt and disables fallbacks for a denied request. After success, any later attempt (including gateway-chosen fallback) must remain within the pre-approved mappings, current grant and current provider allowlist. Bifrost remains the authoritative final governor.
 - This first slice supports normalized, simple text chat and chat streaming requests only. Multimodal inputs, tool history/tools, non-chat calls, raw passthrough, safeguard calls, competing routing rules, direct provider credentials, and caller-supplied fallbacks for the alias are not supported. In particular, the plugin refuses direct-key requests before selection: otherwise a caller-supplied provider credential could be sent to whichever provider the router chooses. Use an explicit provider/model for direct-key requests. No request input or generation settings are replaced.
-- The prototype consumes existing v1 `/decide` only; it neither applies the decision's per-breakpoint TTL settings nor reports usage or actual provider outcomes. The sidecar still records its predicted route/pinning when deciding, not necessarily the route that Bifrost ultimately executes. A later, idempotent actual-attempt outcome contract will close that feedback loop. Do not advertise actual cache savings solely from these decisions.
+- The prototype consumes `/decide` with the legacy or negotiated exact-pair request contract only; it neither applies the decision's per-breakpoint TTL settings nor reports usage or actual provider outcomes. The sidecar still records its predicted route/pinning when deciding, not necessarily the route that Bifrost ultimately executes. A later, idempotent actual-attempt outcome contract will close that feedback loop. Do not advertise actual cache savings solely from these decisions.
 
 ### Provider cache identity is not the same as a model route
 

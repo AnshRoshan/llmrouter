@@ -135,6 +135,9 @@ func TestRouteAndGuard(t *testing.T) {
 		if !reflect.DeepEqual(r.Constraints.AllowedModels, []string{"gpt-frontier-class"}) {
 			t.Fatalf("bad constraints %v", r.Constraints.AllowedModels)
 		}
+		if r.Constraints.AllowedPairs != nil {
+			t.Fatal("legacy mode sent an exact-pair constraint")
+		}
 		if len(r.SessionID) != 64 || len(r.RequestID) != 64 || strings.Contains(r.RequestID, "header") {
 			t.Fatal("unsafe correlation IDs")
 		}
@@ -441,5 +444,59 @@ func TestDirectProviderCredentialRequiresExplicitRoute(t *testing.T) {
 	ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{})
 	if _, short, _ := PreLLMHook(ctx, req); short == nil {
 		t.Fatal("late direct key escaped guard")
+	}
+}
+
+func TestNegotiatedExactPairMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, header, backend string
+		wantRoute             bool
+	}{
+		{"advertised", "future_cap, allowed_pairs_v1", "openai", true},
+		{"legacy-no-proof", "", "openai", false},
+		{"substring-not-proof", "fake_allowed_pairs_v1", "openai", false},
+		{"proof-but-outside-pair", "allowed_pairs_v1", "azure", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			cfg := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/decide" {
+					t.Error("expected one decision POST, no health probe")
+				}
+				if r.Header.Get("Authorization") != "Bearer dummy-test-secret" {
+					t.Error("missing bearer auth")
+				}
+				posts.Add(1)
+				var payload request
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				expected := []decision{{ModelID: "gpt-frontier-class", BackendID: "openai"}}
+				if !reflect.DeepEqual(payload.Constraints.AllowedPairs, expected) {
+					t.Errorf("wrong exact allowed pairs: %v", payload.Constraints.AllowedPairs)
+				}
+				if tc.header != "" {
+					w.Header().Set(capabilitiesHeader, tc.header)
+				}
+				_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"` + tc.backend + `"}`))
+			}, 300)
+			cfg.RequireExactPairs = true
+			if err := Init(cfg); err != nil {
+				t.Fatal(err)
+			}
+			ctx := ctxFor("tenant", map[target]bool{{"openai", "model-a"}: true})
+			req := chat("", defaultAlias)
+			err := PreRequestHook(ctx, req)
+			if (err == nil) != tc.wantRoute {
+				t.Fatalf("route result: %v", err)
+			}
+			_, short, _ := PreLLMHook(ctx, req)
+			if (short == nil) != tc.wantRoute {
+				t.Fatalf("guard result: %v", short)
+			}
+			if posts.Load() != 1 {
+				t.Fatalf("strict mode must make one decision round trip, got %d", posts.Load())
+			}
+		})
 	}
 }

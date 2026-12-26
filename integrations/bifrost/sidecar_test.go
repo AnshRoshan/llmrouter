@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,7 +24,11 @@ func TestLivePythonSidecar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := filepath.Abs("../../llmrouter/src")
+	sourcePath := os.Getenv("LLMROUTER_PYTHON_SRC")
+	if sourcePath == "" {
+		sourcePath = "../../llmrouter/src"
+	}
+	src, err := filepath.Abs(sourcePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +52,7 @@ s.serve_forever()
 	var p string
 	select {
 	case p = <-port:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("sidecar did not become ready")
 	}
 	if p == "" {
@@ -54,7 +60,8 @@ s.serve_forever()
 	}
 	t.Setenv("TEST_ROUTER_ID_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	t.Setenv("TEST_ROUTER_TOKEN", "dummy-test-secret")
-	if err := Init(settings{Endpoint: "http://127.0.0.1:" + p + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", IdentityKeyEnv: "TEST_ROUTER_ID_KEY", TimeoutMS: 1000, Deployments: []deployment{{"openai", "gpt-frontier-class", "openai", "configured-model"}}}); err != nil {
+	cfg := settings{Endpoint: "http://127.0.0.1:" + p + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", IdentityKeyEnv: "TEST_ROUTER_ID_KEY", TimeoutMS: 3000, Deployments: []deployment{{"openai", "gpt-frontier-class", "openai", "configured-model"}}}
+	if err := Init(cfg); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = Cleanup() })
@@ -71,4 +78,49 @@ s.serve_forever()
 	if _, short, _ := PreLLMHook(ctx, req); short != nil {
 		t.Fatal("live sidecar decision rejected")
 	}
+
+	// The health request is test-only feature detection, not the adapter's
+	// negotiation mechanism: its strict path requires same-response proof.
+	health, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:"+p+"/healthz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health.Header.Set("Authorization", "Bearer dummy-test-secret")
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(health)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var h struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&h)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatal("sidecar health check failed")
+	}
+	supported := false
+	for _, capability := range h.Capabilities {
+		if capability == "allowed_pairs_v1" {
+			supported = true
+		}
+	}
+	if os.Getenv("LLMROUTER_REQUIRE_LIVE_EXACT_PAIRS") == "1" && !supported {
+		t.Fatal("expected a sidecar advertising allowed_pairs_v1")
+	}
+	t.Run("same-response-exact-pair-proof", func(t *testing.T) {
+		cfg.RequireExactPairs = true
+		if err := Init(cfg); err != nil {
+			t.Fatal(err)
+		}
+		ctx := ctxFor("tenant", map[target]bool{{"openai", "configured-model"}: true})
+		req := chat("", defaultAlias)
+		err := PreRequestHook(ctx, req)
+		if (err == nil) != supported {
+			t.Fatalf("exact mode must match capability support: capability=%v, error=%v", supported, err)
+		}
+		if _, short, _ := PreLLMHook(ctx, req); (short == nil) != supported {
+			t.Fatal("exact-pair guard failed")
+		}
+		t.Logf("live sidecar exact-pair proof support: %v", supported)
+	})
 }

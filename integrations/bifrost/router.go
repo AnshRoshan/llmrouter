@@ -38,11 +38,12 @@ type deployment struct {
 	Model     string `json:"model"`
 }
 type settings struct {
-	Endpoint       string `json:"endpoint"`
-	TokenEnv       string `json:"token_env"`
-	IdentityKeyEnv string `json:"identity_key_env"`
-	VirtualModel   string `json:"virtual_model"`
-	TimeoutMS      int    `json:"timeout_ms"`
+	Endpoint          string `json:"endpoint"`
+	TokenEnv          string `json:"token_env"`
+	IdentityKeyEnv    string `json:"identity_key_env"`
+	VirtualModel      string `json:"virtual_model"`
+	TimeoutMS         int    `json:"timeout_ms"`
+	RequireExactPairs bool   `json:"require_exact_pairs"`
 	// Unsafe to enable on a multi-tenant gateway. It admits only requests
 	// that present no credential or unresolved identity/grant.
 	AllowUnscoped bool         `json:"allow_unscoped"`
@@ -161,7 +162,8 @@ type request struct {
 	SessionID   string    `json:"session_id"`
 	RequestID   string    `json:"request_id,omitempty"`
 	Constraints struct {
-		AllowedModels []string `json:"allowed_models"`
+		AllowedModels []string   `json:"allowed_models"`
+		AllowedPairs  []decision `json:"allowed_pairs,omitempty"`
 	} `json:"constraints"`
 }
 type decision struct {
@@ -230,12 +232,25 @@ func (s *selector) selectRoute(ctx context.Context, messages []message, tenant, 
 		r.Constraints.AllowedModels = append(r.Constraints.AllowedModels, m)
 	}
 	sort.Strings(r.Constraints.AllowedModels)
+	if s.cfg.RequireExactPairs {
+		for p := range candidates {
+			r.Constraints.AllowedPairs = append(r.Constraints.AllowedPairs, decision{ModelID: p.Model, BackendID: p.Backend})
+		}
+		sort.Slice(r.Constraints.AllowedPairs, func(i, j int) bool {
+			a, b := r.Constraints.AllowedPairs[i], r.Constraints.AllowedPairs[j]
+			if a.ModelID == b.ModelID {
+				return a.BackendID < b.BackendID
+			}
+			return a.ModelID < b.ModelID
+		})
+	}
 	payload, err := json.Marshal(r)
 	if err != nil || len(payload) > maxRequest {
 		return target{}, nil, errors.New("llmrouter decision request exceeds size limit")
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.TimeoutMS)*time.Millisecond)
 	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.Endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return target{}, nil, errors.New("could not construct llmrouter decision request")
@@ -250,6 +265,12 @@ func (s *selector) selectRoute(ctx context.Context, messages []message, tenant, 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return target{}, nil, fmt.Errorf("llmrouter returned HTTP %d", resp.StatusCode)
+	}
+	// The successful decision itself must attest exact-pair support. A
+	// separate health request could hit a different replica or add latency.
+	// Old servers may ignore the new field, so never dispatch without proof.
+	if s.cfg.RequireExactPairs && !hasExactPairProof(resp.Header) {
+		return target{}, nil, errors.New("llmrouter exact-pair routing capability unavailable")
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(body) > maxResponse {
@@ -271,10 +292,25 @@ func (s *selector) selectRoute(ctx context.Context, messages []message, tenant, 
 // metadata is intentionally ignored, never treated as an execution directive.
 func parseDecision(body []byte) (decision, error) {
 	invalid := errors.New("invalid llmrouter decision response")
+	fields, err := parseResponseFields(body)
+	if err != nil {
+		return decision{}, invalid
+	}
+	var d decision
+	if json.Unmarshal(fields["model_id"], &d.ModelID) != nil || json.Unmarshal(fields["backend_id"], &d.BackendID) != nil || !cleanID(d.ModelID) || !cleanID(d.BackendID) {
+		return decision{}, invalid
+	}
+	return d, nil
+}
+
+// parseResponseFields validates a flat response envelope and rejects an
+// ambiguous or unsuccessful response before inspecting its selected fields.
+func parseResponseFields(body []byte) (map[string]json.RawMessage, error) {
+	invalid := errors.New("invalid llmrouter response envelope")
 	dec := json.NewDecoder(bytes.NewReader(body))
 	start, err := dec.Token()
 	if err != nil || start != json.Delim('{') {
-		return decision{}, invalid
+		return nil, invalid
 	}
 	fields := map[string]json.RawMessage{}
 	seen := map[string]bool{}
@@ -282,33 +318,41 @@ func parseDecision(body []byte) (decision, error) {
 		token, err := dec.Token()
 		k, ok := token.(string)
 		if err != nil || !ok || seen[strings.ToLower(k)] {
-			return decision{}, invalid
+			return nil, invalid
 		}
 		seen[strings.ToLower(k)] = true
 		var v json.RawMessage
 		if err := dec.Decode(&v); err != nil {
-			return decision{}, invalid
+			return nil, invalid
 		}
 		fields[k] = v
 	}
 	end, err := dec.Token()
 	if err != nil || end != json.Delim('}') {
-		return decision{}, invalid
+		return nil, invalid
 	}
 	var discard json.RawMessage
 	if err := dec.Decode(&discard); err != io.EOF {
-		return decision{}, invalid
+		return nil, invalid
 	}
-	// Keys in the v1 decision contract are lowercase snake_case; variants
-	// of the error key are treated conservatively as invalid too.
 	for k, v := range fields {
 		if strings.EqualFold(k, "error") && (k != "error" || !bytes.Equal(bytes.TrimSpace(v), []byte("null"))) {
-			return decision{}, invalid
+			return nil, invalid
 		}
 	}
-	var d decision
-	if json.Unmarshal(fields["model_id"], &d.ModelID) != nil || json.Unmarshal(fields["backend_id"], &d.BackendID) != nil || !cleanID(d.ModelID) || !cleanID(d.BackendID) {
-		return decision{}, invalid
+	return fields, nil
+}
+
+const capabilitiesHeader = "X-LLMRouter-Capabilities"
+
+// Match a complete comma-delimited capability token, never a substring.
+func hasExactPairProof(headers http.Header) bool {
+	for _, value := range headers.Values(capabilitiesHeader) {
+		for _, capability := range strings.Split(value, ",") {
+			if strings.TrimSpace(capability) == "allowed_pairs_v1" {
+				return true
+			}
+		}
 	}
-	return d, nil
+	return false
 }
