@@ -1,0 +1,23 @@
+{
+  "schema": "llmrouter-v2-host-manifest-v1",
+  "experiment_id": "v2-fixture-only",
+  "gateway": "example-gateway-v2",
+  "evidence": "synthetic",
+  "routes": [
+    {"model_id": "primary", "backend_id": "node-a", "provider": "example"},
+    {"model_id": "alternate", "backend_id": "node-b", "provider": "example"}
+  ],
+  "requests": [
+    {"request_id": "r1", "case_id": "turn-01", "arm": "sidecar", "status": "success",
+      "usage_source": "fixture", "latency_ms": 200, "fallback": true,
+      "cost": {"source": "fixture", "usd": 0.013},
+      "quality": [{"metric": "fixture-rubric-v1", "score": 1}]},
+    {"request_id": "r2", "case_id": "turn-02", "arm": "sidecar", "status": "failure",
+      "usage_source": "fixture", "cost": {"source": "fixture", "usd": 0.006}},
+    {"request_id": "r3", "case_id": "turn-03", "arm": "sidecar"},
+    {"request_id": "r4", "case_id": "turn-04", "arm": "sidecar", "status": "success"},
+    {"request_id": "r5", "case_id": "turn-05", "arm": "sidecar", "status": "success"},
+    {"request_id": "r6", "case_id": "turn-06", "arm": "sidecar", "status": "success",
+      "usage_source": "fixture", "latency_ms": 28}
+  ]
+}

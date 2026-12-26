@@ -83,6 +83,104 @@ billing provenance, or an external quality judgment: if unverified, leave
 them absent. The ledger-shaped unit fixture covers a 10k/8k implicit-cache
 fallback observation without inventing cost.
 
+## Optional accepted v2 trace exporter
+
+A host using the authenticated [v2 outcome contract](../../../GATEWAY-OUTCOMES.md)
+can convert its accepted `outcome_plan`, `outcome` and `outcome_final` trace
+rows into this report's existing observation schema. The **host** supplies
+the logical-request manifest and metadata; the exporter does not read raw
+provider responses, prompts, or credentials, invoke a provider, apply billing
+rates, or independently authenticate a trace or the manifest's source labels.
+Only run against trusted host-produced manifests and protected sidecar trace
+files from the same request-ID/ledger namespace. Rotation, sampled/disabled
+logging, incomplete delivery and process-local ledger loss can leave gaps.
+
+Run the standard-library exporter from the repository root:
+
+```sh
+python -B llmrouter/eval/gateway/export_v2.py host-manifest.json trace.jsonl \
+  --coverage new-coverage.json > observations.jsonl
+python -B llmrouter/eval/gateway/report.py observations.jsonl
+```
+
+Pass multiple trace JSONL paths (including overlapping rotations), or one
+`-` in place of a path for stdin. Decompress retained gzip rotations
+externally first. Exact duplicate semantic receipts are counted once;
+contradictory event, attempt, decision, route or final IDs fail closed.
+Unrelated request IDs and non-v2 events are ignored. The exporter never
+copies arbitrary trace fields. It refuses to overwrite an existing coverage
+file. If `--coverage` is omitted, it emits coverage JSON to stderr.
+
+The manifest is one JSON object with schema `llmrouter-v2-host-manifest-v1`.
+Supply one `experiment_id`, `gateway`, `evidence`, a `routes` array, and a
+nonempty `requests` array:
+
+- Each route mapping contains `model_id`, `backend_id`, `provider`. Map the
+  configured router IDs to an independently verified provider identity.
+  Include all referenced pairs, including unsuccessful attempts. Never
+  supply an endpoint URL as a route ID.
+- Each request includes `request_id` (opaque, globally unique within this
+  manifest, same value sent to v2), `case_id` (opaque and unique per arm)
+  and `arm` (the scorecard's `native_baseline` or `sidecar`). Optional opaque
+  `session_id` correlates externally. Use only ASCII letters, digits,
+  dot, underscore, colon or hyphen in these IDs (1–128 characters).
+  Experiment/gateway/route/provider/metric IDs are bounded, whitespace-free
+  identifiers. Unknown manifest fields are rejected.
+- Optional `status` is the host's assertion of actual terminal delivery,
+  not a substitute for a missing accepted final; disagreement is an error.
+  Optional `latency_ms`, `ttft_ms`, and `decision_latency_ms` are **host**
+  wall-clock values at the scorecard's logical-request timing boundaries,
+  never substituted with an upstream attempt's latency. Optional `fallback`
+  or `response_cache_hit` require host observation, not inference from a
+  selected/served route mismatch.
+- Optional `usage_source` declares independently known provenance of the
+  accepted attempt's normalized counters (`provider_reported`,
+  `gateway_estimate`, or `fixture` for synthetic evidence only). Without
+  it, usage remains absent even when the trace has counters. An arbitrary
+  OpenAI-compatible response shape alone does not prove provider-reported
+  billing buckets or zero separately billed writes.
+- Optional `cost` and `quality` use the same objects as the observation
+  schema above: only complete logical-request charges (including unsuccessful
+  attempts) and external judgments, supplied by the host. No estimate or
+  task score is derived from an attempt or router priors.
+
+A successful final is resolved only by the **exact** matching request ID,
+decision ID and served attempt event ID, with the same attempt ID, successful
+outcome and actual pair. Successful hedges or earlier/late attempts are not
+served winners. Failed or cancelled delivery has no served route or serving
+usage (even when an upstream attempt succeeded); known host total cost may
+still be supplied. A lost plan row or multiple observed decisions can make
+the original selected route unknown even when final delivery is established;
+the exporter omits that field rather than treat the last plan as the primary.
+A missing final or missing winner attempt remains unresolved, not a fake
+success, failure, zero cost, or omitted denominator.
+
+The separate `llmrouter-v2-export-coverage-v1` JSON records manifest/request
+denominators, exported and unresolved counts by arm, missing selected-route
+and successful-usage counts, deduplicated trace rows, and unresolved opaque
+request/case IDs with reasons. **Exit 0** means all manifest requests resolved
+(not that all optional metrics are known); **exit 2** emits partial rows
+plus incomplete coverage for audit; **exit 1** means malformed, contradictory
+or unreadable input/output. Do not present a report on partial rows as a
+complete-cohort comparison; retain and examine coverage first. Use shell
+`pipefail` if piping to the reporter.
+
+The included [manifest](example.v2-host.synthetic.json) and [trace](example.v2-trace.synthetic.jsonl)
+are invented fixtures matching the accepted event shape, including a hedge,
+fallback, duplicate log rows and a one-shot delivery receipt in the style
+of the [LiteLLM v2 seam](../../../integrations/litellm/README.md). They
+resolve four of six manifest requests (exit 2); two remain unresolved due to
+missing final/winner traces. None of their counts or costs is real provider
+evidence. Run `python -B -m unittest discover -s llmrouter/eval/gateway -p 'test_*.py'`.
+
+This exporter is for v2-attributed requests only. Obtain ordinary native
+baseline observations independently from trusted gateway execution telemetry,
+then combine the compatible normalized JSONL files before running the
+scorecard. This exporter expects the current stateless v2 trace flags (`session_learning:false`,
+`learning_applied:false`). Current v2 is session-stateless, not proof of sticky v1 affinity
+or learning; a native-vs-sticky comparison must capture actual served
+gateway outcomes for the actual sticky execution path separately.
+
 ## Reading the report
 
 Groups are separated by experiment, gateway and evidence; native and sidecar
