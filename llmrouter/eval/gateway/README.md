@@ -161,12 +161,22 @@ exporting prompts/completions or private user data without consent.
 
 ## What a credible later comparison looks like
 
-1. Freeze both arms' gateway build and native policy, model deployments,
-   provider credentials/regions and available routes, tools and pricing
-   snapshot. Use the gateway's best relevant native model router (not an
-   artificially weak fixed-model baseline); a fixed-model third control may
-   be measured in *another* experiment. Disable or equally control semantic
-   response caching. Preserve provider prefix-cache behavior.
+1. Freeze the gateway build, eligible model/backend fleet, provider
+   credentials/regions, available routes, tools and pricing snapshot. Run
+   separate matched experiments (distinct `experiment_id`) for **native
+   default vs sidecar** and **strongest relevant tuned native policy vs
+   sidecar**, with identical eligible deployments, traffic and measurements.
+   The two-arm schema intentionally does not combine baselines; a fixed-model
+   control belongs in another experiment if useful. Tune native policies on
+   calibration traffic, not the evaluation set. For LiteLLM, a meaningful
+   tuned control uses its documented [native deployment session affinity](https://docs.litellm.ai/docs/routing)
+   on a supported proxy/async strategy (`optional_pre_call_checks: [session_affinity]`
+   and, where appropriate, `session_affinity_repin_on_failover: true`);
+   distinguish it from [Auto Router model affinity](https://docs.litellm.ai/docs/proxy/auto_routing).
+   For Bifrost, consider native session-aware complexity routing where relevant.
+   Confirm native features are actually enabled and record configuration.
+   Disable or equally control semantic response caching. Preserve provider
+   prefix-cache behavior.
 2. Replay consented/redacted or synthetic multi-turn tasks, with identical
    cases and replicated cold, warm, expired caches and provider outage
    scenarios. Isolate session/cache namespaces by arm so one cannot warm
