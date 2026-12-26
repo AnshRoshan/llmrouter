@@ -16,15 +16,16 @@ global state, so a decision is reproducible from its inputs.
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from . import economics
 from .affinity import SessionPolicy, affinity_prior, pick_backend, rendezvous_pick
 from .backends import BackendRegistry, BackendSpec
-from .canonical_identity import DEFAULT_IDENTITY, IdentityConfig
+from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig
 from .learning import QualityModel, extract_features
 from .pricing import PriceCard, PriceRegistry
 from .signals import GAP_PRIOR, TURNS_PRIOR, WorkloadResolver
@@ -328,6 +329,74 @@ class PolicyEngine:
         at_utc: datetime | None = None,
         *, stateless: bool = False,
     ) -> Decision:
+        # Keep the existing stateful/stateless API and classifier behavior.
+        return self._decide(req, None if stateless else session, now, at_utc,
+                            remember=not stateless, detached=False)
+
+    def decide_detached(
+        self, req: RoutingRequest, snapshot: SessionPolicy | None,
+        now: float | None = None, at_utc: datetime | None = None,
+    ) -> Decision:
+        """Trusted authoritative coordinator preview, not a stateful decision.
+
+        Use only the configured canonical-v2 identity and explicit exact-pair
+        allowlist. The coordinator's opaque internal session key and recorded
+        snapshot must agree. This copies the snapshot before the ordinary
+        scoring logic (which mutates its scratch migration flags), skips all
+        fingerprint/classifier work, and never creates/claims backend health.
+        """
+        now = now if now is not None else time.monotonic()
+        if (req.identity != self.identity or self.identity.scheme != CANONICAL_V2
+                or type(now) not in (int, float) or not -(1 << 53) + 1 <= now <= (1 << 53) - 1
+                or type(req.session_id) is not str
+                or re.fullmatch(r"sid:aff2:[0-9a-f]{64}", req.sticky_key()) is None
+                or not req.constraints.allowed_pairs):
+            raise ValueError("invalid authoritative detached request")
+        session = None
+        if snapshot is not None:
+            if type(snapshot) is not SessionPolicy:
+                raise ValueError("invalid authoritative detached session")
+            session = replace(snapshot)
+            self._validate_detached_session(req, session, now)
+        return self._decide(req, session, now, at_utc,
+                            remember=False, detached=True)
+
+    @staticmethod
+    def _validate_detached_session(req: RoutingRequest, s: SessionPolicy, now: float) -> None:
+        # Only the private coordinator's new recorded-session shape is
+        # supported, never a legacy restored lookup-count baseline.
+        finite = lambda v: type(v) in (int, float) and -(1 << 53) + 1 <= v <= (1 << 53) - 1
+        safe_count = lambda v: type(v) is int and 0 <= v <= (1 << 53) - 1
+        if (s.session_key != req.sticky_key()
+                or s.invalidators_hash != req.invalidators_fingerprint()
+                or s.turns_seen_semantics != "recorded"
+                or not safe_count(s.turns_seen) or s.turns_seen < 1
+                or not safe_count(s.prefix_tokens) or not safe_count(s.stranded_count)
+                or type(s.workload) is not WorkloadClass or type(s.source) is not WorkloadSource
+                or not finite(s.confidence) or not 0 <= s.confidence <= 1
+                or type(s.pinned_model) is not str or not s.pinned_model
+                or type(s.pinned_backend) is not str or not s.pinned_backend
+                or not all(finite(v) for v in (s.pinned_at, s.last_seen, s.expires_at))
+                or not s.pinned_at <= s.last_seen <= now < s.expires_at
+                or (s.switched_at is not None and
+                    (not finite(s.switched_at) or not s.pinned_at <= s.switched_at <= s.last_seen))
+                or not finite(s.ewma_hits) or not finite(s.ewma_total)
+                or not 0 <= s.ewma_hits <= s.ewma_total <= 1):
+            raise ValueError("invalid authoritative detached session")
+        if s.ewma_total == 0:
+            valid_usage = s.observed_cache_hit_rate is None
+        else:
+            observed = s.observed_cache_hit_rate
+            valid_usage = (finite(observed) and 0 <= observed <= 1
+                           and abs(observed - s.ewma_hits / s.ewma_total) <= 1e-12)
+        if not valid_usage:
+            raise ValueError("invalid authoritative detached session")
+
+    def _decide(
+        self, req: RoutingRequest, session: SessionPolicy | None,
+        now: float | None, at_utc: datetime | None,
+        *, remember: bool, detached: bool,
+    ) -> Decision:
         if req.identity != self.identity:
             raise ValueError("request identity does not match configured engine")
         self.validate_allowed_pairs(req)
@@ -338,10 +407,12 @@ class PolicyEngine:
         w = self.config.weights
 
         # ---- 1. workload class (Path A then Path B) -------------------- #
-        if stateless:
-            session = None
-        signal = (self.resolver.resolve(req, remember=False)
-                  if stateless else self.resolver.resolve(req))
+        signal = (WorkloadResolver.resolve(self.resolver, req, remember=False, allow_classifier=False)
+                  if detached else self.resolver.resolve(req) if remember
+                  else self.resolver.resolve(req, remember=False))
+        def available(model_id: str) -> tuple[BackendSpec, ...]:
+            return (self.backends.available_for(model_id, now, read_only=True)
+                    if detached else self.backends.available_for(model_id, now))
         workload = signal.workload
         reasons.append(f"workload={workload.value} via {signal.source.value}: {signal.reason}")
 
@@ -429,7 +500,7 @@ class PolicyEngine:
                 segments[kind] for kind, ttl in plan.items() if ttl == "1h"
             ))
 
-            for backend in self.backends.available_for(card.model_id, now):
+            for backend in available(card.model_id):
                 if not req.constraints.allows_pair(card.model_id, backend.backend_id):
                     continue
                 cache_eligible = affinity_enabled and card.cache.can_cache(prefix_tokens)
@@ -447,7 +518,8 @@ class PolicyEngine:
                     total_tokens=total_tokens)
                 cost = turn_cost * backend.cost_factor * self._pair_multiplier(card)
 
-                latency = self._latency(card, backend)
+                latency = (self._latency(card, backend, read_only=True) if detached
+                           else self._latency(card, backend))
 
                 # Affinity bonus only for the pair we are already warm on.
                 is_warm = (
@@ -563,7 +635,7 @@ class PolicyEngine:
             pinned_available = (
                 any(s.candidate.model_id == session.pinned_model for s in scored)
                 if req.constraints.allowed_pairs is not None else
-                bool(self.backends.available_for(session.pinned_model, now))
+                bool(available(session.pinned_model))
             )
             forced = False
             wants_switch = chosen_model != session.pinned_model
@@ -584,7 +656,7 @@ class PolicyEngine:
                                 if s.candidate.model_id == session.pinned_model]
                 stay_id = pick_backend(
                     sticky_key,
-                    [b.backend_id for b in self.backends.available_for(session.pinned_model, now)
+                    [b.backend_id for b in available(session.pinned_model)
                      if req.constraints.allows_pair(session.pinned_model, b.backend_id)],
                     current=session.pinned_backend, identity=self.identity,
                 )
@@ -626,7 +698,7 @@ class PolicyEngine:
                 chosen_backend = pick_backend(
                     sticky_key,
                     [b.backend_id for b in
-                     self.backends.available_for(chosen_model, now)
+                     available(chosen_model)
                      if req.constraints.allows_pair(chosen_model, b.backend_id)],
                     current=session.pinned_backend, identity=self.identity,
                 ) or chosen_backend
@@ -742,8 +814,10 @@ class PolicyEngine:
             return False
         return True
 
-    def _latency(self, card: PriceCard, backend: BackendSpec) -> float:
-        h = self.backends.health(backend.backend_id)
+    def _latency(self, card: PriceCard, backend: BackendSpec, *, read_only: bool = False) -> float:
+        h = self.backends.peek_health(backend.backend_id) if read_only else self.backends.health(backend.backend_id)
+        if h is None:
+            raise RuntimeError("backend health changed during detached scoring")
         base = h.ewma_latency_ms or card.p50_latency_ms
         queue = h.in_flight * 5.0
         cold = backend.cold_start_risk * 2000.0

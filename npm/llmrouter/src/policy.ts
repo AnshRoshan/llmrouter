@@ -37,7 +37,7 @@ import {
   Message,
   RoutingRequest,
   SegmentKind,
-  WorkloadClass,
+  WorkloadClass, WorkloadSource,
 } from "./types.js";
 import { validateAllowedPairShape } from "./types.js";
 
@@ -279,6 +279,70 @@ export class PolicyEngine {
   // ------------------------------------------------------------------ //
   decide(req: RoutingRequest, now: number = nowMonotonic(),
         atUtc: Date | null = null, useSession = true): Decision {
+    // Keep existing stateful/stateless API and classifier behavior.
+    return this.decideInternal(req, now, atUtc, useSession, false, null);
+  }
+
+  /** Trusted authoritative coordinator preview. No live session/counters,
+   * classifier/fingerprint work, or lazy health/canary allocation. The
+   * ordinary scoring logic may mutate only a privately copied session. */
+  decideDetached(req: RoutingRequest, snapshot: SessionPolicy | null,
+                 now: number = nowMonotonic(), atUtc: Date | null = null): Decision {
+    this.validateIdentity(req);
+    const key = req.stickyKey();
+    if (this.identity.scheme !== CANONICAL_V2
+      || typeof now !== "number" || !Number.isFinite(now) || Math.abs(now) > Number.MAX_SAFE_INTEGER
+      || typeof req.sessionId !== "string" || !/^sid:aff2:[0-9a-f]{64}$/.test(key) || key.length !== 73
+      || !req.constraints.allowedPairs?.length) {
+      throw new Error("invalid authoritative detached request");
+    }
+    let copy: SessionPolicy | null = null;
+    if (snapshot !== null) {
+      if (!(snapshot instanceof SessionPolicy) || Object.getPrototypeOf(snapshot) !== SessionPolicy.prototype) {
+        throw new Error("invalid authoritative detached session");
+      }
+      copy = new SessionPolicy(snapshot.sessionKey, snapshot.workload, snapshot.source,
+        snapshot.confidence, snapshot.pinnedModel, snapshot.pinnedBackend, snapshot.pinnedAt, snapshot.lastSeen);
+      copy.lastSeen = snapshot.lastSeen; // preserve a malformed value for validation, not constructor defaulting
+      copy.switchedAt = snapshot.switchedAt;
+      copy.expiresAt = snapshot.expiresAt;
+      copy.turnsSeen = snapshot.turnsSeen;
+      copy.turnsSeenSemantics = snapshot.turnsSeenSemantics;
+      copy.prefixTokens = snapshot.prefixTokens;
+      copy.hydrateEwma(...snapshot.ewma, snapshot.observedCacheHitRate);
+      copy.strandedCount = snapshot.strandedCount;
+      copy.invalidatorsHash = snapshot.invalidatorsHash;
+      this.validateDetachedSession(req, copy, now);
+    }
+    return this.decideInternal(req, now, atUtc, false, true, copy);
+  }
+
+  private validateDetachedSession(req: RoutingRequest, s: SessionPolicy, now: number): void {
+    const finite = (n: unknown): n is number =>
+      typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
+    const count = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    const [hits,total] = s.ewma;
+    if (s.sessionKey !== req.stickyKey() || s.invalidatorsHash !== req.invalidatorsFingerprint()
+      || s.turnsSeenSemantics !== "recorded" || !count(s.turnsSeen) || s.turnsSeen < 1
+      || !count(s.prefixTokens) || !count(s.strandedCount)
+      || !Object.values(WorkloadClass).includes(s.workload) || !Object.values(WorkloadSource).includes(s.source)
+      || !finite(s.confidence) || !(s.confidence >= 0 && s.confidence <= 1)
+      || typeof s.pinnedModel !== "string" || !s.pinnedModel || typeof s.pinnedBackend !== "string" || !s.pinnedBackend
+      || ![s.pinnedAt,s.lastSeen,s.expiresAt].every(finite)
+      || !(s.pinnedAt <= s.lastSeen && s.lastSeen <= now && now < s.expiresAt)
+      || (s.switchedAt !== null && (!finite(s.switchedAt) || !(s.pinnedAt <= s.switchedAt && s.switchedAt <= s.lastSeen)))
+      || !finite(hits) || !finite(total) || !(0 <= hits && hits <= total && total <= 1)) {
+      throw new Error("invalid authoritative detached session");
+    }
+    const observed = s.observedCacheHitRate;
+    if (total === 0 ? observed !== null
+      : !finite(observed) || !(observed >= 0 && observed <= 1) || Math.abs(observed - hits / total) > 1e-12) {
+      throw new Error("invalid authoritative detached session");
+    }
+  }
+
+  private decideInternal(req: RoutingRequest, now: number, atUtc: Date | null,
+                         useSession: boolean, detached: boolean, snapshot: SessionPolicy | null): Decision {
     this.validateIdentity(req);
     this.validateAllowedPairs(req);
     if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
@@ -289,7 +353,10 @@ export class PolicyEngine {
     const w = this.config.weights;
 
     // ---- 1. workload class (Path A then Path B) -------------------------
-    const signal = this.resolver.resolve(req, useSession);
+    const signal = detached ? WorkloadResolver.prototype.resolve.call(this.resolver, req, false, false)
+      : this.resolver.resolve(req, useSession);
+    const available = (modelId: string) => detached
+      ? this.backends.availableFor(modelId, now, true) : this.backends.availableFor(modelId, now);
     const workload = signal.workload;
     reasons.push(`workload=${workload} via ${signal.source}: ${signal.reason}`);
 
@@ -318,7 +385,7 @@ export class PolicyEngine {
     // ---- 3. affinity ------------------------------------------------------
     const affinityEnabled = prefixTokens >= this.config.minPrefixTokensForAffinity;
     let prior = affinityEnabled ? affinityPrior(workload, gapS) : 0.0;
-    const session = useSession ? this.sessions.touch(stickyKey, now) : null;
+    const session = detached ? snapshot : useSession ? this.sessions.touch(stickyKey, now) : null;
     const pinnedModel = session?.pinnedModel ?? null;
     const pinnedBackend = session?.pinnedBackend ?? null;
     // Inclusive horizon: recorded turns BEFORE this request. Old snapshots
@@ -363,7 +430,7 @@ export class PolicyEngine {
         [...plan.entries()].reduce((sum, [k, ttl]) =>
           sum + (ttl === "1h" ? segments.get(k) ?? 0 : 0), 0)));
 
-      for (const backend of this.backends.availableFor(card.modelId, now)) {
+      for (const backend of available(card.modelId)) {
         if (!req.allowsPair(card.modelId, backend.backendId)) continue;
         const cacheEligible = affinityEnabled && card.cache.canCache(prefixTokens);
         let hitRate = cacheEligible ? prior : 0.0;
@@ -376,7 +443,8 @@ export class PolicyEngine {
         const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate, 500, atUtc, totalTokens);
         const cost = turnCost * backend.costFactor;
 
-        const health = this.backends.health(backend.backendId);
+        const health = detached ? this.backends.peekHealth(backend.backendId) : this.backends.health(backend.backendId);
+        if (!health) throw new Error("backend health changed during detached scoring");
         const latency =
           (health.ewmaLatencyMs || card.p50LatencyMs) +
           health.inFlight * 5.0 +
@@ -479,7 +547,7 @@ export class PolicyEngine {
     if (session) {
       const pinnedAvailable = req.constraints.allowedPairs !== undefined
         ? scored.some((s) => s.candidate.modelId === session.pinnedModel)
-        : this.backends.availableFor(session.pinnedModel, now).length > 0;
+        : available(session.pinnedModel).length > 0;
       const wantsSwitch = chosenModel !== session.pinnedModel;
       let forced = false;
       if (wantsSwitch && !pinnedAvailable) {
@@ -496,8 +564,7 @@ export class PolicyEngine {
         // The viable stay pair may be a same-model overflow backend;
         // compare its actual factor, not that of a stale/filtered pin.
         const stayOptions = scored.filter(s => s.candidate.modelId === session.pinnedModel);
-        const stayId = pickBackend(stickyKey, this.backends
-          .availableFor(session.pinnedModel, now)
+        const stayId = pickBackend(stickyKey, available(session.pinnedModel)
           .filter(b => req.allowsPair(session.pinnedModel, b.backendId))
           .map(b => b.backendId), session.pinnedBackend, this.identity);
         const stay = stayOptions.find(s => s.backendId === stayId) ?? stayOptions[0];
@@ -530,8 +597,7 @@ export class PolicyEngine {
         }
       } else if (!wantsSwitch || forced) {
         // Same model: keep the backend sticky, overflow accepts the miss.
-        const healthyIds = this.backends
-          .availableFor(chosenModel, now)
+        const healthyIds = available(chosenModel)
           .filter((b) => req.allowsPair(chosenModel, b.backendId))
           .map((b) => b.backendId);
         chosenBackend =
