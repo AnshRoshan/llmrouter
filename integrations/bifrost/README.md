@@ -25,11 +25,20 @@ CGO_ENABLED=1 go build -buildmode=plugin -o /tmp/llmrouter.so .
 # From the pinned Bifrost source checkout (paths adapted to your environment)
 mkdir -p transports/llmrouter_plugin
 cp /path/to/llmrouter/integrations/bifrost/{main,router}.go transports/llmrouter_plugin/
+# API-only source checkout: if the generated dashboard is missing, embed
+# a minimal placeholder for this test-only host (not a production UI build).
+mkdir -p transports/bifrost-http/ui
+test -e transports/bifrost-http/ui/index.html || printf '<!doctype html><title>API smoke</title>\n' > transports/bifrost-http/ui/index.html
 cd transports
-GOWORK=off CGO_ENABLED=1 go build -buildmode=plugin -o /absolute/path/llmrouter.so ./llmrouter_plugin
+GOWORK=off CGO_ENABLED=1 go build -mod=readonly -trimpath -buildmode=plugin -o /absolute/path/llmrouter.so ./llmrouter_plugin
+GOWORK=off CGO_ENABLED=1 go build -mod=readonly -trimpath -o /absolute/path/bifrost-http ./bifrost-http
+python3 /path/to/llmrouter/integrations/bifrost/smoke_bifrost.py \
+  --bifrost /absolute/path/bifrost-http --plugin /absolute/path/llmrouter.so
 ```
 
-Follow Bifrost's release-specific build instructions for its HTTP binary and use identical dependency/build settings for both. In particular, a statically linked gateway or an incompatible official image might not support this shared object. Rebuild and repeat a no-paid-traffic integration smoke test whenever Bifrost or Go is upgraded. The prototype is compiled/tested against the pinned schema; the full Bifrost HTTP binary and dynamically loaded plugin have not been exercised together in this repository.
+Follow Bifrost's release-specific build instructions for its HTTP binary and use identical dependency/build settings for both. In particular, a statically linked gateway or an incompatible official image might not support this shared object. Rebuild and repeat a no-paid-traffic integration smoke test whenever Bifrost or Go is upgraded.
+
+**Bounded full-host attempt:** the plugin built successfully inside the pinned Bifrost transport module (v2.9.2 commit `8dd4e5ce78e8571546a0020561ae66b141cc4ceb`, Linux amd64 Go 1.27.4, CGO and `-trimpath`, ~34 MiB). Compilation of the real HTTP host with the identical module graph hit its 240-second build cap (exit 124) before producing an executable. No real host/plugin load or Bifrost-managed upstream call, stream or fallback was verified. The included manual `smoke_bifrost.py` harness is syntax-checked but not yet executed end-to-end; it creates disposable local gateway state, a strict mock decision endpoint, two loopback-only mock providers and synthetic credentials. Its assertions cover virtual alias, explicit passthrough, denied pair with zero upstream attempts, streaming and a gateway-configured fallback. Run it on a compatible host with a larger build budget and verify these assertions before claiming deployment compatibility.
 
 ## Configuration
 

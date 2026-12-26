@@ -58,6 +58,7 @@ jobs:
         run: |
           go test -v -mod=readonly ./...
           go vet -mod=readonly ./...
+          python -c 'import ast; ast.parse(open("smoke_bifrost.py").read())'
       - name: Compile shared object (schema compatibility, not runtime deployment)
         env:
           CGO_ENABLED: '1'
