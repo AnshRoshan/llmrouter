@@ -2,9 +2,8 @@
 
 Cache-aware LLM routing: pick the **(model, backend) pair**, keep sessions
 sticky when the prompt cache is economically valuable, and choose prompt-cache
-TTL **per breakpoint**. Route for expected cost subject to quality and capability
-constraints, rather than treating the cheapest listed model as the cheapest
-request.
+TTL **per breakpoint**. Balance expected cost, estimated quality, latency and capability constraints,
+rather than treating the cheapest listed model as the cheapest request.
 
 ## One decision engine, multiple gateways
 
@@ -90,7 +89,7 @@ gateway extension points, not a claim that every adapter already ships.
 |---|---|
 | [Bifrost](https://docs.getbifrost.ai/plugins/writing-go-plugin) | Opt-in pre-request routing plugin; keep Bifrost execution, governance and native telemetry. |
 | [LiteLLM](https://docs.litellm.ai/docs/router/learn/strategies) | Supported routing group/filter extension, preserving its eligible deployments and fallback policies. |
-| [Envoy / Agent Router](https://www.envoyproxy.io/) | Evaluate a gateway-native external processing bridge. |
+| [Envoy / Agent Router](https://www.envoyproxy.io/) and [agentgateway](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/traffic-management/extproc/) | Evaluate each gateway's external processing bridge separately. |
 | [Kong](https://developer.konghq.com/ai-gateway/architecture/) | Assess supported AI policy and plugin extension points. |
 | [Apache APISIX](https://apisix.incubator.apache.org/ai-gateway/) | Assess gateway plugin/external runner compatibility. |
 
