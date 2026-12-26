@@ -98,8 +98,8 @@ replacements.
 
 | Gateway | Integration status |
 |---|---|
-| [Bifrost](integrations/bifrost/) | Experimental pinned Go plugin. Compiled and tested against both actual sidecar runtimes and mock hook execution; full-host plugin load and Bifrost-managed streaming/fallback remain unverified. |
-| [LiteLLM](integrations/litellm/) | Pinned asynchronous SDK routing integration; actual configured sidecar and loopback HTTP/SSE provider smoke tests passed, including zero calls to an unauthorized backend. Generic Proxy YAML and non-text routes are not claimed. |
+| [Bifrost](integrations/bifrost/) | Pinned Go plugin. ABI-matched full HTTP host compiled and passed twice on hosted CI; native authorization, exact-pair routing, streaming and gateway-managed fallback verified against local mock providers. No production deployment or final-delivery receipt claim. |
+| [LiteLLM](integrations/litellm/) | Pinned async SDK routing integration; authenticated sidecar and loopback HTTP/SSE smoke tests, strict eligible deployments. Explicit nonstream v2 delivery receipts in a dedicated trusted no-redirect host; logical-deployment rather than physical-route proof. Generic Proxy YAML and non-text routes are not claimed. |
 | [Agentgateway](integrations/agentgateway/) | Configuration-only native HTTP callout, tested with pinned real gateway binary, authenticated sidecar and loopback providers. Static isolated eligibility pool; not generic dynamic multi-tenant policy. |
 | [Envoy / Agent Router](https://www.envoyproxy.io/) | External-processing bridge evaluated; deferred pending verified pre-route/auth ordering. |
 | [Kong](https://developer.konghq.com/ai-gateway/architecture/) | Candidate policy/plugin extensions; deferred pending supported phase and entitlement verification. |
@@ -138,10 +138,13 @@ apply affinity or quality learning. A guarded same-pair affinity primitive
 exists for future integration; it is not enabled by the HTTP API.
 See the [wire contract](docs/sidecar-wire-contract.md) and
 [outcome-ledger design](GATEWAY-OUTCOMES.md), including capacity sizing and
-restart limits. Gateway adapters continue to use the v1 decision endpoint;
-automated authoritative final outcome export is future work, starting with
-pinned LiteLLM SDK non-stream responses. Never infer a request winner from a
-model recommendation, an HTTP status or the last successful provider attempt.
+restart limits. Most adapter paths use the v1 decision endpoint. The pinned
+LiteLLM SDK now has an explicit opt-in, nonstream [v2 host receipt path](integrations/litellm/README.md),
+with a host-confirmed delivery boundary and stable receipt replay without
+repeating model execution. It does not automatically learn affinity in this
+mode. Never infer a request winner from a model recommendation, an HTTP
+status or the last successful provider attempt; Bifrost's pre-write hooks
+and Agentgateway's access logs are not universal final-delivery proof.
 
 The research corpus discusses why prompt-cache economics, learned quality and
 session affinity may improve routing. Competitor results are not measurements
@@ -149,9 +152,21 @@ of this project, and no universal savings or superiority is guaranteed. The
 bundled price cards are estimates; validate list/off-peak prices and cache
 semantics against the provider and actual invoices. Routing quotes include
 estimated ordinary input as well as eligible cache-prefix charges. The
-migration payback model uses default-tier prefix rates and an estimated
-request horizon; it is not exact selected-TTL, pair-level or whole-task cost.
+migration payback model now weights recommended cache-write tiers and
+configured pair-level rate factors using an estimated request horizon. It is
+still a prefix-only model; provider cache layout, realized TTL and complete
+whole-task cost are not inferred. Session horizon advances on explicit
+logical-turn records, not repeated previews or prior usage reports.
 The [gateway-native routing observability guide](docs/gateway-routing-observability.md)
 explains how to distinguish modeled priced coverage from actual bills.
+
+## Installation and release checks
+
+The [no-publish release validation workflow](.github/workflows/release-validation.yml)
+checks the built wheel and npm tarball from outside the checkout on the
+minimum supported Python/Node versions and current consumer runtimes. It
+reports the two independently versioned artifacts and source commit, installs
+with no registry credentials, and exercises the actual CLIs and authenticated
+local v2 receipt flow. It does not create a tag or publish to a registry.
 
 Apache-2.0.
