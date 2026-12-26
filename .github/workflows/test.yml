@@ -57,6 +57,8 @@ jobs:
         run: |
           cd llmrouter && python scripts/parity_bundle.py
           cd ../npm/llmrouter && node scripts/parity.mjs && node scripts/parity.mjs
+      - name: cross-runtime HTTP sidecar parity
+        run: python llmrouter/scripts/sidecar_http_parity.py
       - name: eval suite drift gate
         run: |
           cd llmrouter

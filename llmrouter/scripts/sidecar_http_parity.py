@@ -1,0 +1,245 @@
+"""Cross-runtime HTTP regression suite, executed by the parity CI job.
+
+Launches the actual Python and Node CLI sidecars using ephemeral loopback
+ports and isolated durable state files. All observations are synthetic; no
+provider keys or network calls beyond localhost are used.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+
+ROOT = Path(__file__).resolve().parents[2]
+COMMANDS = {
+    "python": [sys.executable, "-m", "llmrouter", "serve"],
+    "node": ["node", str(ROOT / "npm/llmrouter/dist/cli.js"), "serve"],
+}
+TOKEN = "offline-synthetic-sidecar-test"
+MODEL = "gpt-mini-class"
+SESSION = "parity-feedback"
+LONG = "synthetic document context " * 250
+
+
+def call(base: str, path: str, body: Any = None, *, token: str = TOKEN):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"authorization": f"Bearer {token}", "content-type": "application/json"}
+    req = urllib.request.Request(base + path, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read()), resp.headers
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read()), err.headers
+
+
+@contextlib.contextmanager
+def launch(runtime: str, state: Path, trace: Path) -> Iterator[str]:
+    # Close the reservation immediately before starting the CLI; each test
+    # uses a separate port, state file, and trace file.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    cmd = COMMANDS[runtime] + [
+        "--host", "127.0.0.1", "--port", str(port),
+        "--state", str(state), "--trace", str(trace),
+        "--token", TOKEN, "--trace-redact",
+    ]
+    with tempfile.TemporaryFile() as log:
+        p = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            ready = False
+            for _ in range(100):
+                if p.poll() is not None:
+                    break
+                try:
+                    if call(base, "/healthz")[0] == 200:
+                        ready = True
+                        break
+                except (OSError, TimeoutError):
+                    pass
+                time.sleep(0.05)
+            if not ready:
+                log.seek(0)
+                raise RuntimeError(f"{runtime} CLI did not start: {log.read().decode(errors='replace')}")
+            yield base
+        finally:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+
+
+def row(
+    session: str = SESSION, *, turn: int = 1,
+    usage: dict[str, Any] | None = None, **extra: Any,
+) -> dict[str, Any]:
+    messages = [{"role": "user", "content": LONG}]
+    if turn > 1:
+        messages += [
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": f"continue turn {turn}"},
+        ]
+    out = {
+        "messages": messages, "session_id": session, "workload": "chat",
+        "constraints": {"allowed_models": [MODEL]},
+        **extra,
+    }
+    if usage is not None:
+        out["observed_usage"] = usage
+    return out
+
+
+def load_state(state: Path) -> dict[str, Any]:
+    return json.loads(state.read_text())["sessions"]
+
+
+def feedback(state: Path, *, hits: float, weight: float, session: str = SESSION):
+    item = load_state(state)[f"sid:{session}"]
+    assert math.isclose(item["ewma_hits"], hits, abs_tol=1e-12), item
+    assert math.isclose(item["ewma_total"], weight, abs_tol=1e-12), item
+    if weight:
+        assert math.isclose(item["observed_cache_hit_rate"], hits / weight, abs_tol=1e-12), item
+    else:
+        assert item["observed_cache_hit_rate"] is None, item
+    return (round(item["ewma_hits"], 12), round(item["ewma_total"], 12))
+
+
+def checked_decision(result: tuple, *, reused: bool, rid: str | None = None):
+    status, data, headers = result
+    assert status == 200, (status, data)
+    assert data["model_id"] == MODEL, data
+    assert data["backend_id"] == "openai", data
+    assert data["reused_session"] is reused, data
+    assert headers.get("X-Request-Id") == rid, headers
+    return {key: data[key] for key in ("model_id", "backend_id", "workload", "reused_session")}
+
+
+def scenario(runtime: str, folder: Path) -> list:
+    state = folder / f"{runtime}-state.json"
+    trace = folder / f"{runtime}-trace.jsonl"
+    results: list = []
+    with launch(runtime, state, trace) as base:
+        assert call(base, "/healthz", token="wrong")[0] == 401
+        results.append(checked_decision(call(base, "/decide?test=1", row(
+            usage={"cache_read_tokens": 100}, request_id=0,
+        )), reused=False, rid="0"))
+        # First-turn observed_usage is un-attributable and must be ignored.
+        results.append(feedback(state, hits=0, weight=0))
+
+        results.append(checked_decision(call(base, "/decide", row(
+            turn=2, usage={"cache_read_tokens": 90, "cache_write_tokens": 10},
+            request_id="mixed-hit",
+        )), reused=True, rid="mixed-hit"))
+        results.append(feedback(state, hits=.27, weight=.3))
+
+        # A later miss must be folded exactly once, even through a batch.
+        status, data, _ = call(base, "/decide", {"requests": [
+            row(turn=3, usage={"cache_read_tokens": 0, "cache_write_tokens": 100}),
+            row("batch-new", usage={"cache_read_tokens": 999}),
+        ]})
+        assert status == 200 and len(data["decisions"]) == 2, (status, data)
+        assert data["decisions"][0]["reused_session"] is True
+        assert data["decisions"][1]["reused_session"] is False
+        results.append(feedback(state, hits=.189, weight=.51))
+        results.append(feedback(state, hits=0, weight=0, session="batch-new"))
+
+        # A malformed later row cannot poison preceding session affinity, even
+        # if the first row would have been valid and selected a model.
+        invalid = [
+            {"cache_read_tokens": -1}, {"cache_read_tokens": 1.5},
+            {"cache_read_tokens": "10"}, {"cache_read_tokens": True},
+            {"cache_read_tokens": 2 ** 53}, [], False,
+            {"cache_write_1h_tokens": 2, "cache_write_tokens": 1},
+        ]
+        before = state.read_bytes()
+        for index, usage in enumerate(invalid):
+            status, data, _ = call(base, "/decide", {"requests": [
+                row(f"invalid-batch-must-not-pin-{index}"),
+                row(turn=4, usage=usage),
+            ]})
+            assert status == 400 and "error" in data, (runtime, status, data)
+            assert state.read_bytes() == before
+        for bad in [
+            {"requests": "not an array", **row()},
+            row(request_id="unsafe\r\nX-Forged: yes"),
+            row(request_id="unsafe\n"),
+            {"requests": [row("uncommitted"), {"messages": "bad"}]},
+        ]:
+            status, data, _ = call(base, "/decide", bad)
+            assert status == 400 and "error" in data, (runtime, status, data)
+            assert state.read_bytes() == before
+        assert call(base, "/healthz")[0] == 200
+
+    with launch(runtime, state, trace) as base:
+        # Restart must have restored the batch-created session and both EWMA
+        # samples; never rely on the sidecar's in-memory objects.
+        results.append(checked_decision(call(base, "/decide", row(
+            turn=4, usage={"cache_read_tokens": 100, "cache_write_tokens": 0},
+        )), reused=True))
+        results.append(feedback(state, hits=.4323, weight=.657))
+        results.append(checked_decision(call(base, "/decide", row(
+            "batch-new", turn=2,
+        )), reused=True))
+        results.append(feedback(state, hits=0, weight=0, session="batch-new"))
+        # Automatic-cache misses are learning evidence, not a second billing
+        # bucket. Omitted write tokens must not imply a perfect hit rate.
+        results.append(checked_decision(call(base, "/decide", row(
+            turn=5, usage={"input_tokens": 80, "output_tokens": 12,
+                           "cache_read_tokens": 20, "cache_write_tokens": 0,
+                           "cache_miss_tokens": 80},
+        )), reused=True))
+        results.append(feedback(state, hits=.36261, weight=.7599))
+        # Explicit cache writes with a 1h subset use separate modeled rates.
+        claude = {"allowed_models": ["claude-haiku-class"]}
+        status, _, _ = call(base, "/decide", row("write-tier", constraints=claude))
+        assert status == 200
+        status, _, _ = call(base, "/decide", row(
+            "write-tier", turn=2, constraints=claude,
+            usage={"input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 200,
+                   "cache_write_tokens": 100, "cache_write_1h_tokens": 40},
+        ))
+        assert status == 200
+        results.append(feedback(state, hits=.2, weight=.3, session="write-tier"))
+
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    usage = [event for event in events if event["event"] == "usage"]
+    # Only actual legacy observations for a known session are traced, once.
+    assert len(usage) == 5, usage
+    assert all("request_id" not in event for event in usage), usage
+    assert not any(LONG in json.dumps(event) for event in events), events
+    auto = next(event for event in usage if event["input_tokens"] == 80)
+    tier = next(event for event in usage if event["model_id"] == "claude-haiku-class")
+    # Independently compute bundled-model rate expectations. Miss metadata
+    # must not be charged, and 1h writes are a subset of total writes.
+    assert math.isclose(auto["cost_usd"], (80 * .75 + 20 * .075 + 12 * 3) / 1e6,
+                        abs_tol=1e-12), auto
+    assert math.isclose(tier["cost_usd"], (100 + 200 * .1 + 60 * 1.25
+                                          + 40 * 2 + 5 * 5) / 1e6,
+                        abs_tol=1e-12), tier
+    return results
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="llmrouter-http-parity-") as tmp:
+        folder = Path(tmp)
+        py = scenario("python", folder)
+        js = scenario("node", folder)
+        assert py == js, (py, js)
+        print("HTTP PARITY: Python and Node CLI sidecars agree on feedback, batch, validation, restart")
+
+
+if __name__ == "__main__":
+    main()

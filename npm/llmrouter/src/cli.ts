@@ -1,10 +1,12 @@
+#!/usr/bin/env node
 /**
  * CLI: `npx llmrouter explain|eval|calibrate` — the pure decision layer,
  * no keys, no network. Mirrors `python -m llmrouter`. `serve` delegates to
  * the decide-sidecar (see serve.ts).
  */
 import { VERSION } from "./version.js";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { PolicyEngine, type RouterConfig, type Weights } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { QualityModel } from "./learning.js";
@@ -745,7 +747,16 @@ export function runCli(argv: string[]): number {
   }
 }
 
-// Direct execution: node dist/cli.js ...
-if (process.argv[1] && process.argv[1].endsWith("cli.js")) {
-  process.exit(runCli(process.argv.slice(2)));
+// Support both direct invocation and the package's symlinked npm bin.
+function isEntryPoint(): boolean {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  // Do not call process.exit: serveMain has installed a long-lived listener.
+  process.exitCode = runCli(process.argv.slice(2));
 }
