@@ -279,7 +279,10 @@ test("sidecar: bearer token gate", async () => {
 
 test("sidecar: observed_usage feeds affinity and state persists", async () => {
   const path = join(tmpdir(), `llmrouter-sidecar-${process.pid}.json`);
-  const long = "hello friend ".repeat(300);
+  // Prior user text must itself exceed the model cache minimum, without
+  // counting the newly supplied user text. Keep mocked usage (5100 prefix
+  // tokens) within the ~5200-token reusable text estimate.
+  const long = "hello friend ".repeat(1600);
   await withServer({ statePath: path }, async (base, sc) => {
     const body1 = { messages: [{ role: "user", content: long }],
                     session_id: "aff" };
