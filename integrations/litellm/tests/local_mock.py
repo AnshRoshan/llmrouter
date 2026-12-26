@@ -227,11 +227,13 @@ class LocalProvider:
 class SidecarProcess:
     """Start the actual installed core CLI on a private ephemeral port."""
 
-    def __init__(self, fleet_path: str | Path, trace_path: str | Path, *, outcomes_v2: bool = False):
+    def __init__(self, fleet_path: str | Path, trace_path: str | Path, *, outcomes_v2: bool = False,
+                 extra_flags: tuple[str, ...] = ()):
         self.fleet_path = Path(fleet_path).resolve()
         self.trace_path = Path(trace_path).resolve()
         self.token = SIDECAR_TOKEN
         self.outcomes_v2 = outcomes_v2
+        self.extra_flags = tuple(extra_flags)
         self._process: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> "SidecarProcess":
@@ -250,6 +252,7 @@ class SidecarProcess:
             "--fleet-config", str(self.fleet_path),
             "--trace", str(self.trace_path), "--trace-redact",
             *(["--outcomes-v2"] if self.outcomes_v2 else []),
+            *self.extra_flags,
         ], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
         opener = build_opener(ProxyHandler({}))
