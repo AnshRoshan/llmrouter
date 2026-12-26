@@ -1,0 +1,77 @@
+name: Bifrost ABI-matched full HTTP host smoke
+
+on:
+  pull_request:
+    paths:
+      - 'integrations/bifrost/*.go'
+      - 'integrations/bifrost/go.mod'
+      - 'integrations/bifrost/go.sum'
+      - 'integrations/bifrost/smoke_bifrost.py'
+      - '.github/workflows/bifrost-host-smoke.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'integrations/bifrost/*.go'
+      - 'integrations/bifrost/go.mod'
+      - 'integrations/bifrost/go.sum'
+      - 'integrations/bifrost/smoke_bifrost.py'
+      - '.github/workflows/bifrost-host-smoke.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  full-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    env:
+      CGO_ENABLED: '1'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # The upstream tag transports/v2.9.2 is pinned by immutable commit.
+      # This is an API-only test, not a general distribution build.
+      - uses: actions/checkout@v4
+        with:
+          repository: maximhq/bifrost
+          ref: 8dd4e5ce78e8571546a0020561ae66b141cc4ceb
+          path: .bifrost-upstream
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .bifrost-upstream/transports/go.mod
+          cache: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pin and stage plugin in exact host dependency graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C .bifrost-upstream rev-parse HEAD)" = 8dd4e5ce78e8571546a0020561ae66b141cc4ceb
+          test "$(go env GOVERSION)" = go1.27.4
+          go version
+          mkdir -p .bifrost-upstream/transports/llmrouter_plugin
+          cp integrations/bifrost/{main,router}.go .bifrost-upstream/transports/llmrouter_plugin/
+          mkdir -p .bifrost-upstream/transports/bifrost-http/ui
+          test -e .bifrost-upstream/transports/bifrost-http/ui/index.html || printf '<!doctype html><title>API smoke</title>\n' > .bifrost-upstream/transports/bifrost-http/ui/index.html
+          mkdir -p "${RUNNER_TEMP}/bifrost-smoke"
+      - name: Build ABI-matched native plugin and full HTTP host (bounded)
+        working-directory: .bifrost-upstream/transports
+        shell: bash
+        run: |
+          set -euo pipefail
+          time timeout -k 20s 5m go build -p 4 -mod=readonly -trimpath -buildmode=plugin -o "${RUNNER_TEMP}/bifrost-smoke/llmrouter.so" ./llmrouter_plugin
+          time timeout -k 30s 14m go build -p 4 -mod=readonly -trimpath -o "${RUNNER_TEMP}/bifrost-smoke/bifrost-http" ./bifrost-http
+          ls -lh "${RUNNER_TEMP}/bifrost-smoke/"
+      - name: Exercise real HTTP host against synthetic local decision endpoint and providers
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 120s python3 integrations/bifrost/smoke_bifrost.py \
+            --bifrost "${RUNNER_TEMP}/bifrost-smoke/bifrost-http" \
+            --plugin "${RUNNER_TEMP}/bifrost-smoke/llmrouter.so"
