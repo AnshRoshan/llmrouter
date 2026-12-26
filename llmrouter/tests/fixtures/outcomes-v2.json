@@ -1,10 +1,19 @@
 {
   "plan": {
     "request_id": "gw-001",
-    "planned": {"model_id": "model-a", "backend_id": "backend-a"},
+    "planned": {
+      "model_id": "model-a",
+      "backend_id": "backend-a"
+    },
     "authorized_pairs": [
-      {"model_id": "model-a", "backend_id": "backend-a"},
-      {"model_id": "model-b", "backend_id": "backend-b"}
+      {
+        "model_id": "model-a",
+        "backend_id": "backend-a"
+      },
+      {
+        "model_id": "model-b",
+        "backend_id": "backend-b"
+      }
     ],
     "learning_ref": "session-generation-17"
   },
@@ -12,7 +21,10 @@
     "request_id": "gw-001",
     "event_id": "event-2",
     "attempt_id": "attempt-2",
-    "actual": {"model_id": "model-b", "backend_id": "backend-b"},
+    "actual": {
+      "model_id": "model-b",
+      "backend_id": "backend-b"
+    },
     "outcome": "succeeded",
     "usage": {
       "input_tokens": 2000,
@@ -25,17 +37,48 @@
     "latency_ms": 72.5
   },
   "invalid_usage_overrides": [
-    {"input_tokens": -1},
-    {"output_tokens": true},
-    {"cache_read_tokens": 0.5},
-    {"cache_write_tokens": "1"},
-    {"cache_miss_tokens": 2001},
-    {"cache_write_1h_tokens": 1},
-    {"cache_write_tokens": 2, "cache_miss_tokens": 1},
-    {"input_tokens": 9007199254740991},
-    {"cache_read_tokens": 9007199254740992},
-    {"cache_miss_tokens": null},
-    {"raw": "not allowed"},
-    {"total_input_tokens": 10000}
-  ]
+    {
+      "input_tokens": -1
+    },
+    {
+      "output_tokens": true
+    },
+    {
+      "cache_read_tokens": 0.5
+    },
+    {
+      "cache_write_tokens": "1"
+    },
+    {
+      "cache_miss_tokens": 2001
+    },
+    {
+      "cache_write_1h_tokens": 1
+    },
+    {
+      "cache_write_tokens": 2,
+      "cache_miss_tokens": 1
+    },
+    {
+      "input_tokens": 9007199254740991
+    },
+    {
+      "cache_read_tokens": 9007199254740992
+    },
+    {
+      "cache_miss_tokens": null
+    },
+    {
+      "raw": "not allowed"
+    },
+    {
+      "total_input_tokens": 10000
+    }
+  ],
+  "finalization": {
+    "request_id": "gw-001",
+    "final_event_id": "final-001",
+    "outcome": "succeeded",
+    "served_attempt_id": "attempt-2"
+  }
 }
