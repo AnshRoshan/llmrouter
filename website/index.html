@@ -1,83 +1,41 @@
 <!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#09090b">
-<title>LLM Router · Cache-aware LLM routing</title>
-<meta name="description" content="An open-source routing engine for your AI gateway. Compare model and backend pairs, weigh prompt-cache value, and inspect a decision locally in your browser.">
-<meta property="og:title" content="LLM Router · Cache-aware LLM routing">
-<meta property="og:description" content="Choose a model, backend and cache policy without replacing your gateway. Explore a real routing decision in your browser.">
-<meta property="og:type" content="website">
-<link rel="icon" type="image/svg+xml" href="assets/brand/mark.svg">
-<link rel="stylesheet" href="styles.css">
-</head>
-<body>
-<a class="skip-link" href="#main">Skip to content</a>
-<header class="nav">
-  <div class="container nav-inner">
-    <a class="brand" href="#top" aria-label="LLM Router home"><img src="assets/brand/mark.svg" width="32" height="32" alt="">LLM Router</a>
-    <nav class="nav-links" aria-label="Main navigation"><a href="#demo">Playground</a><a href="#quickstart">Quickstart</a><a href="#integrations">Integrations</a><a href="#community">Community</a></nav>
-    <div class="nav-end"><a class="source-link" href="https://github.com/AnshRoshan/llmrouter">GitHub <svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></a>
-      <details class="mobile-menu"><summary>Menu</summary><nav aria-label="Mobile navigation"><a href="#demo">Playground</a><a href="#quickstart">Quickstart</a><a href="#integrations">Integrations</a><a href="#community">Community</a><a href="https://github.com/AnshRoshan/llmrouter">GitHub source</a></nav></details>
-    </div>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101012"><title>LLM Router · Cache-aware LLM routing</title><meta name="description" content="An open-source, cache-aware routing engine for your AI gateway. Compare model and backend pairs and inspect a decision locally in your browser."><meta property="og:title" content="LLM Router · Cache-aware LLM routing"><meta property="og:description" content="Choose a model, backend and cache policy without replacing your gateway. Explore a real routing decision in your browser."><meta property="og:type" content="website"><link rel="icon" type="image/svg+xml" href="assets/brand/mark.svg"><link rel="stylesheet" href="styles.css"></head><body><a class="skip" href="#main">Skip to content</a><header class="mast"><div class="wrap mastin"><a class="brandlink" href="#home" aria-label="LLM Router home"><span class="brand"><svg class="brand-mark" width="33" height="34" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none" aria-label="LLM Router prism selection">
+<path d="M18.7 5 7.3 31h23L18.7 5Z" fill="#CDCEDA" fill-opacity=".075" stroke="#E4E2E6" stroke-width="1.65" stroke-linejoin="round"/>
+<path d="M2 20h18.5" stroke="#F1F0EF" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M20.5 20 33.6 11.4" stroke="#b3a5d3" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M20.5 20 33.6 15.7M20.5 20 33.6 24.3" stroke="#85848F" stroke-width="1.25" stroke-linecap="round"/>
+<path d="M20.5 20 33.6 28.6" stroke="#b3a5d3" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M20.5 20H38" stroke="#b3dfe0" stroke-width="2" stroke-linecap="round"/>
+<path d="M34 10v7m0 6v7" stroke="#C0BEC5" stroke-width="1.8" stroke-linecap="round"/>
+</svg><span>LLM<span class="brand-thin">Router</span></span></span></a><nav class="mainnav" aria-label="Primary"><a data-dest="home" href="#home">Overview</a><a data-dest="playground" href="#playground">Playground</a><a data-dest="quickstart" href="#quickstart">Quickstart</a><a data-dest="integrations" href="#integrations">Integrations</a><a data-dest="reference" href="#reference">Reference</a></nav><div class="navright"><a class="github" href="https://github.com/AnshRoshan/llmrouter" aria-label="View repository on GitHub"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 20.7v-3.4c-2.2.5-3.1-.7-3.5-1.7-.4-.7-.8-.9-1.2-1.1m12 6.2v-3.4a2.8 2.8 0 0 0-.8-2c2.6-.3 5.4-1.2 5.4-6a4.8 4.8 0 0 0-1.3-3.3c.1-.7.3-1.7-.2-3-1.6 0-3.2 1-3.8 1.4a12 12 0 0 0-6.5 0C8 4 6.4 3 4.8 3 4.3 4.3 4.5 5.3 4.6 6a4.8 4.8 0 0 0-1.3 3.3c0 4.7 2.8 5.7 5.4 6a2.8 2.8 0 0 0-.6 1.1"/></svg><span>GitHub</span><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a><details class="mobile-menu"><summary aria-label="Navigation menu"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h18M3 12h18M3 17h18"/></svg></summary><nav aria-label="Mobile"><a data-dest="home" href="#home">Overview</a><a data-dest="playground" href="#playground">Playground</a><a data-dest="quickstart" href="#quickstart">Quickstart</a><a data-dest="integrations" href="#integrations">Integrations</a><a data-dest="reference" href="#reference">Reference</a></nav></details></div></div></header><main id="main" tabindex="-1"><div class="view home-view" id="home" data-view="home" ><span id="top" hidden></span><div class="homehero"><div class="wrap hero-grid"><div class="hero-copy"><p class="eyeline "><i></i>Open-source decision engine</p><h1 tabindex="-1">Find the right<br><em>route.</em></h1><p class="intro">A cache-aware routing engine for LLMs. Choose a model and backend for each request without throwing away a warm conversation.</p><div class="hero-actions"><a href="#playground" class="button primary">Try the playground<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a><a href="#quickstart" class="button textbtn">Quickstart<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div><p class="hero-meta"><span class="dot"></span> Python &amp; Node.js <span> / </span> Apache 2.0</p></div><div id="hero-art"><figure class="op-bench" id="routing-optic" data-route="3" aria-labelledby="optic-caption">
+ <div class="op-stage">
+  <svg class="op-fallback" viewBox="0 0 700 360" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="op-glass" x2="1" y2="1"><stop stop-color="#e2e9e9"/><stop offset=".24" stop-color="#60767c"/><stop offset=".55" stop-color="#303b43"/><stop offset=".98" stop-color="#9894b0"/></linearGradient><linearGradient id="selector-glass" x1="0" y1=".7" x2="1" y2=".3"><stop stop-color="#7788a5" stop-opacity=".48"/><stop offset=".22" stop-color="#d4efe9" stop-opacity=".75"/><stop offset=".33" stop-color="#9ac2ca" stop-opacity=".27"/><stop offset=".7" stop-color="#7782ae" stop-opacity=".26"/><stop offset=".93" stop-color="#d6c8f0" stop-opacity=".65"/><stop offset="1" stop-color="#b1c4cf" stop-opacity=".4"/></linearGradient></defs>
+   <path d="M25 205 L195 182" fill="none" stroke="#f8f8f5" stroke-width="2"/>
+   <path d="M188 102L245 242 118 233 142 219 175 96Z" stroke="#bbccd0" stroke-width="1.2" fill="url(#op-glass)"/>
+   <g class="op-spectrum" stroke-width="1.6" stroke-linecap="round" fill="none"><path d="M195 182 L382.7 94.9" stroke="#ff756e"/><path d="M195 182 L396.3 123.3" stroke="#ffb36b"/><path d="M195 182 L409.9 151.7" stroke="#fbe07c"/><path d="M195 182 L423.5 180.0" stroke="#89ecd0"/><path d="M195 182 L437.1 208.3" stroke="#66ddef"/><path d="M195 182 L450.7 236.7" stroke="#8fa9fc"/><path d="M195 182 L464.3 265.1" stroke="#cba1f6"/></g>
+   <g transform="matrix(1 0 -.48 1 86.4 0)"><ellipse cx="423.5" cy="180" rx="29.5" ry="101" fill="url(#selector-glass)" stroke="#d5dbe2" stroke-width="1.9"/></g>
+   <g class="op-guides" fill="none" stroke-width="1" stroke-dasharray="2 3" stroke-linecap="round" opacity=".34"><path data-route="0" d="M382.7 94.9 C403.7 94.9, 472 46.8, 505 46.8" stroke="#ff756e"/><path data-route="1" d="M396.3 123.3 C417.3 123.3, 472 100.1, 505 100.1" stroke="#ffb36b"/><path data-route="2" d="M409.9 151.7 C430.9 151.7, 472 153.4, 505 153.4" stroke="#fbe07c"/><path data-route="3" d="M423.5 180.0 C444.5 180.0, 472 206.6, 505 206.6" stroke="#89ecd0"/><path data-route="4" d="M450.7 236.7 C469 236.7, 472 259.9, 505 259.9" stroke="#8fa9fc"/><path data-route="5" d="M464.3 265.1 C469 265.1, 472 313.2, 505 313.2" stroke="#cba1f6"/></g>
+   <g class="op-out-routes" fill="none" stroke-width="2.2" stroke-linecap="round"><path data-route="0" d="M382.7 94.9 C403.7 94.9, 472 46.8, 505 46.8" stroke="#ff756e"/><circle data-route="0" cx="382.7" cy="94.9" r="2.1" fill="#ff756e" stroke="none"/><path data-route="1" d="M396.3 123.3 C417.3 123.3, 472 100.1, 505 100.1" stroke="#ffb36b"/><circle data-route="1" cx="396.3" cy="123.3" r="2.1" fill="#ffb36b" stroke="none"/><path data-route="2" d="M409.9 151.7 C430.9 151.7, 472 153.4, 505 153.4" stroke="#fbe07c"/><circle data-route="2" cx="409.9" cy="151.7" r="2.1" fill="#fbe07c" stroke="none"/><path data-route="3" d="M423.5 180.0 C444.5 180.0, 472 206.6, 505 206.6" stroke="#89ecd0"/><circle data-route="3" cx="423.5" cy="180.0" r="2.1" fill="#89ecd0" stroke="none"/><path data-route="4" d="M450.7 236.7 C469 236.7, 472 259.9, 505 259.9" stroke="#8fa9fc"/><circle data-route="4" cx="450.7" cy="236.7" r="2.1" fill="#8fa9fc" stroke="none"/><path data-route="5" d="M464.3 265.1 C469 265.1, 472 313.2, 505 313.2" stroke="#cba1f6"/><circle data-route="5" cx="464.3" cy="265.1" r="2.1" fill="#cba1f6" stroke="none"/></g>
+  </svg>
+  <canvas class="op-canvas" aria-hidden="true"></canvas>
+  <div class="op-source op-node"><span class="op-over">01 / REQUEST</span><b>Gateway</b></div>
+  <div class="op-lens-label op-node"><span class="op-over">02 / COMPARE</span><b>LLM Router</b></div>
+  <div class="op-filter-label op-node"><span class="op-over">03 / SELECT</span><b>Decision</b></div>
+  <div class="op-ports" aria-label="Illustrated model routes">
+   <div class="op-port p0" data-i="0" style="--port-color:#ff756e;--port-y:13.0%"><i aria-hidden="true"></i><b>Frontier</b><span>OpenAI</span></div>
+   <div class="op-port p1" data-i="1" style="--port-color:#ffb36b;--port-y:27.800000000000004%"><i aria-hidden="true"></i><b>Opus</b><span>Anthropic</span></div>
+   <div class="op-port p2" data-i="2" style="--port-color:#fbe07c;--port-y:42.6%"><i aria-hidden="true"></i><b>Legacy</b><span>OpenAI</span></div>
+   <div class="op-port p3 chosen" data-i="3" style="--port-color:#89ecd0;--port-y:57.4%"><i aria-hidden="true"></i><b>Sonnet</b><span>Anthropic</span></div>
+   <div class="op-port p4" data-i="4" style="--port-color:#8fa9fc;--port-y:72.2%"><i aria-hidden="true"></i><b>Mini</b><span>OpenAI</span></div>
+   <div class="op-port p5" data-i="5" style="--port-color:#cba1f6;--port-y:87.0%"><i aria-hidden="true"></i><b>Haiku</b><span>Anthropic</span></div>
   </div>
-</header>
-<main id="main">
-<section id="top" class="hero" aria-labelledby="hero-title">
-  <div class="container hero-grid">
-    <div class="hero-copy">
-      <p class="eyebrow mono"><span aria-hidden="true" class="index-dash"></span> Open-source decision engine</p>
-      <h1 id="hero-title">Cache-aware<br><span>LLM routing.</span></h1>
-      <p class="hero-intro">Built to work with your gateway.</p>
-      <p class="hero-sub">Choose a model and backend together. Weigh the value of a warm prompt cache before moving the next turn to a different route.</p>
-      <div class="hero-cta"><a class="btn btn-primary" href="#demo">Try the playground <svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></a><a class="btn btn-quiet" href="#quickstart">Quickstart <span aria-hidden="true">→</span></a></div>
-    </div>
-    <figure class="atlas">
-      <figcaption class="atlas-top"><span class="atlas-index mono">FIG. 01</span><span>Route selection</span><span class="atlas-kind mono">SCHEMATIC</span></figcaption>
-      <svg class="atlas-map" viewBox="0 0 540 270" role="img" aria-labelledby="atlas-title atlas-desc">
-<title id="atlas-title">A cache-aware routing decision</title>
-<desc id="atlas-desc">An example gateway request reaches the router. Three candidate paths branch out; one eligible model and backend pair is selected.</desc>
-<defs>
-  <pattern id="atlas-grid" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#8797ba" opacity=".23"/></pattern>
-  <linearGradient id="selected-route" x1="0" y1="1" x2="1" y2="0" gradientUnits="objectBoundingBox"><stop stop-color="#497bff"/><stop offset="1" stop-color="#a6beff"/></linearGradient>
-  <radialGradient id="atlas-halo"><stop stop-color="#234998" stop-opacity=".44"/><stop offset="1" stop-color="#234998" stop-opacity="0"/></radialGradient>
-</defs>
-<rect width="540" height="270" fill="url(#atlas-grid)"/>
-<ellipse cx="235" cy="139" rx="221" ry="135" fill="url(#atlas-halo)"/>
-<g fill="none" stroke="#57647f" stroke-opacity=".38"><path d="M20 24h12m-6-6v12m480-6h12m-6-6v12M20 246h12m-6-6v12m480-6h12m-6-6v12"/></g>
-<g class="map-note"><text x="40" y="60">INPUT</text><text x="179" y="60">ROUTER</text><text x="397" y="60">CANDIDATES</text></g>
-<g fill="none" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M50 144h139" stroke="#697799" stroke-width="2"/>
-  <path d="M224 144h72q14 0 23 15l20 32q8 13 22 13h27" stroke="#49546a" stroke-width="2"/>
-  <path d="M224 144h164" stroke="#49546a" stroke-width="2" stroke-dasharray="3 5"/>
-  <path d="M224 144h46q13 0 23-13l24-32q10-13 24-13h47" stroke="#5487ff" stroke-opacity=".15" stroke-width="13"/>
-  <path d="M224 144h46q13 0 23-13l24-32q10-13 24-13h47" stroke="url(#selected-route)" stroke-width="3.5"/>
-</g>
-<circle cx="48" cy="144" r="8" fill="#171b26" stroke="#9aa8c3" stroke-width="2"/><circle cx="48" cy="144" r="2.4" fill="#cfd8e9"/>
-<rect x="177" y="119" width="50" height="50" rx="15" fill="#111722" stroke="#7294ff" stroke-width="1.5"/>
-<image href="assets/brand/mark.svg" x="183" y="125" width="38" height="38"/>
-<text x="34" y="179" class="map-body">Gateway</text><text x="169" y="195" class="map-body">Score pairs</text>
-<circle cx="393" cy="86" r="9" fill="#12332d" stroke="#2dd4a7" stroke-width="1.5"/><circle cx="393" cy="86" r="3" fill="#65efcc"/>
-<circle cx="393" cy="144" r="5" fill="#171b26" stroke="#77829b"/><circle cx="393" cy="204" r="5" fill="#171b26" stroke="#77829b"/>
-<text x="412" y="91" class="map-body picked">Pair A</text><text x="412" y="149" class="map-body">Pair B</text><text x="412" y="209" class="map-body">Pair C</text>
-<text x="412" y="108" class="map-mini">SELECTED</text>
-</svg>
-      <div class="atlas-bottom"><div><span class="small-key mono">EVALUATE</span><b>Eligible pairs</b></div><div><span class="small-key mono">WEIGH</span><b>Cache affinity</b></div><div><span class="small-key mono">RETURN</span><b>Route + TTL</b></div></div>
-    </figure>
-  </div>
-  <div class="container"><dl class="spec-rail"><div><dt>Runtime</dt><dd>Python <span>/</span> Node.js</dd></div><div><dt>Interface</dt><dd>Library <span>/</span> HTTP sidecar</dd></div><div><dt>License</dt><dd><a href="https://github.com/AnshRoshan/llmrouter/blob/main/LICENSE">Apache 2.0 <svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></a></dd></div></dl></div>
-</section>
-
-<section id="demo" class="section section-band">
-  <div class="container">
-    <p class="section-label mono">01 / Playground</p>
-    <h2 class="sec-title">Inspect a routing decision.</h2>
-    <p class="sec-lede">The real decision engine runs in your browser using example price cards. Change the workload or route twice with the same session ID; compare the selected pair and its reasons. No API key, provider call, or observed bill.</p>
-    <div class="lab-grid">
+ </div>
+ <figcaption id="optic-caption"><span class="op-figure">FIG. 01</span><span class="op-caption">Illustrative route · no provider calls</span><button type="button" class="op-motion" aria-label="Pause routing animation" title="Pause routing animation" aria-pressed="false"><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M5 3.5v9M11 3.5v9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button></figcaption>
+ <span class="op-sr" role="status">Illustration: a white request enters the gateway, the prism fans into candidate wavelengths, the decision stage selects one and a single selected light reaches a model/backend; dotted guides indicate inactive candidates. The colors are symbolic; the router weighs cache reuse, cost, quality and latency. No provider calls.</span>
+</figure>
+</div></div></div><div class="wrap"><div class="benefits"><a class="benefit" href="#reference/policies"><span class="glyph"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.7 8 9.3-5 9.3 5-9.3 5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg></span><div><h3>Keep warm context</h3><p>Account for the cost of moving a conversation away from a warm prompt cache.</p></div><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a><a class="benefit" href="#reference/why"><span class="glyph"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h5q3 0 5-4t6-4M9 12q3 0 5 4t6 4M8 12h12"/><circle cx="3" cy="12" r="1.5"/></svg></span><div><h3>Compare whole routes</h3><p>Score the model and its serving backend together, not as separate decisions.</p></div><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a><a class="benefit" href="#integrations"><span class="glyph"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 13h4l3-8 5 15 3-10 2 3h3"/></svg></span><div><h3>Keep your gateway</h3><p>Let Bifrost, LiteLLM or Agentgateway handle execution. Add a recommendation, not a new proxy.</p></div><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div><section class="plan" id="home/plan"><span id="mission" hidden></span><div><p class="eyeline "><i></i>The project roadmap</p><h2>A router first.</h2><p>An independent core today. Two directions the community can explore next.</p></div><ol><li><a href="#reference/why"><span class="stepno">01</span><div><h3>LLM Router <span class="flag live">Active</span></h3><p>Cache-aware model and backend selection.</p></div><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></li><li><a href="https://github.com/AnshRoshan/llmrouter/issues/81"><span class="stepno">02</span><div><h3>LLM Gateway <span class="flag ">Proposal</span></h3><p>An optional distribution built on existing gateways.</p></div><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></li><li><a href="https://github.com/AnshRoshan/llmrouter/issues/82"><span class="stepno">03</span><div><h3>AI / API Management <span class="flag ">Proposal</span></h3><p>An optional control plane for policy, budgets and audit.</p></div><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></li></ol></section><section class="community" id="community"><span id="home/community" hidden></span><div><p class="eyeline "><i></i>Open development</p><h2>Build it with us.</h2><p>Start with a bounded issue or bring your gateway experience to an adapter.</p></div><div><a href="https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22" class="button quiet">Find a first issue<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a><a class="inline" href="https://github.com/AnshRoshan/llmrouter/blob/main/CONTRIBUTING.md">Contributor guide <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a></div></section></div></div><div class="view wrap inner-view" id="playground" data-view="playground" hidden><span id="demo" hidden></span><header class="pagehead"><div><p class="eyeline "><i></i>01  /  Routing playground</p><h1 tabindex="-1">Route a <em>request.</em></h1><p>Change the request on the left and inspect the engine’s recommendation on the right. Everything runs in your browser; nothing is sent to a provider.</p></div></header><div class="lab-banner"><span><i class="dot"></i> Local engine</span><span>Example fleet</span><span>No key required</span></div><div class="lab-grid">
       <form class="plate lab-controls" id="lab-form" onsubmit="return false">
-        <div class="panel-heading"><span class="small-key mono">INPUT / 01</span><h3>Request</h3></div>
-        <label for="demo-prompt">User message</label>
+        <div class="panelhd"><span class="tag blue">01 / INPUT</span><h2>Request builder</h2><p>Set a workload and a candidate pool.</p></div><label for="demo-prompt">User message</label>
         <textarea id="demo-prompt" rows="3" spellcheck="false">I was charged twice for my subscription this month, how do I get a refund?</textarea>
 
         <label for="demo-workload">Workload class</label>
@@ -134,118 +92,43 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
         </div></details>
 
         <button id="demo-route" class="btn btn-primary route-btn" type="button">Run decision
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10m-4-4 4 4-4 4"/></svg></button>
+          <svg width="13" height="13" viewbox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10m-4-4 4 4-4 4"></path></svg></button>
       </form>
       <div class="plate term demo-out-wrap" aria-live="polite">
-        <div class="result-tag small-key mono">OUTPUT / 02 &nbsp; · &nbsp; MODELED DECISION</div>
-        <div id="demo-out" class="demo-out"><p class="dim">routing&hellip;</p></div>
+        <div class="panelhd"><span class="tag mint">02 / OUTPUT</span><h2>Decision receipt</h2><p>Estimated values from example price cards.</p></div><div id="demo-out" class="demo-out"><p class="dim">routing…</p></div>
       </div>
-    </div>
-  </div>
-</section>
-<section id="quickstart" class="section">
-  <div class="container">
-    <p class="section-label mono">02 / Quickstart</p>
-    <h2 class="sec-title">Make your first decision.</h2>
-    <p class="sec-lede">Start from source: clone the repository, then install Python or build Node.js. Use Python 3.10+ in a virtual environment or Node.js 20+. The local examples below need no provider credentials.</p>
-    <div class="qs-grid">
-      <div class="qs-chips">
-        <div class="install-console"><div class="tabs" role="tablist" aria-label="Package manager"><button class="tab" role="tab" id="tab-pip" aria-controls="panel-pip" aria-selected="true">pip</button><button class="tab" role="tab" id="tab-npm" aria-controls="panel-npm" aria-selected="false" tabindex="-1">npm</button></div>
-<div role="tabpanel" class="install-command" id="panel-pip" aria-labelledby="tab-pip"><code>git clone https://github.com/AnshRoshan/llmrouter.git
-cd llmrouter
-python -m pip install ./llmrouter</code><button class="cc-copy" data-copy="git clone https://github.com/AnshRoshan/llmrouter.git
-cd llmrouter
-python -m pip install ./llmrouter" aria-label="Copy pip install command">copy</button></div>
-<div role="tabpanel" class="install-command" id="panel-npm" aria-labelledby="tab-npm" hidden><code>git clone https://github.com/AnshRoshan/llmrouter.git
-cd llmrouter/npm/llmrouter
-npm ci
-npm run build</code><button class="cc-copy" data-copy="git clone https://github.com/AnshRoshan/llmrouter.git
-cd llmrouter/npm/llmrouter
-npm ci
-npm run build" aria-label="Copy npm install command">copy</button></div></div>
-        <dl class="qs-facts">
-          <div class="qs-fact"><dt>Python</dt><dd class="mono">Python source</dd></div>
-          <div class="qs-fact"><dt>Node.js</dt><dd class="mono">Node.js source</dd></div>
-          <div class="qs-fact"><dt>Dependencies</dt><dd class="mono">0 <span class="dim">/ 0</span></dd></div>
-          <div class="qs-fact"><dt>Tests</dt><dd class="mono">CI &middot; parity fixtures</dd></div>
-          <div class="qs-fact"><dt>License</dt><dd class="mono">Apache-2.0</dd></div>
-        </dl>
-        <p class="qs-note">The library recommends; your gateway enforces access, executes the request and records the result.</p>
-      </div>
-      <div class="qs-code">
-        <div class="seg" role="tablist" aria-label="Example language">
-          <button class="seg-b active" data-code="py" id="code-tab-py" aria-controls="qs-code" role="tab" aria-selected="true">Python</button>
-          <button class="seg-b" data-code="ts" id="code-tab-ts" aria-controls="qs-code" role="tab" aria-selected="false">Node.js</button>
-          <button class="seg-b" data-code="sh" id="code-tab-sh" aria-controls="qs-code" role="tab" aria-selected="false">HTTP sidecar</button>
-        </div>
-        <div class="plate code-plate">
-          <pre class="code mono" id="qs-code" role="tabpanel" tabindex="0" aria-labelledby="code-tab-py">python -m llmrouter explain --prompt "refactor this function" --workload code</pre>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-<section id="integrations" class="section section-band"><div class="container"><p class="section-label mono">03 / Gateway integrations</p><h2 class="sec-title">Keep your gateway.</h2>
-<p class="sec-lede">The gateway defines eligible deployments and owns authentication, retries, execution and billing. LLM Router recommends a route within that boundary.</p>
-<div class="gateway-list">
-<a href="https://github.com/AnshRoshan/llmrouter/tree/main/integrations/bifrost"><span class="gateway-id mono">A / GO</span><h3>Bifrost</h3><p>Pinned plugin tested with a real HTTP host and mock providers. Pre-write hooks do not prove final delivery.</p><span class="gateway-arrow" aria-hidden="true"><svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></span></a>
-<a href="https://github.com/AnshRoshan/llmrouter/tree/main/integrations/litellm"><span class="gateway-id mono">B / SDK</span><h3>LiteLLM</h3><p>Pinned async SDK host. Private, opt-in affinity feedback requires confirmed nonstream delivery; not generic proxy YAML.</p><span class="gateway-arrow" aria-hidden="true"><svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></span></a>
-<a href="https://github.com/AnshRoshan/llmrouter/tree/main/integrations/agentgateway"><span class="gateway-id mono">C / CONFIG</span><h3>Agentgateway</h3><p>Native HTTP callout verified with a pinned gateway binary and a static, isolated eligibility pool.</p><span class="gateway-arrow" aria-hidden="true"><svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></span></a></div>
-<p class="supporting"><a href="https://github.com/AnshRoshan/llmrouter/blob/main/docs/sidecar-wire-contract.md">Read the sidecar wire contract <span aria-hidden="true">→</span></a></p></div></section>
-<section id="why" class="section">
-  <div class="container">
-    <p class="section-label mono">04 / Decision model</p>
-    <h2 class="sec-title">What goes into a route?</h2>
-    <p class="sec-lede">The cost of a request is not decided by the model alone. Workload class and deployment class compose instead of being decided sequentially &mdash; every candidate is scored as a <strong>(model, backend) pair</strong>.</p>
-    <div class="rows">
-      <div class="row reveal">
-        <div class="row-q"><span class="row-n mono">01</span><h3>Which <em>model</em>?</h3></div>
-        <p class="row-dep">workload class, quality floor, budget</p>
-        <p class="row-ans">Scores against an estimated quality floor, declared constraints and budget preferences.</p>
-        <svg class="row-vis" viewBox="0 0 120 44" aria-hidden="true">
-          <line x1="8" y1="30" x2="112" y2="30" class="floor"/>
-          <text x="8" y="42" class="vis-label">quality floor</text>
-          <circle cx="34" cy="14" r="4" class="dot ok"/><circle cx="62" cy="21" r="4" class="dot ok"/>
-          <circle cx="88" cy="37" r="4" class="dot no"/>
-        </svg>
-      </div>
-      <div class="row reveal">
-        <div class="row-q"><span class="row-n mono">02</span><h3>Which <em>backend</em>?</h3></div>
-        <p class="row-dep">self-hosted vs API vs serverless, live health, residency</p>
-        <p class="row-ans">Per-pair scoring with a circuit breaker that recovers through one canary request, and rendezvous hashing that survives membership changes.</p>
-        <svg class="row-vis" viewBox="0 0 120 44" aria-hidden="true">
-          <g class="cells">
-            <rect x="8" y="6" width="22" height="14" rx="4"/><rect x="34" y="6" width="22" height="14" rx="4"/><rect x="60" y="6" width="22" height="14" rx="4"/>
-            <rect x="8" y="24" width="22" height="14" rx="4"/><rect x="34" y="24" width="22" height="14" rx="4" class="win"/><rect x="60" y="24" width="22" height="14" rx="4"/>
-            <rect x="86" y="6" width="22" height="14" rx="4" class="dead"/><rect x="86" y="24" width="22" height="14" rx="4"/>
-          </g>
-          <text x="86" y="42" class="vis-label">pair grid</text>
-        </svg>
-      </div>
-      <div class="row reveal">
-        <div class="row-q"><span class="row-n mono">03</span><h3>Which <em>cache TTL</em>?</h3></div>
-        <p class="row-dep">expected idle gap, generation time, prompt segment</p>
-        <p class="row-ans">Where supported, recommend mixed TTL per breakpoint: a longer tier for stable segments, shorter for conversation history.</p>
-        <svg class="row-vis" viewBox="0 0 120 44" aria-hidden="true">
-          <rect x="8" y="10" width="64" height="12" rx="4" class="seg-1h"/>
-          <rect x="76" y="10" width="36" height="12" rx="4" class="seg-5m"/>
-          <text x="8" y="34" class="vis-label">system+tools <tspan class="lbl-hi">1h</tspan> · history <tspan class="lbl-hi">5m</tspan></text>
-        </svg>
-      </div>
-    </div>
-    <figure class="plate formula-plate reveal">
-      <pre class="formula mono" tabindex="0" aria-label="Scoring formula">score = w_q·quality  −  w_c·cost  −  w_l·latency
-        <span class="accent">− w_s·switch_cost</span>   <span class="cmt"># the cache a migration throws away</span>
-        <span class="ok">+ w_a·affinity</span>      <span class="cmt"># learned hit rate when available</span></pre>
-      <figcaption>Switch cost and cache affinity account for a migration's economics. Affinity starts with a prior and can learn from observed provider counters when available.</figcaption>
-    </figure>
-  </div>
-</section>
-<section id="signal" class="section section-band">
-  <div class="container signal-grid">
+    </div><div class="related"><a href="#reference/why" class="button textbtn">How the decision works<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a><a href="#reference/evidence" class="button textbtn">What the estimates mean<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></div><div class="view wrap inner-view" id="quickstart" data-view="quickstart" hidden><header class="pagehead"><div><p class="eyeline "><i></i>02  /  Developer quickstart</p><h1 tabindex="-1">Your first <em>decision.</em></h1><p>Build from source, then ask the engine for a recommendation. These examples run without provider credentials.</p></div></header><div class="qs-grid"><div class="qsteps"><span class="rule-index">01</span><div><h2>Set up locally</h2><p>Choose a runtime. Clone the repository and build or install the package from that checkout.</p></div></div><div class="qwork"><div role="tablist" aria-label="Runtime" class="switch"><button role="tab" class="switchbtn" aria-selected="true" tabindex="0" data-switch="Runtime" data-panel="pip" aria-controls="qp-pip" id="qt-pip">Python · pip</button><button role="tab" class="switchbtn" aria-selected="false" tabindex="-1" data-switch="Runtime" data-panel="npm" aria-controls="qp-npm" id="qt-npm">Node.js · npm</button></div><div id="qp-pip" role="tabpanel" aria-labelledby="qt-pip" ><article class="codewindow"><header><span class="filedot"></span><strong>shell · Python source</strong><button type="button" class="copy" data-clip="clip-pip" aria-label="Copy shell · Python source"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V4H4v12h4"/></svg><span>Copy</span></button></header><pre tabindex="0"><code id="clip-pip">git<span class="w"> </span>clone<span class="w"> </span>https://github.com/AnshRoshan/llmrouter.git
+<span class="nb">cd</span><span class="w"> </span>llmrouter
+python<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>./llmrouter</code></pre></article></div><div id="qp-npm" role="tabpanel" aria-labelledby="qt-npm" hidden><article class="codewindow"><header><span class="filedot"></span><strong>shell · Node.js source</strong><button type="button" class="copy" data-clip="clip-npm" aria-label="Copy shell · Node.js source"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V4H4v12h4"/></svg><span>Copy</span></button></header><pre tabindex="0"><code id="clip-npm">git<span class="w"> </span>clone<span class="w"> </span>https://github.com/AnshRoshan/llmrouter.git
+<span class="nb">cd</span><span class="w"> </span>llmrouter/npm/llmrouter
+npm<span class="w"> </span>ci
+npm<span class="w"> </span>run<span class="w"> </span>build</code></pre></article></div></div><div class="qsteps"><span class="rule-index">02</span><div><h2>Ask for a route</h2><p>Use the library directly or call the local HTTP sidecar. The result is a model and backend recommendation, not generated text.</p></div></div><div class="qwork"><div role="tablist" aria-label="Example" class="switch"><button role="tab" class="switchbtn" aria-selected="true" tabindex="0" data-switch="Example" data-panel="py" aria-controls="qp-py" id="qt-py">Python</button><button role="tab" class="switchbtn" aria-selected="false" tabindex="-1" data-switch="Example" data-panel="ts" aria-controls="qp-ts" id="qt-ts">Node.js</button><button role="tab" class="switchbtn" aria-selected="false" tabindex="-1" data-switch="Example" data-panel="sh" aria-controls="qp-sh" id="qt-sh">HTTP sidecar</button></div><div id="qp-py" role="tabpanel" aria-labelledby="qt-py" ><article class="codewindow"><header><span class="filedot"></span><strong>decide.py</strong><button type="button" class="copy" data-clip="clip-py" aria-label="Copy decide.py"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V4H4v12h4"/></svg><span>Copy</span></button></header><pre tabindex="0"><code id="clip-py"><span class="kn">from</span><span class="w"> </span><span class="nn">llmrouter</span><span class="w"> </span><span class="kn">import</span> <span class="n">BackendSpec</span><span class="p">,</span> <span class="n">Message</span><span class="p">,</span> <span class="n">Router</span><span class="p">,</span> <span class="n">RoutingRequest</span>
+
+<span class="c1"># Example fleet; decide() does not contact a provider.</span>
+<span class="n">router</span> <span class="o">=</span> <span class="n">Router</span><span class="o">.</span><span class="n">with_defaults</span><span class="p">(</span><span class="n">extra_backends</span><span class="o">=</span><span class="p">[</span>
+    <span class="n">BackendSpec</span><span class="p">(</span><span class="s2">"example"</span><span class="p">,</span> <span class="n">models</span><span class="o">=</span><span class="p">(</span><span class="s2">"gpt-mini-class"</span><span class="p">,)),</span>
+<span class="p">])</span>
+<span class="n">request</span> <span class="o">=</span> <span class="n">RoutingRequest</span><span class="p">(</span><span class="n">messages</span><span class="o">=</span><span class="p">(</span><span class="n">Message</span><span class="p">(</span><span class="s2">"user"</span><span class="p">,</span> <span class="s2">"Hello"</span><span class="p">),))</span>
+<span class="n">decision</span> <span class="o">=</span> <span class="n">router</span><span class="o">.</span><span class="n">decide</span><span class="p">(</span><span class="n">request</span><span class="p">)</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">decision</span><span class="o">.</span><span class="n">model_id</span><span class="p">,</span> <span class="n">decision</span><span class="o">.</span><span class="n">backend_id</span><span class="p">)</span></code></pre></article></div><div id="qp-ts" role="tabpanel" aria-labelledby="qt-ts" hidden><article class="codewindow"><header><span class="filedot"></span><strong>decide.mjs</strong><button type="button" class="copy" data-clip="clip-ts" aria-label="Copy decide.mjs"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V4H4v12h4"/></svg><span>Copy</span></button></header><pre tabindex="0"><code id="clip-ts"><span class="c1">// In npm/llmrouter after npm run build.</span>
+<span class="k">import</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="nx">Message</span><span class="p">,</span><span class="w"> </span><span class="nx">RoutingRequest</span><span class="p">,</span><span class="w"> </span><span class="nx">WorkloadClass</span><span class="p">,</span><span class="w"> </span><span class="nx">buildEngine</span><span class="p">,</span>
+<span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s2">"./dist/index.js"</span><span class="p">;</span>
+
+<span class="kd">const</span><span class="w"> </span><span class="nx">engine</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">buildEngine</span><span class="p">();</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">request</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">RoutingRequest</span><span class="p">(</span>
+<span class="w">  </span><span class="p">[</span><span class="ow">new</span><span class="w"> </span><span class="nx">Message</span><span class="p">(</span><span class="s2">"user"</span><span class="p">,</span><span class="w"> </span><span class="s2">"Hello"</span><span class="p">)],</span><span class="w"> </span><span class="nx">WorkloadClass</span><span class="p">.</span><span class="nx">Chat</span><span class="p">,</span>
+<span class="p">);</span>
+<span class="kd">const</span><span class="w"> </span><span class="nx">decision</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">engine</span><span class="p">.</span><span class="nx">decide</span><span class="p">(</span><span class="nx">request</span><span class="p">);</span>
+<span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="nx">decision</span><span class="p">.</span><span class="nx">modelId</span><span class="p">,</span><span class="w"> </span><span class="nx">decision</span><span class="p">.</span><span class="nx">backendId</span><span class="p">);</span></code></pre></article></div><div id="qp-sh" role="tabpanel" aria-labelledby="qt-sh" hidden><article class="codewindow"><header><span class="filedot"></span><strong>sidecar.sh</strong><button type="button" class="copy" data-clip="clip-sh" aria-label="Copy sidecar.sh"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V4H4v12h4"/></svg><span>Copy</span></button></header><pre tabindex="0"><code id="clip-sh"><span class="c1"># Terminal 1: run one local source-built sidecar</span>
+python<span class="w"> </span>-m<span class="w"> </span>llmrouter<span class="w"> </span>serve<span class="w"> </span>--port<span class="w"> </span><span class="m">8787</span>
+
+<span class="c1"># Terminal 2: ask for a recommendation, not execution</span>
+curl<span class="w"> </span>-s<span class="w"> </span>http://127.0.0.1:8787/decide<span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-H<span class="w"> </span><span class="s1">'content-type: application/json'</span><span class="w"> </span><span class="se">\</span>
+<span class="w">  </span>-d<span class="w"> </span><span class="s1">'{"messages":[{"role":"user","content":"Hello"}],"workload":"chat"}'</span></code></pre></article></div></div></div><div class="related"><a href="#integrations" class="button textbtn">Connect a gateway<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a><a href="#reference/cli" class="button textbtn">CLI reference<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></div><div class="view wrap inner-view" id="integrations" data-view="integrations" hidden><header class="pagehead"><div><p class="eyeline "><i></i>03  /  Gateway integrations</p><h1 tabindex="-1">Keep your <em>gateway.</em></h1><p>Let your gateway decide what is allowed. Ask the router to compare only those choices, then let the gateway execute the selected deployment.</p></div></header><div class="wire"><span><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 7 3v6q0 6-7 9-7-3-7-9V6z"/><path d="m9 12 2 2 4-5"/></svg><b>Gateway</b><small>Defines eligible pairs</small></span><i aria-hidden="true">→</i><span class="focus"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h5q3 0 5-4t6-4M9 12q3 0 5 4t6 4M8 12h12"/><circle cx="3" cy="12" r="1.5"/></svg><b>LLM Router</b><small>Recommends one pair</small></span><i aria-hidden="true">→</i><span><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 13h4l3-8 5 15 3-10 2 3h3"/></svg><b>Gateway</b><small>Executes &amp; observes</small></span></div><div class="gate-cards"><article class="gw bifrost"><div class="gwtop"><span>01 / GO PLUGIN</span><svg width="44" height="44" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 32c9 0 8-20 18-20h14M4 40c14 0 12-20 23-20h9M4 24c5 0 5-20 15-20h17"/></svg></div><h2>Bifrost</h2><p>An ABI-matched plugin in the Bifrost HTTP host.</p><a href="https://github.com/AnshRoshan/llmrouter/tree/main/integrations/bifrost">Adapter source <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a></article><article class="gw litellm"><div class="gwtop"><span>02 / ASYNC SDK</span><svg width="44" height="44" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="m24 2-15 23h13l-6 17 21-28H23l5-12"/></svg></div><h2>LiteLLM</h2><p>A decision step inside the pinned asynchronous SDK host.</p><a href="https://github.com/AnshRoshan/llmrouter/tree/main/integrations/litellm">Adapter source <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a></article><article class="gw agentgateway"><div class="gwtop"><span>03 / NATIVE CALLOUT</span><svg width="44" height="44" viewBox="0 0 44 44" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M12 8 3 22l9 14m19-28 9 14-9 14M26 7 17 37"/></svg></div><h2>Agentgateway</h2><p>A native HTTP callout in the pinned gateway binary.</p><a href="https://github.com/AnshRoshan/llmrouter/tree/main/integrations/agentgateway">Adapter source <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a></article></div><div class="matrix-head"><p class="eyeline "><i></i>Compatibility matrix</p><h2>What was actually tested?</h2></div><div class="tablewrap"><table><thead><tr><th>Adapter</th><th>Verified scope</th><th>Boundary</th></tr></thead><tbody><tr><th>Bifrost</th><td>Exact authorized pairs, streaming and gateway-managed fallback with loopback providers.</td><td>A pre-write hook is not proof of final delivery.</td></tr><tr><th>LiteLLM</th><td>Eligible logical deployments, HTTP/SSE tests and opt-in, nonstream delivery receipts from a trusted host.</td><td>Not generic Proxy YAML. A receipt identifies a logical deployment, not a physical endpoint.</td></tr><tr><th>Agentgateway</th><td>Authenticated sidecar calls with a static, isolated eligibility pool and local providers.</td><td>Not dynamic, multi-tenant eligibility. The static pool must be isolated.</td></tr></tbody></table></div><div class="note"><strong>Other gateways</strong> Envoy/Agent Router and Kong/Apache APISIX are design proposals, not shipped adapters. <a href="https://github.com/AnshRoshan/llmrouter/blob/main/docs/sidecar-wire-contract.md">Read the wire contract <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a></div></div><div class="view wrap inner-view" id="reference" data-view="reference" hidden><header class="pagehead"><div><p class="eyeline "><i></i>04  /  Technical reference</p><h1 tabindex="-1">Inside the <em>router.</em></h1><p>Choose a chapter or search the handbook. The implementation details live here, away from the project overview.</p></div></header><div class="docsgrid"><aside class="docside"><label for="docsearch">Find a chapter</label><input id="docsearch" type="search" placeholder="Search the handbook…" autocomplete="off"><nav aria-label="Reference chapters"><a href="#reference/why" data-ch="why"><span>01</span>Decision model</a><a href="#reference/signal" data-ch="signal"><span>02</span>Signal path</a><a href="#reference/concepts" data-ch="concepts"><span>03</span>Core concepts</a><a href="#reference/policies" data-ch="policies"><span>04</span>Cache & migration</a><a href="#reference/cli" data-ch="cli"><span>05</span>Command-line tools</a><a href="#reference/packages" data-ch="packages"><span>06</span>Runtime capabilities</a><a href="#reference/evidence" data-ch="evidence"><span>07</span>Evaluation & evidence</a></nav><small id="searchstatus" role="status"></small></aside><div class="doccontent"><article class="chapter" data-content="why" id="reference/why" hidden><span id="why" hidden></span><p class="eyeline "><i></i>Handbook  /  01</p><h2 tabindex="-1">Decision model</h2><p>Model and deployment are scored as a pair. The engine weighs four questions before returning a recommendation.</p><div class="decision-list"><div><b>01</b><div><h3>Which model?</h3><span>workload class, quality floor, budget</span><p>Scores against an estimated quality floor, declared constraints and budget preferences.</p></div></div><div><b>02</b><div><h3>Which backend?</h3><span>self-hosted vs API vs serverless, live health, residency</span><p>Per-pair scoring with a circuit breaker that recovers through one canary request, and rendezvous hashing that survives membership changes.</p></div></div><div><b>03</b><div><h3>Which cache TTL?</h3><span>expected idle gap, generation time, prompt segment</span><p>Where supported, recommend mixed TTL per breakpoint: a longer tier for stable segments, shorter for conversation history.</p></div></div></div><div class="nextdoc"><a href="#reference/signal" class="button textbtn">Next: Signal path<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article><article class="chapter" data-content="signal" id="reference/signal" hidden><span id="signal" hidden></span><p class="eyeline "><i></i>Handbook  /  02</p><h2 tabindex="-1">Signal path</h2>
     <div class="signal-rail">
       <div class="signal-sticky">
-        <p class="section-label mono">05 / Signal path</p><h2 class="sec-title">Follow the signal.</h2>
         <p class="sec-lede">Scoring uses local state; a configured classifier may call a model. Drive your own gateway or client from <code>decide()</code>, or use Python's <code>acomplete()</code> for execution.</p>
         <div class="stage-pills" role="tablist" aria-label="Decision stages">
           <button role="tab" aria-selected="true" id="stage-tab-0" aria-controls="stage-plate" aria-label="Stage 1: Classify" data-stage="0" class="pill-dot active"><span></span></button>
@@ -254,8 +137,7 @@ npm run build" aria-label="Copy npm install command">copy</button></div></div>
           <button role="tab" aria-selected="false" id="stage-tab-3" aria-controls="stage-plate" aria-label="Stage 4: Observe" data-stage="3" class="pill-dot"><span></span></button>
         </div>
       </div>
-    </div>
-    <div class="signal-stage">
+    </div><div class="signal-stage">
       <article class="plate stage-plate" role="tabpanel" aria-labelledby="stage-tab-0" id="stage-plate">
         <span class="stage-count mono" id="stage-count">01 / 04</span>
         <h3 id="stage-title">Classify</h3>
@@ -263,154 +145,116 @@ npm run build" aria-label="Copy npm install command">copy</button></div></div>
         <ul class="chips" id="stage-facts"></ul>
       </article>
       <div class="stage-nav">
-        <button class="btn btn-quiet" id="stage-prev" aria-label="Previous stage"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3m4-4L3 8l4 4"/></svg> Previous</button>
-        <button class="btn btn-quiet" id="stage-next" aria-label="Next stage">Next <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10m-4-4 4 4-4 4"/></svg></button>
+        <button class="btn btn-quiet" id="stage-prev" aria-label="Previous stage"><svg width="13" height="13" viewbox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8H3m4-4L3 8l4 4"></path></svg> Previous</button>
+        <button class="btn btn-quiet" id="stage-next" aria-label="Next stage">Next <svg width="13" height="13" viewbox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10m-4-4 4 4-4 4"></path></svg></button>
       </div>
-    </div>
-  </div>
-</section>
-<section class="section" id="reference"><div class="container"><p class="section-label mono">06 / Reference</p><h2 class="sec-title">Under the hood.</h2><p class="sec-lede">Dig into the implementation, its guardrails, and the differences between runtimes.</p><div class="ref-list"><details class="ref-item" id="concepts"><summary><span>Routing concepts</span><span class="ref-icon" aria-hidden="true">+</span></summary><div class="ref-content">
+    </div><div class="nextdoc"><a href="#reference/concepts" class="button textbtn">Next: Core concepts<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article><article class="chapter" data-content="concepts" id="reference/concepts" hidden><span id="concepts" hidden></span><p class="eyeline "><i></i>Handbook  /  03</p><h2 tabindex="-1">Core concepts</h2>
 
-    <p class="sec-lede">Shared routing behavior is covered by Python and Node tests. Python also implements execution and delegation.</p>
-
-    <article class="plate bento-hero">
-      <div class="bento-hero-copy">
-        <span class="kicker mono">delegation.py</span>
-        <h3>Delegate instead of switching</h3>
-        <p>Mid-session model switching destroys the cache. Delegation does not: a frontier lead and a cheaper sidekick run with two separate contexts and two separate warm caches, exchanging only a <em>brief</em>. Routing is by task <strong>phase</strong> &mdash; observable from the tool-call history &mdash; not by difficulty, which is not. Planning is lead-only: exploration that shapes the plan stays with the lead.</p>
+    <p class="sec-lede">Shared routing behavior is covered by Python and Node tests. Python also implements execution and delegation.</p><details class="docitem">
+      <summary>Delegate instead of switching</summary><div class="bento-hero-copy">
+        <p>Mid-session model switching destroys the cache. Delegation does not: a frontier lead and a cheaper sidekick run with two separate contexts and two separate warm caches, exchanging only a <em>brief</em>. Routing is by task <strong>phase</strong> — observable from the tool-call history — not by difficulty, which is not. Planning is lead-only: exploration that shapes the plan stays with the lead.</p>
       </div>
-      <div class="bento-hero-art" aria-hidden="true">
-        <div class="cache-col"><span class="mono">lead · frontier</span>
-          <i class="warm"></i><i class="warm"></i><i class="warm"></i><i class="warm"></i><i></i></div>
-        <div class="cache-col"><span class="mono">sidekick · cheap</span>
-          <i class="warm"></i><i class="warm"></i><i class="warm"></i><i></i><i></i></div>
-        <p class="art-note mono">two prefixes, both hot</p>
-      </div>
-    </article>
+      </details><div class="bento">
+      <details class="docitem"><summary>Pairs, not models</summary><p>Quality, cost, latency, switch cost and measured affinity are scored per (model, backend) pair, so the workload axis and the deployment axis compose instead of being decided sequentially.</p></details>
+      <details class="docitem"><summary>TTL per breakpoint</summary><p>For providers with mixed tiers, stable prefixes can use a longer TTL and append-only history a shorter one. The decision uses <code>expected_gap + generation_time</code>.</p></details>
+      <details class="docitem"><summary>Stickiness with an amortization test</summary><p>A one-way migration must pay back its cold write within the remaining requests, counting the migration request (R*). If it cannot, the session stays put and a <strong>stranded</strong> counter increments where you can see it. A no-oscillation rule constrains repeat cost-driven migrations; forced failover is distinct.</p></details>
+      <details class="docitem"><summary>Rule F: cold on drift</summary><p>Tool schemas, image usage and thinking settings sit inside the provider's cache key. If they drift mid-session, every candidate scores cold for that turn and the decision says so.</p></details>
+      <details class="docitem"><summary>Hard constraints, honest failure</summary><p>Pre-call context-window validation. Declared residency constraints fail closed. If every viable candidate exceeds a soft cost cap, the router reports the cheapest violator. The eval suite can gate decision latency.</p></details>
+      <details class="docitem"><summary>Quality you can train</summary><p><code>python -m llmrouter train</code> fits one logistic head per model from your feedback JSONL and ships a frozen 17-weight checkpoint. Blend: <code>prior + λ·(b + w·x)</code>, <code>λ = n/(n+k)</code> — no data, old behavior.</p></details>
+      <details class="docitem"><summary>Streaming that respects the first token</summary><p><code>astream()</code> fails over while nothing has reached the caller and finishes with real usage counters. After the first token it raises rather than duplicating text you already rendered.</p></details>
+      <details class="docitem"><summary>State that outlives the process</summary><p>Session pins, hit-rate EWMAs, circuit health and pair economics fit one atomic JSON snapshot with timestamps rebased on restore. Canonical-v2 identity is opt-in and does not support a full cross-runtime snapshot handoff.</p></details>
+      <details class="docitem"><summary>A decision sidecar for gateways</summary><p>Running LiteLLM, Bifrost or your own proxy? <code>python -m llmrouter serve</code> answers <code>POST /decide</code> (single or <code>{"requests": [...]}</code> batch) with its routing recommendation and reports fleet size on <code>/healthz</code>. The gateway owns execution, credentials, rate limits, retries, and billing.</p></details>
+      <details class="docitem"><summary>The laptop is a backend</summary><p><code>Router.with_ollama()</code> prices GPUs in honest dollars: <code>$/MTok = rent / (tps × 3600) × 10⁼</code>. Local and cloud candidates can be scored together, with timeout and failover support in the Python execution layer.</p></details>
+      <details class="docitem"><summary>Turn-1 inference you can afford</summary><p>When rules and fingerprints abstain, a small “System 1” model answers once: adapters for Laya, Codiv-hosted Verdict, GLiClass, or any callable, chained in your order. Failure is always a clean abstention.</p></details>
+    </div><div class="nextdoc"><a href="#reference/policies" class="button textbtn">Next: Cache & migration<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article><article class="chapter" data-content="policies" id="reference/policies" hidden><span id="policies" hidden></span><p class="eyeline "><i></i>Handbook  /  04</p><h2 tabindex="-1">Cache & migration</h2>
 
-    <div class="bento">
-      <article class="plate bento-tile"><span class="kicker mono">policy.py</span><h3>Pairs, not models</h3><p>Quality, cost, latency, switch cost and measured affinity are scored per (model, backend) pair, so the workload axis and the deployment axis compose instead of being decided sequentially.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">economics.py</span><h3>TTL per breakpoint</h3><p>For providers with mixed tiers, stable prefixes can use a longer TTL and append-only history a shorter one. The decision uses <code>expected_gap + generation_time</code>.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">economics.py</span><h3>Stickiness with an amortization test</h3><p>A one-way migration must pay back its cold write within the remaining requests, counting the migration request (R&#42;). If it cannot, the session stays put and a <strong>stranded</strong> counter increments where you can see it. A no-oscillation rule constrains repeat cost-driven migrations; forced failover is distinct.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">types.py</span><h3>Rule F: cold on drift</h3><p>Tool schemas, image usage and thinking settings sit inside the provider's cache key. If they drift mid-session, every candidate scores cold for that turn and the decision says so.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">policy.py</span><h3>Hard constraints, honest failure</h3><p>Pre-call context-window validation. Declared residency constraints fail closed. If every viable candidate exceeds a soft cost cap, the router reports the cheapest violator. The eval suite can gate decision latency.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">learning.py</span><h3>Quality you can train</h3><p><code>llmrouter train</code> fits one logistic head per model from your feedback JSONL and ships a frozen 17-weight checkpoint. Blend: <code>prior + λ·(b + w·x)</code>, <code>λ = n/(n+k)</code> &mdash; no data, old behavior.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">router.py</span><h3>Streaming that respects the first token</h3><p><code>astream()</code> fails over while nothing has reached the caller and finishes with real usage counters. After the first token it raises rather than duplicating text you already rendered.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">store.py</span><h3>State that outlives the process</h3><p>Session pins, hit-rate EWMAs, circuit health and pair economics fit one atomic JSON snapshot with every timestamp rebased on restore. Covered fixtures exercise the shared snapshot format.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">serve.py</span><h3>A decision sidecar for gateways</h3><p>Running LiteLLM, Bifrost or your own proxy? <code>llmrouter serve</code> answers <code>POST /decide</code> (single or <code>{"requests": [...]}</code> batch) with its routing recommendation and reports fleet size on <code>/healthz</code>. The gateway owns execution, credentials, rate limits, retries, and billing.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">local.py</span><h3>The laptop is a backend</h3><p><code>Router.with_ollama()</code> prices GPUs in honest dollars: <code>$/MTok = rent / (tps × 3600) × 10&#8316;</code>. Local and cloud candidates can be scored together, with timeout and failover support in the Python execution layer.</p></article>
-      <article class="plate bento-tile"><span class="kicker mono">classifiers.py</span><h3>Turn-1 inference you can afford</h3><p>When rules and fingerprints abstain, a small &ldquo;System&nbsp;1&rdquo; model answers once: adapters for Laya, Codiv-hosted Verdict, GLiClass, or any callable, chained in your order. Failure is always a clean abstention.</p></article>
-    </div>
-  </div></details><details class="ref-item" id="policies"><summary><span>Cache and migration policies</span><span class="ref-icon" aria-hidden="true">+</span></summary><div class="ref-content">
-
-    <p class="sec-lede">Six named, testable routing policies and the arithmetic behind them.</p>
-    <div class="policy-grid">
-      <article class="plate policy-card">
-        <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 6 3 3H7l3-3-1-6Z"/><path d="M12 13v7"/></svg></span><span class="pc-n mono">01</span></div>
-        <h3>Cache-first stickiness</h3>
-        <p>Stay on an eligible pair unless modeled prefix migration pays back within the remaining requests. Cold writes use recommended TTL tiers and each backend’s price factor; following turns assume warm reads.</p>
-        <code class="pc-mono">R&#42; = (c'w' &minus; cr) / (cr &minus; c'r')</code>
-        <span class="pc-v">4.75 follow-ups <em>6 total, 5m, sonnet&rarr;haiku</em></span>
-      </article>
-      <article class="plate policy-card">
-        <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="5" rx="2.5"/><rect x="3" y="14" width="10" height="5" rx="2.5"/></svg></span><span class="pc-n mono">02</span></div>
-        <h3>Mixed TTL policy</h3>
-        <p>Where supported, system and tools can use a longer tier; history a shorter one.</p>
+    <p class="sec-lede">Six named, testable routing policies and the arithmetic behind them.</p><div class="policy-grid">
+      <details class="docitem">
+        <summary>Cache-first stickiness</summary><p>Stay on an eligible pair unless modeled prefix migration pays back within the remaining requests. Cold writes use recommended TTL tiers and each backend’s price factor; following turns assume warm reads.</p>
+        <code class="pc-mono">R* = (c'w' − cr) / (cr − c'r')</code>
+        <span class="pc-v">4.75 follow-ups <em>6 total, 5m, sonnet→haiku</em></span>
+      </details>
+      <details class="docitem">
+        <summary>Mixed TTL policy</summary><p>Where supported, system and tools can use a longer tier; history a shorter one.</p>
         <code class="pc-mono">gap + generation_time &gt; 300s</code>
         <span class="pc-v">1h / 5m <em>per breakpoint</em></span>
-      </article>
-      <article class="plate policy-card">
-        <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l2-6 4 12 2-6h5"/></svg></span><span class="pc-n mono">03</span></div>
-        <h3>Canary recovery</h3>
-        <p>A tripped circuit recovers through a single live probe, never by polling.</p>
-        <code class="pc-mono">closed &rarr; open &rarr; half-open</code>
+      </details>
+      <details class="docitem">
+        <summary>Canary recovery</summary><p>A tripped circuit recovers through a single live probe, never by polling.</p>
+        <code class="pc-mono">closed → open → half-open</code>
         <span class="pc-v">1 probe <em>to close</em></span>
-      </article>
-      <article class="plate policy-card">
-        <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 18a8 8 0 1 1 16 0"/><path d="M12 18l4-5"/></svg></span><span class="pc-n mono">04</span></div>
-        <h3>Budget pacing</h3>
-        <p>Estimate spend against a caller-specified budget; enforce hard limits at the gateway.</p>
-        <code class="pc-mono">argmin cost  s.t.  quality &ge; floor</code>
+      </details>
+      <details class="docitem">
+        <summary>Budget pacing</summary><p>Estimate spend against a caller-specified budget; enforce hard limits at the gateway.</p>
+        <code class="pc-mono">argmin cost  s.t.  quality ≥ floor</code>
         <span class="pc-v">soft cap <em>reported if exceeded</em></span>
-      </article>
-      <article class="plate policy-card">
-        <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6l7-3Z"/></svg></span><span class="pc-n mono">05</span></div>
-        <h3>Residency, fail closed</h3>
-        <p>If no candidate matches the declared residency tags, the router refuses to recommend one.</p>
-        <code class="pc-mono">region &isin; allowed set</code>
+      </details>
+      <details class="docitem">
+        <summary>Residency, fail closed</summary><p>If no candidate matches the declared residency tags, the router refuses to recommend one.</p>
+        <code class="pc-mono">region ∈ allowed set</code>
         <span class="pc-v">no route <em>when unmatched</em></span>
-      </article>
-      <article class="plate policy-card">
-        <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="5" cy="6" r="2"/><circle cx="19" cy="6" r="2"/><circle cx="12" cy="18" r="2"/><path d="M6.5 7.5 11 16m6.5-8.5L13 16"/></svg></span><span class="pc-n mono">06</span></div>
-        <h3>Rendezvous affinity</h3>
-        <p>Stable hashing keeps a session on the same pair across replicas and membership changes.</p>
-        <code class="pc-mono">argmax hash(key &middot; backend)</code>
+      </details>
+      <details class="docitem">
+        <summary>Rendezvous affinity</summary><p>Stable hashing keeps a session on the same pair across replicas and membership changes.</p>
+        <code class="pc-mono">argmax hash(key · backend)</code>
         <span class="pc-v">HRW <em>not a hash ring</em></span>
-      </article>
-    </div>
-  </div></details><details class="ref-item" id="cli"><summary><span>Command-line tools</span><span class="ref-icon" aria-hidden="true">+</span></summary><div class="ref-content">
+      </details>
+    </div><details class="docitem"><summary>E*: when is a longer TTL worth it?</summary><p>Compare the premium for a longer cache write with the expected number of short-tier expiries. In the research example, E* ≈ 0.652 expiries; this is a break-even under that price card, not a universal provider threshold. Generation time also consumes the cache window.</p><a class="inline" href="https://github.com/AnshRoshan/llmrouter/blob/main/research/09-ttl-tier-policy.md">Read the assumptions <svg viewbox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"></path></svg></a></details><div class="nextdoc"><a href="#reference/cli" class="button textbtn">Next: Command-line tools<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article><article class="chapter" data-content="cli" id="reference/cli" hidden><span id="cli" hidden></span><p class="eyeline "><i></i>Handbook  /  05</p><h2 tabindex="-1">Command-line tools</h2>
 
-    <p class="sec-lede">Inspect, gate, tune and serve decisions in either runtime. Train quality checkpoints in Python, then load them in either engine.</p>
-    <div class="cli-flow">
-      <article class="plate cli-card">
-        <div class="cc-head"><span class="cc-ix mono">01</span><h3 class="mono">explain</h3><span class="cc-role">inspect</span></div>
-        <p>Route one prompt and print the full auditable decision: candidates, scores, TTL choices, and why the workload class was picked.</p>
-        <div class="cc-cmd"><span class="dollar">$</span><code>llmrouter explain --prompt "hi" --workload chat</code><button class="cc-copy" data-copy='llmrouter explain --prompt "hi" --workload chat' aria-label="Copy explain command">copy</button></div>
+    <p class="sec-lede">These commands use the Python source package. For the built Node.js source, use node dist/cli.js with explain, eval, calibrate, and serve. Train quality checkpoints in Python, then load them in either engine.</p><div class="cli-flow">
+      <details class="docitem">
+        <summary>explain</summary><p>Route one prompt and print the full auditable decision: candidates, scores, TTL choices, and why the workload class was picked.</p>
+        <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter explain --prompt "hi" --workload chat</code><button class="cc-copy" data-copy='python -m llmrouter explain --prompt "hi" --workload chat' aria-label="Copy explain command">copy</button></div>
 
-      </article>
-      <article class="plate cli-card">
-        <div class="cc-head"><span class="cc-ix mono">02</span><h3 class="mono">eval <span class="ok">--ci</span></h3><span class="cc-role">gate</span></div>
-        <p>Run a JSONL case file and gate it: exit 1 when estimated quality drops below the floor, cases become unroutable, expected models disagree, or decision p50 passes 10&nbsp;ms. See the CI fixture gate.</p>
-        <div class="cc-cmd"><span class="dollar">$</span><code>llmrouter eval --data cases.jsonl --ci --quality-floor 0.75</code><button class="cc-copy" data-copy="llmrouter eval --data cases.jsonl --ci --quality-floor 0.75" aria-label="Copy eval command">copy</button></div>
+      </details>
+      <details class="docitem">
+        <summary>eval --ci</summary><p>Run a JSONL case file and gate it: exit 1 when estimated quality drops below the floor, cases become unroutable, expected models disagree, or decision p50 passes 10 ms. See the CI fixture gate.</p>
+        <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter eval --data cases.jsonl --ci --quality-floor 0.75</code><button class="cc-copy" data-copy="python -m llmrouter eval --data cases.jsonl --ci --quality-floor 0.75" aria-label="Copy eval command">copy</button></div>
 
-      </article>
-      <article class="plate cli-card">
-        <div class="cc-head"><span class="cc-ix mono">03</span><h3 class="mono">calibrate</h3><span class="cc-role">tune</span></div>
-        <p>Sweep the quality floor and report the value that hits your target strong-model share. The RouteLLM calibration pattern, generalized past two models.</p>
-        <div class="cc-cmd"><span class="dollar">$</span><code>llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5</code><button class="cc-copy" data-copy="llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5" aria-label="Copy calibrate command">copy</button></div>
+      </details>
+      <details class="docitem">
+        <summary>calibrate</summary><p>Sweep the quality floor and report the value that hits your target strong-model share. The RouteLLM calibration pattern, generalized past two models.</p>
+        <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5</code><button class="cc-copy" data-copy="python -m llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5" aria-label="Copy calibrate command">copy</button></div>
 
-      </article>
-      <article class="plate cli-card">
-        <div class="cc-head"><span class="cc-ix mono">04</span><h3 class="mono">train</h3><span class="cc-role">learn</span></div>
-        <p>Fit logistic quality heads from feedback JSONL (pointwise or pairwise) in Python and write a checkpoint both engines can load.</p>
+      </details>
+      <details class="docitem">
+        <summary>train</summary><p>Fit logistic quality heads from feedback JSONL (pointwise or pairwise) in Python and write a checkpoint both engines can load.</p>
         <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter train --data feedback.jsonl --out quality.json</code><button class="cc-copy" data-copy="python -m llmrouter train --data feedback.jsonl --out quality.json" aria-label="Copy train command">copy</button></div>
 
-      </article>
-      <article class="plate cli-card">
-        <div class="cc-head"><span class="cc-ix mono">05</span><h3 class="mono">serve</h3><span class="cc-role">expose</span></div>
-        <p>The decision as an HTTP sidecar for LiteLLM, Bifrost or your own proxy; shared decision wire format, not request execution.</p>
+      </details>
+      <details class="docitem">
+        <summary>serve</summary><p>The decision as an HTTP sidecar for LiteLLM, Bifrost or your own proxy; shared decision wire format, not request execution.</p>
         <div class="cc-cmd"><span class="dollar">$</span><code>python -m llmrouter serve --port 8787</code><button class="cc-copy" data-copy="python -m llmrouter serve --port 8787" aria-label="Copy serve command">copy</button></div>
 
-      </article>
-    </div>
+      </details>
+    </div><div class="nextdoc"><a href="#reference/packages" class="button textbtn">Next: Runtime capabilities<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article><article class="chapter" data-content="packages" id="reference/packages" hidden><span id="packages" hidden></span><p class="eyeline "><i></i>Handbook  /  06</p><h2 tabindex="-1">Runtime capabilities</h2>
 
-  </div></details><details class="ref-item" id="packages"><summary><span>Python and Node.js capabilities</span><span class="ref-icon" aria-hidden="true">+</span></summary><div class="ref-content">
-
-    <p class="sec-lede">Paired suites and a cross-runtime parity harness check covered decisions, checkpoints and state fixtures, not universal behavior or real-provider performance.</p>
-    <div class="plate table-wrap" role="region" aria-label="Runtime comparison" tabindex="0">
+    <p class="sec-lede">Paired suites and a cross-runtime parity harness check covered decisions, checkpoints and state fixtures, not universal behavior or real-provider performance.</p><div class="plate table-wrap" role="region" aria-label="Runtime comparison" tabindex="0">
       <table>
-        <thead><tr><th scope="col">Capability</th><th scope="col">Python &middot; source</th><th scope="col">Node.js &middot; source</th></tr></thead>
+        <thead><tr><th scope="col">Capability</th><th scope="col">Python · source</th><th scope="col">Node.js · source</th></tr></thead>
         <tbody>
           <tr><td>Install</td><td><code>python -m pip install ./llmrouter</code></td><td><code>cd npm/llmrouter &amp;&amp; npm ci &amp;&amp; npm run build</code></td></tr>
           <tr><td>Decision engine (scoring, TTL, stickiness, Rule F, budget)</td><td>yes</td><td>yes</td></tr>
           <tr><td>CLI (explain / eval / calibrate / serve / version)</td><td><code>python -m llmrouter</code></td><td><code>node dist/cli.js</code></td></tr>
           <tr><td>Learned quality heads (train offline, infer in both)</td><td>train + infer</td><td>infer (same checkpoint)</td></tr>
-          <tr><td>Durable state (<code>llmrouter-state-v1</code> snapshots)</td><td>yes</td><td>yes (same format)</td></tr>
+          <tr><td>Durable state (<code>llmrouter-state-v1</code> snapshots)</td><td>yes</td><td>yes (shared format; canonical-v2 cross-runtime handoff unsupported)</td></tr>
           <tr><td>HTTP decide-sidecar (<code>POST /decide</code>, batch, <code>/healthz</code>)</td><td>yes</td><td>yes (same wire format)</td></tr>
-          <tr><td>Local GPU fleets (GPU-hour &rarr; $/MTok cards)</td><td><code>Router.with_ollama()</code></td><td>register the same cards</td></tr>
+          <tr><td>Local GPU fleets (GPU-hour → $/MTok cards)</td><td><code>Router.with_ollama()</code></td><td>register the same cards</td></tr>
           <tr><td>Async execution, retries, cross-model failover, streaming</td><td>yes</td><td>drive your own client</td></tr>
           <tr><td>Lead/sidekick delegation with pair economics</td><td>yes</td><td>roadmap</td></tr>
           <tr><td>Runtime dependencies</td><td>0 (httpx optional)</td><td>0</td></tr>
           <tr><td>License</td><td>Apache-2.0</td><td>Apache-2.0</td></tr>
         </tbody>
       </table>
-    </div>
-    <aside class="plate honest">
+    </div><aside class="plate honest">
       <h3>Scope of evidence</h3>
       <p>Fixture tests and modeled costs are not provider invoices or independent quality scores. Compare end-to-end task cost, quality and latency against your own gateway baseline before rollout.</p>
-    </aside>
-  </div></details></div></div></section>
-<section class="section closing" id="community"><div class="container"><div class="community-panel"><div><p class="section-label mono">07 / Open source</p><h2 class="sec-title">Help shape the router.</h2><p>Pick a bounded first issue, improve a gateway adapter, or help define what comes next. The router is active; gateway and API management layers are proposals, not shipped products.</p><div class="community-links"><a class="btn btn-primary" href="https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22">Find a first issue <svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></a><a class="text-link" href="https://github.com/AnshRoshan/llmrouter/blob/main/CONTRIBUTING.md">Contribution guide →</a></div></div><ol class="roadmap-track" aria-label="Roadmap stages"><li><span>01</span><b>Router</b><i>Active</i></li><li><span>02</span><b>Gateway</b><i>Design</i></li><li><span>03</span><b>AI/API management</b><i>Design</i></li></ol></div>
-</div></section></main>
-<footer class="footer"><div class="container footer-inner"><a class="brand" href="#top"><img src="assets/brand/mark.svg" width="26" height="26" alt="">LLM Router</a><nav aria-label="Project resources"><a href="https://github.com/AnshRoshan/llmrouter/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/AnshRoshan/llmrouter/blob/main/SECURITY.md">Security</a><a href="https://github.com/AnshRoshan/llmrouter/blob/main/LICENSE">Apache 2.0</a><a href="https://github.com/AnshRoshan/llmrouter">GitHub <svg class="out-arrow" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 12 12 4M5 4h7v7"/></svg></a></nav></div></footer>
-<script src="script.js" defer></script><script type="module" src="demo.js"></script></body></html>
+    </aside><aside class="honest"><h3>Identity and state boundaries</h3><p>Python and Node share covered scoring and snapshot formats. Legacy implicit hashes differ: use explicit tenant-scoped session IDs. Opt-in canonical-v2 identity neither migrates prior state nor supports full cross-runtime snapshot handoff.</p><a class="inline" href="https://github.com/AnshRoshan/llmrouter/blob/main/docs/canonical-identity.md">Canonical identity contract <svg viewbox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"></path></svg></a></aside><div class="nextdoc"><a href="#reference/evidence" class="button textbtn">Next: Evaluation & evidence<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article><article class="chapter" data-content="evidence" id="reference/evidence" hidden><span id="evidence" hidden></span><p class="eyeline "><i></i>Handbook  /  07</p><h2 tabindex="-1">Evaluation & evidence</h2><p>A routing recommendation, a completed gateway attempt and a response delivered to the caller are different observations.</p><div class="decision-list"><div><b>01</b><div><h3>Record actual outcomes</h3><p>Join gateway attempts, served model and backend, observed usage and latency, final delivery and independent quality labels. Don’t credit a fallback to the recommended model.</p></div></div><div><b>02</b><div><h3>Compare against a fair baseline</h3><p>Hold the permitted fleet, task mix, retry policy and quality floor fixed. Compare cost per successful task, measured quality and latency against native defaults and tuned native routing.</p></div></div><div><b>03</b><div><h3>Know what the fixture proves</h3><p>An offline regression checks routing behavior. Example price cards are not provider invoices, and estimated quality is not an independent task score.</p></div></div></div><a class="inline" href="https://github.com/AnshRoshan/llmrouter/tree/main/llmrouter/eval/gateway">Open the scorecard source <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 18 12-12M7 6h11v11"/></svg></a><div class="nextdoc"><a href="#home" class="button textbtn">Back to overview<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15m-6-6 6 6-6 6"/></svg></a></div></article></div></div></div><noscript><p class="wrap">Enable JavaScript for the interactive routing playground and reference navigation.</p></noscript></main><footer class="footer"><div class="wrap"><a class="brandlink" href="#home"><span class="brand"><svg class="brand-mark" width="33" height="34" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" fill="none" aria-label="LLM Router prism selection">
+<path d="M18.7 5 7.3 31h23L18.7 5Z" fill="#CDCEDA" fill-opacity=".075" stroke="#E4E2E6" stroke-width="1.65" stroke-linejoin="round"/>
+<path d="M2 20h18.5" stroke="#F1F0EF" stroke-width="1.9" stroke-linecap="round"/>
+<path d="M20.5 20 33.6 11.4" stroke="#b3a5d3" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M20.5 20 33.6 15.7M20.5 20 33.6 24.3" stroke="#85848F" stroke-width="1.25" stroke-linecap="round"/>
+<path d="M20.5 20 33.6 28.6" stroke="#b3a5d3" stroke-width="1.4" stroke-linecap="round"/>
+<path d="M20.5 20H38" stroke="#b3dfe0" stroke-width="2" stroke-linecap="round"/>
+<path d="M34 10v7m0 6v7" stroke="#C0BEC5" stroke-width="1.8" stroke-linecap="round"/>
+</svg><span>LLM<span class="brand-thin">Router</span></span></span></a><p>Open-source LLM routing.</p><nav aria-label="Project resources"><a href="https://github.com/AnshRoshan/llmrouter/blob/main/ROADMAP.md">Roadmap</a><a href="https://github.com/AnshRoshan/llmrouter/blob/main/SECURITY.md">Security</a><a href="https://github.com/AnshRoshan/llmrouter/blob/main/LICENSE">License</a><a href="#home/community">Community</a></nav></div></footer><script src="assets/hero/hero-bundle.js" defer></script><script src="script.js" defer></script><script type="module" src="demo.js"></script></body></html>

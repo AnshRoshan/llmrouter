@@ -1,6 +1,4 @@
-/* Static docs interactions. The live playground has its own ES module. */
-(() => {
-  "use strict";
+(()=>{'use strict';
   function tabs(selector, activate) {
     const controls = [...document.querySelectorAll(selector)];
     const select = (at, focus = false) => {
@@ -27,26 +25,6 @@
     return select;
   }
 
-  tabs(".tabs .tab", (current) => {
-    document.querySelectorAll(".install-command").forEach((panel) => {
-      panel.hidden = panel.id !== current.getAttribute("aria-controls");
-    });
-  });
-
-  document.querySelectorAll("[data-copy]").forEach((button) => {
-    const label = button.textContent;
-    let reset;
-    button.addEventListener("click", async () => {
-      clearTimeout(reset);
-      try {
-        await navigator.clipboard.writeText(button.dataset.copy);
-        button.textContent = "copied";
-      } catch {
-        button.textContent = "select text";
-      }
-      reset = setTimeout(() => { button.textContent = label; }, 1500);
-    });
-  });
 
   const stages = [
     ["Classify", "Use a declared workload or infer it from request structure and prompt fingerprints. An optional configured classifier can handle abstentions.", ["Declared intent", "Local signals", "Optional classifier"]],
@@ -70,51 +48,22 @@
   document.getElementById("stage-prev").addEventListener("click", () => selectStage((stage + 3) % 4));
   document.getElementById("stage-next").addEventListener("click", () => selectStage((stage + 1) % 4));
 
-  const examples = {
-    py: `from llmrouter import BackendSpec, Message, Router, RoutingRequest
 
-# Example fleet; decide() does not contact a provider.
-router = Router.with_defaults(extra_backends=[
-    BackendSpec("example", models=("gpt-mini-class",)),
-])
-request = RoutingRequest(messages=(Message("user", "Hello"),))
-decision = router.decide(request)
-print(decision.model_id, decision.backend_id)`,
-    ts: `// In npm/llmrouter after npm run build.
-import {
-  Message, RoutingRequest, WorkloadClass, buildEngine,
-} from "./dist/index.js";
-
-const engine = buildEngine();
-const request = new RoutingRequest(
-  [new Message("user", "Hello")], WorkloadClass.Chat,
-);
-const decision = engine.decide(request);
-console.log(decision.modelId, decision.backendId);`,
-    sh: `# Terminal 1: run one local source-built sidecar
-python -m llmrouter serve --port 8787
-
-# Terminal 2: ask for a recommendation, not execution
-curl -s http://127.0.0.1:8787/decide \\
-  -H 'content-type: application/json' \\
-  -d '{"messages":[{"role":"user","content":"Hello"}],"workload":"chat"}'`,
-  };
-  tabs(".seg-b", (button) => {
-    const panel = document.getElementById("qs-code");
-    panel.textContent = examples[button.dataset.code];
-    panel.setAttribute("aria-labelledby", button.id);
-  });
-
-  const menu = document.querySelector(".mobile-menu");
-  menu.addEventListener("click", (event) => { if (event.target.closest("a")) menu.open = false; });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && menu.open) { menu.open = false; menu.querySelector("summary").focus(); }
-  });
-  document.addEventListener("click", (event) => { if (!menu.contains(event.target)) menu.open = false; });
-  function revealAnchor() {
-    const section = document.getElementById(location.hash.slice(1));
-    if (section?.matches("details.ref-item")) section.open = true;
-  }
-  window.addEventListener("hashchange", revealAnchor);
-  revealAnchor();
+const $=(s,p=document)=>p.querySelector(s), $$=(s,p=document)=>[...p.querySelectorAll(s)];
+const names={home:'Overview',playground:'Playground',quickstart:'Quickstart',integrations:'Integrations',reference:'Reference'};
+const alias={top:'home',demo:'playground',mission:'home/plan',community:'home/community',why:'reference/why',signal:'reference/signal',cli:'reference/cli',concepts:'reference/concepts',policies:'reference/policies',packages:'reference/packages'};
+function pageChange(focus=false){let path=location.hash.slice(1).replace(/^\//,'');if(Object.hasOwn(alias,path))path=alias[path];let [page,chapter]=path.split('/');if(!Object.hasOwn(names,page))page='home';
+$$('[data-view]').forEach(v=>v.hidden=v.dataset.view!==page);$$('[data-dest]').forEach(a=>a.dataset.dest===page?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+const ref=$('[data-content="'+(['why','signal','concepts','policies','cli','packages','evidence'].includes(chapter)?chapter:'why')+'"]');
+if(page==='reference'){$$('[data-content]').forEach(s=>s.hidden=s!==ref);$$('[data-ch]').forEach(a=>a.dataset.ch===ref.dataset.content?a.setAttribute('aria-current','location'):a.removeAttribute('aria-current'));}
+const menu=$('.mobile-menu');menu.open=false;document.title='LLM Router | '+names[page]+(page==='reference'?' · '+ref.querySelector('h2').textContent:'');window.scrollTo(0,0);if(focus){const target=page==='reference'&&chapter?ref.querySelector('h2'):$('[data-view="'+page+'"] h1');target?.focus({preventScroll:true})}
+if(page==='home'&&['community','plan'].includes(chapter)){requestAnimationFrame(()=>$(chapter==='community'?'#community':'.plan').scrollIntoView());window.addEventListener('load',()=>$(chapter==='community'?'#community':'.plan').scrollIntoView(),{once:true});}
+}
+window.addEventListener('hashchange',()=>pageChange(true));pageChange(false);
+$('a.skip').addEventListener('click',e=>{e.preventDefault();$('#main').focus();});
+const menu=$('.mobile-menu');document.addEventListener('click',e=>{if(!menu.contains(e.target))menu.open=false;});document.addEventListener('keydown',e=>{if(e.key==='Escape'&&menu.open){menu.open=false;menu.querySelector('summary').focus();}});
+$$('.switch').forEach(w=>{const controls=$$('button',w);function choose(i,focus=false){controls.forEach((b,j)=>{b.tabIndex=i===j?0:-1;b.setAttribute('aria-selected',String(i===j));$('#qp-'+b.dataset.panel).hidden=i!==j});if(focus)controls[i].focus()}controls.forEach((b,i)=>{b.addEventListener('click',()=>choose(i));b.addEventListener('keydown',e=>{let idx=({ArrowLeft:(i-1+controls.length)%controls.length,ArrowRight:(i+1)%controls.length,Home:0,End:controls.length-1})[e.key];if(idx!==undefined){e.preventDefault();choose(idx,true)}})})});
+$$('button[data-copy],button[data-clip]').forEach(b=>{let timer;const label=b.querySelector('span')||b,base=label.textContent; b.addEventListener('click',async()=>{let str=b.dataset.copy??document.getElementById(b.dataset.clip).textContent;let ok=false;try{await navigator.clipboard.writeText(str);ok=true}catch{let t=document.createElement('textarea');t.value=str;t.style.cssText='position:fixed;top:0;left:-9000px';document.body.append(t);t.select();try{ok=document.execCommand('copy')}catch{}t.remove();b.focus()}label.textContent=ok?'Copied':'Select code';if(!ok){let code=b.dataset.clip?document.getElementById(b.dataset.clip):b.parentElement.querySelector('code');if(code){let r=document.createRange();r.selectNodeContents(code);let sel=window.getSelection();sel.removeAllRanges();sel.addRange(r)}}clearTimeout(timer);timer=setTimeout(()=>label.textContent=base,1400)})});
+const search=$('#docsearch');const resetSearch=()=>{const q=search.value.trim().toLowerCase();let count=0;$$('[data-ch]').forEach(a=>{const c=$('[data-content="'+a.dataset.ch+'"]');a.hidden=!!q&&!c.textContent.toLowerCase().includes(q);if(!a.hidden)count++});$('#searchstatus').textContent=q?(count?count+' matching chapter'+(count===1?'':'s'):'No matching chapters. Try “cache” or “CLI”.'):''};
+search.addEventListener('input',resetSearch);search.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();$('[data-ch]:not([hidden])')?.click()}if(e.key==='Escape'){search.value='';resetSearch()}});$$('[data-ch]').forEach(a=>a.addEventListener('click',()=>{search.value='';resetSearch()}));
 })();

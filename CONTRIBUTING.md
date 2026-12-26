@@ -37,7 +37,7 @@ python llmrouter/scripts/sidecar_transport.py
 python llmrouter/scripts/sidecar_cost_coverage.py
 ```
 
-For playground changes, rebuild and verify generated assets:
+For website navigation, visual assets, local preview and Pages deployment, see the [website contributor notes](docs/website.md). For playground changes, rebuild and verify generated assets:
 
 ```bash
 (cd npm/llmrouter && npm run build && node scripts/sync-engine.mjs && npm run build:demo)

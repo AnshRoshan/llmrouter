@@ -30,7 +30,16 @@ test("playground reuses only the current simulated session", async (t) => {
     else globalThis.document = saved;
   });
 
+  const selected = [];
+  const savedHook = globalThis.route3DSetSelected;
+  globalThis.route3DSetSelected = (model, backend) => selected.push([model, backend]);
+  t.after(() => {
+    if (savedHook === undefined) delete globalThis.route3DSetSelected;
+    else globalThis.route3DSetSelected = savedHook;
+  });
+
   await import("../demo.js");
+  assert.equal(selected.length, 0, "initial illustration is not a user decision");
   const output = () => controls.get("demo-out").innerHTML;
   const route = () => controls.get("demo-route").click();
   assert.match(output(), /class="s-chip">new session</);
@@ -47,5 +56,8 @@ test("playground reuses only the current simulated session", async (t) => {
   controls.get("demo-pool").value = "anthropic";
   route();
   assert.match(output(), /class="dh-at">@anthropic<\/span>/);
+  const receipt = output().match(/class="dh-model">([^<]+)<span class="dh-at">@([^<]+)<\/span>/);
+  assert.ok(receipt, "decision receipt includes model and backend");
+  assert.deepEqual(selected.at(-1), [receipt[1], receipt[2]], "hero follows the actual engine decision");
   assert.doesNotMatch(output(), /unroutable/);
 });
