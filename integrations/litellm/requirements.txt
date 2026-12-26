@@ -1,0 +1,2 @@
+# Optional integration only. Re-test the selection/filter contract before upgrading.
+litellm==1.115.1
