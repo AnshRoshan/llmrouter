@@ -49,6 +49,8 @@ class _ProviderHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         fixture = self.server.fixture
+        with fixture._lock:
+            fixture._arrivals += 1
         if self.path != "/v1/chat/completions":
             self._json(404, {"error": {"message": "unknown fixture route"}})
             return
@@ -87,7 +89,9 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             if len(fixture._calls) >= MAX_CALLS:
                 self._json(429, {"error": {"message": "fixture call limit"}})
                 return
-            status = fixture._failures.popleft() if fixture._failures else 200
+            redirect = fixture._redirects.popleft() if fixture._redirects else None
+            status = 307 if redirect is not None else (
+                fixture._failures.popleft() if fixture._failures else 200)
             reads = (prefix_tokens if status == 200 and prefix_tokens >= 32
                      and prefix_id in fixture._cache else 0)
             if status == 200 and prefix_tokens >= 32:
@@ -107,6 +111,12 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             # Tests may cancel after the actual HTTP request arrives, before
             # response delivery. Bound the wait even if the test aborts.
             hold.wait(timeout=5)
+        if redirect is not None:
+            self.send_response(307)
+            self.send_header("Location", redirect)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if status != 200:
             self._json(status, {"error": {
                 "message": "synthetic local provider unavailable",
@@ -162,6 +172,8 @@ class LocalProvider:
         self.backend_id = backend_id
         self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
+        self._arrivals = 0
+        self._redirects: deque[str] = deque()
         self._failures: deque[int] = deque()
         self._holds: deque[threading.Event] = deque()
         self._cache: set[str] = set()
@@ -176,6 +188,19 @@ class LocalProvider:
         """Snapshots containing model, backend, status and fixture-only counts."""
         with self._lock:
             return [dict(c) for c in self._calls]
+
+    @property
+    def arrivals(self) -> int:
+        """Counts every wire POST, including unauthorized redirects."""
+        with self._lock:
+            return self._arrivals
+
+    def redirect_next(self, target: str) -> None:
+        # Fixture-only, literal loopback target.
+        if not target.startswith("http://127.0.0.1:"):
+            raise ValueError("redirect fixture requires loopback target")
+        with self._lock:
+            self._redirects.append(target)
 
     def hold_next(self) -> threading.Event:
         event = threading.Event()
@@ -229,7 +254,7 @@ class SidecarProcess:
             stderr=subprocess.DEVNULL)
         opener = build_opener(ProxyHandler({}))
         health_url = self.endpoint.removesuffix("/decide") + "/healthz"
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 20
         try:
             while time.monotonic() < deadline:
                 if self._process.poll() is not None:

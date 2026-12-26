@@ -65,6 +65,29 @@ def _identifier(value: object) -> bool:
             and "*" not in value)
 
 
+def _provider_endpoint(value: object) -> bool:
+    """Explicit canonical operator endpoint; no request destination override."""
+    if (not isinstance(value, str) or not value
+            or any(c.isspace() or ord(c) < 32 for c in value)
+            or "?" in value or "#" in value):
+        return False
+    try:
+        url = urlsplit(value)
+        return (url.scheme in ("http", "https") and bool(url.hostname)
+                and url.username is None and url.password is None
+                and url.port != 0
+                and (url.scheme == "https" or url.hostname in ("127.0.0.1", "::1")))
+    except ValueError:
+        return False
+
+
+def _safe_sdk_session(session: object) -> bool:
+    # Dedicated host owns this documented LiteLLM process-global session;
+    # the bridge must never replace it in a running/shared SDK.
+    return (isinstance(session, httpx.AsyncClient) and not session.is_closed
+            and session.follow_redirects is False and session.trust_env is False)
+
+
 def _number(value: object, *, positive: bool = False) -> bool:
     return (type(value) in (int, float) and 0 <= value <= 1e12
             and (not positive or value > 0) and math.isfinite(value))
@@ -401,7 +424,7 @@ class _DecidePlugin:
             if value is not None:
                 constraints[name] = value
         payload = {
-            "messages": [{"role": "system" if role == "developer" else role,
+            "messages": [{"role": "system" if role == "developer" and not call.outcome_mode else role,
                           "content": content} for role, content in call.messages],
             "session_id": call.session_id, "client_id": call.client_id,
             "request_id": call.request_id, "constraints": constraints,
@@ -435,7 +458,13 @@ class LiteLLMBridge:
         self, *, virtual_model: str, routes: Sequence[Route],
         model_list: Sequence[Mapping[str, Any]], sidecar: SidecarClient,
         namespace_key: bytes, provider_budget_config: Mapping[str, Any] | None = None,
+        trusted_redirect_free_endpoints: bool = False,
+        openai_usage_compatible: bool = False,
     ):
+        if type(trusted_redirect_free_endpoints) is not bool or type(openai_usage_compatible) is not bool:
+            raise ValueError("v2 operator assertions must be explicit booleans")
+        if sidecar._outcomes_verified and not trusted_redirect_free_endpoints:
+            raise ValueError("v2 requires trusted redirect-free endpoints in a dedicated SDK process")
         if not _identifier(virtual_model) or "/" in virtual_model:
             raise ValueError("virtual model must be a bare explicit model group")
         routes = tuple(routes)
@@ -478,6 +507,9 @@ class LiteLLMBridge:
                 deployment_pairs[deployment_id] = pair_by_model[params["model"]]
             if sidecar._outcomes_verified and (
                     not params["model"].startswith("openai/")
+                    or not _provider_endpoint(params.get("api_base"))
+                    or not isinstance(params.get("api_key"), str)
+                    or not params["api_key"].strip()
                     or set(params) - {"model", "api_base", "api_key", "timeout", "max_retries"}
                     or ("max_retries" in params and
                         (type(params["max_retries"]) is not int or params["max_retries"] != 0))):
@@ -490,17 +522,28 @@ class LiteLLMBridge:
             raise ValueError("deployment configuration must exactly match route mappings")
         self._virtual_model = virtual_model
         self._sidecar = sidecar
+        self._openai_usage_compatible = openai_usage_compatible
+        self._v2_http_client: httpx.AsyncClient | None = None
         self._deployment_pairs = MappingProxyType(deployment_pairs)
         self._namespace_key = namespace_key
         self._plugin = _DecidePlugin(sidecar, routes)
         if version("litellm") != SUPPORTED_LITELLM_VERSION:
             raise ValueError("unsupported LiteLLM version; see integration README")
-        from litellm import Router  # optional integration dependency
+        import litellm  # optional integration dependency
+        if sidecar._outcomes_verified:
+            # A documented startup-level SDK host setting, not a per-call
+            # monkeypatch. Pre-existing cached SDK clients can bypass a newly
+            # configured global session: host must configure it before any
+            # clients exist in a dedicated process.
+            session = litellm.aclient_session
+            if not _safe_sdk_session(session):
+                raise ValueError("v2 requires a host-owned no-redirect no-proxy SDK session")
+            self._v2_http_client = session
         configured_models = copy.deepcopy(list(model_list))
         if sidecar._outcomes_verified:
             for item in configured_models:
                 item["litellm_params"]["max_retries"] = 0
-        self._router = Router(
+        self._router = litellm.Router(
             model_list=configured_models,
             plugins=[self._plugin], routing_strategy="simple-shuffle",
             enable_pre_call_checks=True, num_retries=0, max_fallbacks=0,
@@ -576,6 +619,13 @@ class LiteLLMBridge:
         self, call: _Call, model: str, clean: list[dict[str, str]], max_tokens: int,
         temperature: float | None, stream: bool,
     ) -> Any:
+        if call.outcome_mode:
+            import litellm
+            if (litellm.aclient_session is not self._v2_http_client
+                    or not _safe_sdk_session(self._v2_http_client)):
+                call.active = False
+                call.messages = ()
+                raise RoutingDenied("v2 SDK host session changed or is unsafe")
         token = self._plugin._call.set(call)
         try:
             return await self._router.acompletion(
@@ -608,18 +658,29 @@ def _normalized_usage(response: Any) -> dict[str, int] | None:
     total = getattr(usage, "total_tokens", None)
     if (not all(type(v) is int and 0 <= v <= _MAX_SAFE_INTEGER
                 for v in (prompt, output, cached, total))
+            # LiteLLM 1.115.1's Usage constructor fills missing prompt,
+            # completion and total with zero. Those zero values cannot be
+            # distinguished from truly reported zeros at this boundary.
+            or not (prompt > 0 and output > 0 and total > 0)
             or cached > prompt or prompt + output != total):
         return None
     # A gateway translating different cache-write economics into OpenAI
     # schema needs its own verified normalization, not this first seam.
     if (any(getattr(usage, field, None) not in (None, 0)
-            for field in ("cache_creation_input_tokens", "cache_read_input_tokens"))
+            for field in ("cache_creation_input_tokens", "cache_read_input_tokens",
+                          "_cache_creation_input_tokens", "_cache_read_input_tokens"))
             or any(getattr(details, field, None) not in (None, 0)
                    for field in ("cache_write_tokens", "cache_creation_tokens",
-                                 "cache_creation_input_tokens"))):
+                                 "cache_creation_input_tokens"))
+            or getattr(details, "cache_creation_token_details", None) is not None
+            or getattr(details, "cache_type", None) is not None):
         return None
-    return {"input_tokens": prompt - cached, "output_tokens": output,
-            "cache_read_tokens": cached, "cache_write_tokens": 0}
+    misses = prompt - cached
+    return {"input_tokens": misses, "output_tokens": output,
+            "cache_read_tokens": cached, "cache_write_tokens": 0,
+            # Non-additive observation: the ordinary input tokens are the
+            # explicit cache misses in the supported included-read shape.
+            "cache_miss_tokens": misses}
 
 
 class OutcomeCall:
@@ -690,7 +751,7 @@ class OutcomeCall:
             **self._base(), "event_id": self._event_id, "attempt_id": self._attempt_id,
             "actual": {"model_id": actual[0], "backend_id": actual[1]}, "outcome": "succeeded",
         }
-        usage = _normalized_usage(response)
+        usage = (_normalized_usage(response) if self._bridge._openai_usage_compatible else None)
         if usage is not None:
             event["usage"] = usage
         return _json_body(event)

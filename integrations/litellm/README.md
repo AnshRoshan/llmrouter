@@ -239,10 +239,45 @@ response**. Missing proof denies use; there is no v1 fallback.
 Configure the bridge as above, but use `await SidecarClient(...).with_outcomes_v2()`
 instead of `with_exact_pairs()`. V2 rejects non-OpenAI-compatible deployments,
 mock responses, provider option overrides, and nonzero SDK retries; use
-explicit `model_info.id` plus the supported provider model, API base, key,
-timeout, and `max_retries: 0`. The host must keep the SDK's global
-configuration, plugins, callbacks, credentials, caching, and transport
-trusted; do not expose the Router or these objects to API clients.
+explicit `model_info.id` plus the supported provider model, **explicit**
+canonical API base (HTTPS or literal loopback for tests), explicit trusted
+provider key (do not rely on ambient SDK credential resolution), timeout, and
+`max_retries: 0`. A native deployment ID proves the configured logical
+deployment, not its physical server, region, or number of network hops.
+
+The pinned SDK's default HTTP transport follows redirects even where native
+retry/fallback counters are zero: a 307 could forward prompt content outside
+the intended endpoint. This seam requires **a fresh dedicated SDK process**
+with trusted canonical redirect-free provider endpoints and a no-redirect,
+no-environment-proxy session installed at startup, before any LiteLLM
+clients are constructed. The bridge does not change LiteLLM's globals,
+mutate SDK internals, or replace the gateway's egress policy. Use the
+[SDK host custom HTTP client setting](https://github.com/BerriAI/litellm-docs/blob/main/docs/providers/openai.md#set-ssl_verifyfalse)
+with TLS verification left enabled:
+
+```python
+import httpx
+import litellm
+# One host-owned session before any SDK clients are constructed; close at
+# host shutdown after all calls finish. Do not change it during serving.
+litellm.aclient_session = httpx.AsyncClient(follow_redirects=False, trust_env=False)
+# Construct the v2 bridge with trusted_redirect_free_endpoints=True.
+# Only opt in to openai_usage_compatible=True when the entire fleet's
+# OpenAI-compatible counters have the inclusive-read/no-separate-write
+# semantics described below.
+```
+
+The flag explicitly attests that the host provisioned this environment.
+V2 refuses missing/unsafe sessions at bridge construction and refuses
+a replaced/changed/closed session at invocation. Previously cached SDK
+clients could bypass a newly changed global; never enable this mode in an
+already-running SDK process with unverified clients. Keep global SDK
+configuration, plugins, callbacks, credential mapping, caching and egress
+trusted. The host must not place caller authentication or tenant-specific
+cookies on the shared SDK session; isolate provider cookie state where
+required. This does not prove all upstream server/proxy behavior or impose
+regional residency on the network. Do not expose the Router or these
+objects to API clients.
 
 ```python
 # After the same authenticated host scope and budget checks shown above:
@@ -278,12 +313,16 @@ is also explicitly zero. The host must not mutate response attribution or
 invoke the internal Router outside the bridge.
 
 Successful-attempt feedback contains opaque request, decision, event and
-attempt IDs, the actual pair, and only known normalized usage: for this
-OpenAI-compatible contract, explicit inclusive prompt tokens minus explicit
+attempt IDs and the actual logical deployment pair. Usage is omitted unless
+the operator explicitly opted into compatible usage semantics for the fleet.
+For that OpenAI-compatible contract, explicit inclusive prompt tokens minus explicit
 cached tokens, completion tokens, cached tokens, and zero separately billed
-cache writes. Missing, inconsistent or incompatible cache-write counters
-omit usage entirely; no fake zero for unknown usage, no modeled USD or
-invoice claims. The initial integration does not attribute failed or
+cache writes, and non-additive cache misses (ordinary input in this
+included-read contract). LiteLLM fills absent prompt/output/total with zero,
+so a zero in any of those three normalized counters is ambiguous and usage
+is omitted; known cached=0 with consistent positive totals remains valid.
+Missing, inconsistent or incompatible cache-write counters omit usage
+entirely; no fake zero for unknown usage, no modeled USD or invoice claims. The initial integration does not attribute failed or
 cancelled upstream attempts without verified actual execution evidence. On
 execution failure/cancellation after a valid plan, it best-effort reports
 a final no-winner result and preserves the host's exception/cancellation.
@@ -309,7 +348,9 @@ distributed delivery guarantee is claimed.
 The SDK's actual loopback test uses synthetic provider counts and exercises
 successful final delivery, host non-delivery, real HTTP failure, cancellation
 after upstream arrival, rejected/mismatched identities, and lost receipt
-acknowledgements after sidecar acceptance without extra provider calls.
+acknowledgements after sidecar acceptance without repeat provider execution.
+A real 307 fixture verifies the configured no-redirect SDK session sends
+zero POSTs—even unauthenticated—to the other endpoint.
 Run with `python -B -m unittest discover -s integrations/litellm/tests -p test_outcomes_v2.py -v`.
 Streaming, multi-attempt attribution, other provider cache semantics, and a
 real downstream transport require separate integration and verification.
