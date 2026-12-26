@@ -1,0 +1,31 @@
+name: gateway observation eval
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-observation-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Offline reporter unit tests
+        run: python -B -m unittest discover -s llmrouter/eval/gateway -p 'test_*.py' -v
+      - name: Synthetic observation fixture smoke test
+        shell: bash
+        run: |
+          python -B llmrouter/eval/gateway/report.py llmrouter/eval/gateway/example.synthetic.jsonl |
+            python -B -c 'import json, sys; g = json.load(sys.stdin)["groups"][0]; assert g["evidence"] == "synthetic"; assert g["paired_comparison"]["matched_cases"] == 3; assert not g["paired_comparison"]["cost_by_same_source"]["fixture"]["full_cohort_comparable"]'
