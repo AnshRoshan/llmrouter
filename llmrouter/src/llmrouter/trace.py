@@ -33,14 +33,17 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import sys
 import threading
 from datetime import datetime, timezone
-from typing import Any, Mapping, Protocol
+from typing import Any, Collection, Mapping, Protocol
 
 TRACE_FORMAT = "llmrouter-trace-v1"
+GATEWAY_EXPLANATION_FORMAT = "llmrouter-gateway-explanation-v1"
 
 #: Rotate the active segment past this size (the .gz history carries the rest).
 DEFAULT_MAX_BYTES = 32 * 1024 * 1024
@@ -80,7 +83,10 @@ class TraceSink:
         self._fh: Any = None
         self._bytes = 0
         self._seen_decisions = 0
-        self._pending: dict[str, Any] = {}
+        # An annotation applies only to the calling thread's next attempted
+        # event. Unrelated concurrent writers must not consume another
+        # request's correlation ID.
+        self._annotations = threading.local()
         self._disabled = False
         self._warned = False
 
@@ -92,34 +98,44 @@ class TraceSink:
         return self._fh
 
     def annotate(self, **fields: Any) -> None:
-        """Merge `fields` into the NEXT event written (e.g. the sidecar tags a
-        gateway `request_id` onto the decision it is about to cause). Call it
-        immediately before the write it applies to — under the sidecar's decide
-        lock the pairing is exact."""
-        self._pending.update(fields)
+        """Merge fields into this thread's NEXT attempted event, even if sampled.
+
+        Call immediately before the intended write and clear in a finally block
+        if the operation might fail before writing. For callers that write their
+        own events, explicit correlation fields in write() are preferable.
+        """
+        pending = getattr(self._annotations, "pending", {})
+        pending.update(fields)
+        self._annotations.pending = pending
+
+    def clear_annotation(self) -> None:
+        """Discard any unconsumed annotation on this thread."""
+        self._annotations.pending = {}
 
     def write(self, event: str, fields: Mapping[str, Any]) -> None:
-        """Append one event. Never raises — a broken sink is not a routing
-        problem. After the first write failure the sink disables itself with a
-        single warning (retrying per-call would add latency to every decide)."""
-        if self._disabled:
-            return
-        if event == "decision" and self.sample_rate > 1:
-            self._seen_decisions += 1
-            if (self._seen_decisions - 1) % self.sample_rate != 0:
-                return
-        row: dict[str, Any] = {"schema": TRACE_FORMAT, "ts": _now_iso(),
-                               "event": event}
-        if self._pending:
-            row.update(self._pending)
-            self._pending.clear()
-        row.update(fields)
-        if self.redact and "text" in row:
-            row["text"] = hashlib.sha256(
-                str(row["text"]).encode("utf-8")).hexdigest()[:16]
-        line = json.dumps(row, sort_keys=True, default=str)
+        """Append one event. Never raises on sink I/O failure.
+
+        After the first write failure the sink disables itself with one warning.
+        Sampling consumes the attempted event's annotation, not the next row's.
+        """
+        pending = getattr(self._annotations, "pending", {})
+        self.clear_annotation()
         try:
             with self._lock:
+                if self._disabled:
+                    return
+                if event == "decision" and self.sample_rate > 1:
+                    self._seen_decisions += 1
+                    if (self._seen_decisions - 1) % self.sample_rate != 0:
+                        return
+                row: dict[str, Any] = {"schema": TRACE_FORMAT, "ts": _now_iso(),
+                                       "event": event}
+                row.update(pending)
+                row.update(fields)
+                if self.redact and "text" in row:
+                    row["text"] = hashlib.sha256(
+                        str(row["text"]).encode("utf-8")).hexdigest()[:16]
+                line = json.dumps(row, sort_keys=True, default=str)
                 if self._bytes >= self.max_bytes:
                     self._rotate_locked()
                 fh = self._handle()
@@ -178,7 +194,12 @@ def decision_fields(req: Any, decision: Any) -> dict[str, Any]:
     Field names mirror Decision.to_payload (snake_case wire format) so a trace
     written by the Python sidecar parses identically to one from the TS sidecar.
     """
-    picked = decision.candidates[0] if decision.candidates else None
+    picked = next(
+        (candidate for candidate in decision.candidates
+         if (candidate.model_id, candidate.backend_id)
+         == (decision.model_id, decision.backend_id)),
+        None,
+    )
     return {
         "model_id": decision.model_id,
         "backend_id": decision.backend_id,
@@ -198,6 +219,7 @@ def decision_fields(req: Any, decision: Any) -> dict[str, Any]:
             "cost_usd": picked.cost_usd,
             "latency_ms": picked.latency_ms,
             "affinity": picked.affinity,
+            "switch_cost_usd": picked.switch_cost_usd,
         } if picked else None,
         "n_candidates": len(decision.candidates),
         "reasons": list(decision.reasons),
@@ -209,12 +231,16 @@ def decision_fields(req: Any, decision: Any) -> dict[str, Any]:
 
 def usage_fields(session_key: str, model_id: str, usage: Any,
                  cost_usd: float | None,
-                 latency_ms: float | None = None) -> dict[str, Any]:
+                 latency_ms: float | None = None, *,
+                 request_id: str | None = None,
+                 backend_id: str | None = None) -> dict[str, Any]:
     """The `usage` event body: provider counters, cost priced off the card
     (`cost_usd=None` when no card is registered), and the MEASURED wall-clock
     latency when the execution layer knows it (`None` for decide-only callers).
+    Correlation and backend are optional and must refer to the actual execution
+    being reported, not the request carrying the previous turn's counters.
     """
-    return {
+    row: dict[str, Any] = {
         "session_key": session_key,
         "model_id": model_id,
         "input_tokens": usage.input_tokens,
@@ -224,9 +250,126 @@ def usage_fields(session_key: str, model_id: str, usage: Any,
         "cost_usd": cost_usd,
         "latency_ms": latency_ms,
     }
+    # Explicit misses are not billed cache writes (e.g. implicit caching).
+    # Keep these optional so legacy provider adapters and traces still work.
+    for field in ("cache_miss_tokens", "cache_write_1h_tokens"):
+        value = getattr(usage, field, None)
+        if value is not None:
+            row[field] = value
+    if request_id is not None:
+        row["request_id"] = request_id
+    if backend_id is not None:
+        row["backend_id"] = backend_id
+    return row
+
+
+# Gateway-native logs are a different surface from the existing JSONL training
+# trace. Use a fixed allowlist rather than forwarding arbitrary Decision fields.
+_SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+~%-]{0,127}")
+_WORKLOADS = frozenset(("agent", "chat", "rag", "batch", "code", "vision", "unknown"))
+_WORKLOAD_SOURCES = frozenset(("explicit_tag", "agent_profile", "fingerprint",
+                              "structural", "classifier", "default"))
+_TTL_SEGMENTS = ("tools", "system", "retrieved", "history", "user")
+
+
+def _safe_id(value: Any) -> str | None:
+    return value if isinstance(value, str) and _SAFE_ID.fullmatch(value) else None
+
+
+def _finite(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _choice(value: Any, options: Collection[str]) -> str | None:
+    return value if isinstance(value, str) and value in options else None
+
+
+def _candidate_explanation(row: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {
+        "model_id": _safe_id(row.get("model_id")),
+        "backend_id": _safe_id(row.get("backend_id")),
+        "score": _finite(row.get("score")),
+        "estimated_quality": _finite(row.get("quality")),
+        "estimated_cost_usd": _finite(row.get("cost_usd")),
+        "estimated_latency_ms": _finite(row.get("latency_ms")),
+        "affinity": _finite(row.get("affinity")),
+        "estimated_switch_cost_usd": _finite(row.get("switch_cost_usd")),
+    }
+
+
+def gateway_explanation(payload: Any, *,
+                        request_id: str | None = None) -> dict[str, Any]:
+    """Project a /decide wire payload into a bounded, prompt-free routing log.
+
+    Only explicitly allowlisted fields are emitted. IDs must be non-sensitive,
+    caller-controlled identifiers, not prompts or credentials. Unknown values
+    are null, never invented zeroes. The selected pair may not be the first
+    ranked candidate; the comparison is with the first other ranked pair.
+    This describes a recommendation, not an executed request or a savings bill.
+    """
+    payload = payload if isinstance(payload, Mapping) else {}
+    model_id, backend_id = payload.get("model_id"), payload.get("backend_id")
+    valid_pair = isinstance(model_id, str) and isinstance(backend_id, str)
+    raw_candidates = payload.get("candidates")
+    candidates = raw_candidates if isinstance(raw_candidates, (list, tuple)) else ()
+    selected: Mapping[str, Any] | None = None
+    alternative: Mapping[str, Any] | None = None
+    for candidate in candidates:
+        if not isinstance(candidate, Mapping):
+            continue
+        model, backend = candidate.get("model_id"), candidate.get("backend_id")
+        if not isinstance(model, str) or not isinstance(backend, str):
+            continue
+        if valid_pair and (model, backend) == (model_id, backend_id):
+            if selected is None:
+                selected = candidate
+        elif alternative is None:
+            alternative = candidate
+        if selected is not None and alternative is not None:
+            break
+
+    raw_ttls = payload.get("ttl_by_segment")
+    ttls = {}
+    if isinstance(raw_ttls, Mapping):
+        for segment in _TTL_SEGMENTS:
+            ttl = _choice(raw_ttls.get(segment), ("5m", "1h"))
+            if ttl is not None:
+                ttls[segment] = ttl
+
+    def flag(key: str) -> bool | None:
+        value = payload.get(key)
+        return value if isinstance(value, bool) else None
+
+    return {
+        "schema": GATEWAY_EXPLANATION_FORMAT,
+        "request_id": _safe_id(request_id),
+        "model_id": _safe_id(model_id),
+        "backend_id": _safe_id(backend_id),
+        "workload": _choice(payload.get("workload"), _WORKLOADS),
+        "workload_source": _choice(payload.get("workload_source"), _WORKLOAD_SOURCES),
+        "workload_confidence": _finite(payload.get("workload_confidence")),
+        "is_first_turn": flag("is_first_turn"),
+        "reused_session": flag("reused_session"),
+        "switched": flag("switched"),
+        "stranded": flag("stranded"),
+        "ttl_recommendation": ttls,
+        "candidate_count": (len(candidates)
+                            if isinstance(raw_candidates, (list, tuple)) else None),
+        "selected": _candidate_explanation(selected),
+        "ranked_alternative": _candidate_explanation(alternative) if valid_pair else None,
+    }
 
 
 __all__ = [
     "TRACE_FORMAT", "DEFAULT_MAX_BYTES", "DEFAULT_MAX_FILES",
     "TraceSink", "decision_fields", "usage_fields",
+    "GATEWAY_EXPLANATION_FORMAT", "gateway_explanation",
 ]

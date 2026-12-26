@@ -97,8 +97,9 @@ def iter_events(path: str) -> Iterator[dict[str, Any]]:
 def summarize(path: str) -> dict[str, Any]:
     """One streaming pass -> the aggregate behind `trace summarize`/`report`.
 
-    Real cost and real latency live in USAGE events (the execution layer folds
-    provider counters back); decision events carry the pick and its estimate.
+    Usage events carry provider counters, cost priced off the cards (not a
+    billing export) and measured latency when available; decision events carry
+    the pick and its estimate.
     """
     events = Counter()
     mix: Counter = Counter()
@@ -107,7 +108,7 @@ def summarize(path: str) -> dict[str, Any]:
     sessions: Counter = Counter()
     first_ts = last_ts = None
     cost_total = 0.0
-    cache_read = cache_write = 0
+    cache_read = cache_write = cache_miss = 0
     latencies: list[float] = []
     reused = switched = 0
     outcome_sum = 0.0
@@ -133,7 +134,12 @@ def summarize(path: str) -> dict[str, Any]:
         elif event == "usage":
             cost_total += row.get("cost_usd") or 0.0
             cache_read += row.get("cache_read_tokens") or 0
-            cache_write += row.get("cache_write_tokens") or 0
+            writes = row.get("cache_write_tokens") or 0
+            cache_write += writes
+            misses = row.get("cache_miss_tokens")
+            # New adapters explicitly report misses, including unbilled misses
+            # on implicit caches. Older traces used cache writes as a proxy.
+            cache_miss += misses if misses is not None else writes
             lat = row.get("latency_ms")
             if isinstance(lat, (int, float)):
                 latencies.append(float(lat))
@@ -145,7 +151,7 @@ def summarize(path: str) -> dict[str, Any]:
             outcome_sum += value
             outcome_n += 1
 
-    cache_total = cache_read + cache_write
+    cache_total = cache_read + cache_miss
     return {
         "file": path,
         "first_ts": first_ts,
@@ -162,6 +168,7 @@ def summarize(path: str) -> dict[str, Any]:
         "cache": {
             "read_tokens": cache_read,
             "write_tokens": cache_write,
+            "miss_tokens": cache_miss,
             "hit_rate": round(cache_read / cache_total, 4) if cache_total else None,
         },
         "cost_usd": round(cost_total, 6),
