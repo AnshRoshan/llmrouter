@@ -33,12 +33,14 @@ separately in the integration epic.
   Also `min_cacheable_tokens`, `ttl_options` (distinct supported tiers
   drawn from `"5m"`, `"1h"`), `ttl_refreshes_on_hit`,
   `supports_mixed_ttl`, and `max_breakpoints`.
-  Mixed TTL needs both tiers and at least 2 breakpoints. Empty TTL tiers
-  require 0 breakpoints; for no cache discount, explicitly use neutral
+  Mixed TTL needs both tiers and at least 2 breakpoints. The current engine
+  may choose 5m, so 1h-only TTL declarations are rejected until that logic
+  supports them. Empty TTL tiers require 0 breakpoints; for no cache discount, explicitly use neutral
   read/write multipliers of 1. Implicit cache discounts can still be
   represented with zero explicit breakpoints. TTL is a recommendation,
   not a gateway-applied provider cache marker; this loader does not change
-  the engine's cache eligibility/affinity algorithms.
+  the engine's cache eligibility/affinity algorithms. The adapter must only
+  apply supported TTL tiers and ignore suggestions on a model with no tiers.
 - Backend required: `backend_id`, nonempty explicit `models` list of
   known model IDs, and `deployment` (one of `api`, `self_hosted`,
   `serverless`, `edge`; same enum for model metadata). Every configured
@@ -53,8 +55,10 @@ separately in the integration epic.
   and also apply that same discount in `cost_factor`.
 - IDs and tags are 1–128 identifier-shaped ASCII characters. They must
   designate non-sensitive configuration identifiers accepted by the gateway,
-  **never** secrets. Shape validation alone is not a credential scanner.
-  Counts and context values are integral, numeric quantities finite and
+  **never** secrets. URL delimiters, common URI scheme prefixes and
+  user-info-shaped strings such as `name:pass@host` are rejected; ordinary
+  model/version delimiters are allowed. Shape validation alone is not a
+  credential scanner. Counts and context values are integral, numeric quantities finite and
   nonnegative (integers up to 2,147,483,647; general float estimates up to
   1,000,000,000; unit intervals where specified). Context and concurrency,
   timeout and provided rate cap must be positive. Prices may be explicitly

@@ -11,6 +11,8 @@ export const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_NUMBER = 1_000_000_000;
 const MAX_INT = 2_147_483_647;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:/@+~%-]{0,127}$/;
+// Preserve ordinary model:version IDs, but reject common URI scheme prefixes.
+const URI_PREFIX = /^(?:https?|wss?|ftps?|file|data|mailto|ssh|s3|gs|urn|tel|ldaps?|redis|rediss|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqps?):/i;
 const MODEL_REQUIRED = [
   "model_id", "input_per_mtok", "output_per_mtok", "context_window",
   "supports_tools", "supports_vision", "quality_prior", "p50_latency_ms", "cache",
@@ -67,6 +69,10 @@ function id(value: unknown, field: string): string {
   if (typeof value !== "string" || ID.exec(value)?.[0] !== value) {
     throw new Error(FIELD(field, "expected non-sensitive identifier (1-128 ASCII characters)"));
   }
+  if (value.includes("://") || URI_PREFIX.test(value) ||
+      (value.includes("@") && value.split("@", 1)[0].includes(":"))) {
+    throw new Error(FIELD(field, "URL-like identifiers are not accepted"));
+  }
   return value;
 }
 function ids(value: unknown, field: string, nonempty = false): string[] {
@@ -95,6 +101,9 @@ function cache(value: unknown, field: string): CacheSemantics {
   const ttls = arr(row.ttl_options, field + ".ttl_options").map((v, i) =>
     choice(v, at(field + ".ttl_options", i), ["5m", "1h"]));
   if (new Set(ttls).size !== ttls.length) throw new Error(FIELD(field + ".ttl_options", "duplicate TTL"));
+  if (ttls.length > 0 && !ttls.includes("5m")) {
+    throw new Error(FIELD(field + ".ttl_options", "1h-only TTL is not supported"));
+  }
   const mixed = bool(row.supports_mixed_ttl, field + ".supports_mixed_ttl");
   const breakpoints = integer(row.max_breakpoints, field + ".max_breakpoints");
   if (mixed && (ttls.length !== 2 || breakpoints < 2)) {
@@ -203,6 +212,11 @@ function rejectDuplicateKeys(text: string): void {
 export function parseFleetJson(text: string): FleetRegistries {
   if (typeof text !== "string") throw new Error("fleet: expected JSON text");
   if (Buffer.byteLength(text, "utf8") > MAX_CONFIG_BYTES) throw new Error("fleet: JSON exceeds 1 MiB");
+  // JS strings can contain lone UTF-16 surrogates that Buffer silently replaces.
+  for (const ch of text) {
+    const cp = ch.charCodeAt(0);
+    if (ch.length === 1 && cp >= 0xd800 && cp <= 0xdfff) throw new Error("fleet: invalid UTF-8");
+  }
   let value: unknown;
   try { value = JSON.parse(text); }
   catch { throw new Error("fleet: invalid JSON"); }

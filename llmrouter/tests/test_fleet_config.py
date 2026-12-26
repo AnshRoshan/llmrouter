@@ -78,6 +78,12 @@ class FleetConfigTest(unittest.TestCase):
             lambda d: d["models"][0]["cache"].pop("write_mult_1h"),
             lambda d: d["models"][0]["cache"].update(ttl_options=["5m", "5m"]),
             lambda d: d["models"][0]["cache"].update(ttl_options=["5m"]),
+            lambda d: d["models"][0]["cache"].update(ttl_options=["1h"], supports_mixed_ttl=False,
+                                                       max_breakpoints=1),
+            lambda d: d["models"][0].update(model_id="https://user:pass@example.com"),
+            lambda d: d["models"][0].update(residency_tags=["file:/var/private"]),
+            lambda d: d["backends"][0].update(backend_id="user:pass@example.com"),
+            lambda d: d["backends"][0].update(backend_id="HTTP:example.com"),
             lambda d: d["models"][0].update(model_id="*"),
             lambda d: d["models"][0].update(model_id="model\n"),
             lambda d: d["models"].append(copy.deepcopy(d["models"][0])),
@@ -98,6 +104,24 @@ class FleetConfigTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_fleet(obj)
 
+    def test_url_like_identifiers_rejected_without_echo(self):
+        obj = config()
+        secret = "https://user:pass@example.com"
+        obj["models"][0]["model_id"] = secret
+        obj["backends"][0]["models"] = [secret]
+        with self.assertRaisesRegex(ValueError, "URL-like identifiers") as exc:
+            parse_fleet(obj)
+        self.assertNotIn(secret, str(exc.exception))
+
+    def test_identifiers_allow_explicit_model_versions_and_revisions(self):
+        obj = config()
+        obj["models"][0]["model_id"] = "provider/model:version"
+        obj["backends"][0]["models"] = ["provider/model:version"]
+        obj["backends"][0]["backend_id"] = "gateway/backend@revision"
+        prices, backends = parse_fleet(obj)
+        self.assertIsNotNone(prices.get("provider/model:version"))
+        self.assertIsNotNone(backends.spec("gateway/backend@revision"))
+
     def test_json_rejects_duplicates_escaped_keys_and_nonfinite(self):
         with self.assertRaisesRegex(ValueError, "duplicate JSON object field"):
             parse_fleet_json('{"schema": "test", "schema": "test"}')
@@ -107,6 +131,9 @@ class FleetConfigTest(unittest.TestCase):
             with self.assertRaises(ValueError) as exc:
                 parse_fleet_json(text)
             self.assertNotIn("do not print", str(exc.exception))
+        with self.assertRaisesRegex(ValueError, "invalid UTF-8") as exc:
+            parse_fleet_json('{"secret": "do not print\ud800"}')
+        self.assertNotIn("do not print", str(exc.exception))
         with self.assertRaisesRegex(ValueError, "exceeds"):
             parse_fleet_json(" " * (MAX_CONFIG_BYTES + 1))
 

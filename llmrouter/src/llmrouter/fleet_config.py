@@ -20,6 +20,9 @@ MAX_CONFIG_BYTES = 1024 * 1024
 _MAX_NUMBER = 1_000_000_000
 _MAX_INT = 2_147_483_647
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+~%-]{0,127}")
+# Preserve ordinary model:version IDs while rejecting URI-like credentials
+# and schemes that commonly identify a location/resource rather than a model.
+_URI_PREFIX = re.compile(r"^(?:https?|wss?|ftps?|file|data|mailto|ssh|s3|gs|urn|tel|ldaps?|redis|rediss|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|amqps?):", re.IGNORECASE)
 _MODEL_REQUIRED = (
     "model_id", "input_per_mtok", "output_per_mtok", "context_window",
     "supports_tools", "supports_vision", "quality_prior", "p50_latency_ms", "cache",
@@ -64,6 +67,9 @@ def _choice(value: Any, field: str, options: tuple[str, ...]) -> str:
 def _id(value: Any, field: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError(f"{field}: expected non-sensitive identifier (1-128 ASCII characters)")
+    if ("://" in value or _URI_PREFIX.match(value)
+            or ("@" in value and ":" in value.split("@", 1)[0])):
+        raise ValueError(f"{field}: URL-like identifiers are not accepted")
     return value
 
 
@@ -110,6 +116,8 @@ def _cache(value: Any, field: str) -> CacheSemantics:
                  for i, v in enumerate(_arr(obj["ttl_options"], f"{field}.ttl_options")))
     if len(set(ttls)) != len(ttls):
         raise ValueError(f"{field}.ttl_options: duplicate TTL")
+    if ttls and "5m" not in ttls:
+        raise ValueError(f"{field}.ttl_options: 1h-only TTL is not supported")
     mixed = _bool(obj["supports_mixed_ttl"], f"{field}.supports_mixed_ttl")
     breakpoints = _int(obj["max_breakpoints"], f"{field}.max_breakpoints")
     if mixed and (set(ttls) != {"5m", "1h"} or breakpoints < 2):
@@ -211,7 +219,11 @@ def _nonfinite(_value: str) -> None:
 def parse_fleet_json(text: str) -> tuple[PriceRegistry, BackendRegistry]:
     if not isinstance(text, str):
         raise ValueError("fleet: expected JSON text")
-    if len(text.encode("utf-8")) > MAX_CONFIG_BYTES:
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("fleet: invalid UTF-8") from None
+    if size > MAX_CONFIG_BYTES:
         raise ValueError("fleet: JSON exceeds 1 MiB")
     try:
         data = json.loads(text, object_pairs_hook=_unique_pairs, parse_constant=_nonfinite)

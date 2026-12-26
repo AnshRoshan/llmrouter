@@ -69,6 +69,11 @@ test("malformed fleet data fails closed", () => {
     d => delete d.models[0].cache.write_mult_1h,
     d => d.models[0].cache.ttl_options = ["5m", "5m"],
     d => d.models[0].cache.ttl_options = ["5m"],
+    d => Object.assign(d.models[0].cache, {ttl_options: ["1h"], supports_mixed_ttl: false, max_breakpoints: 1}),
+    d => d.models[0].model_id = "https://user:pass@example.com",
+    d => d.models[0].residency_tags = ["file:/var/private"],
+    d => d.backends[0].backend_id = "user:pass@example.com",
+    d => d.backends[0].backend_id = "HTTP:example.com",
     d => d.models[0].model_id = "*",
     d => d.models[0].model_id = "model\n",
     d => d.models.push({...d.models[0]}),
@@ -90,6 +95,25 @@ test("malformed fleet data fails closed", () => {
   });
 });
 
+test("URL-like identifiers rejected without echo", () => {
+  const obj = config();
+  const secret = "https://user:pass@example.com";
+  obj.models[0].model_id = secret;
+  obj.backends[0].models = [secret];
+  assert.throws(() => parseFleet(obj), err => err instanceof Error &&
+    /URL-like identifiers/.test(err.message) && !err.message.includes(secret));
+});
+
+test("identifiers allow explicit model versions and deployment revisions", () => {
+  const obj = config();
+  obj.models[0].model_id = "provider/model:version";
+  obj.backends[0].models = ["provider/model:version"];
+  obj.backends[0].backend_id = "gateway/backend@revision";
+  const {prices, backends} = parseFleet(obj);
+  assert.ok(prices.get("provider/model:version"));
+  assert.ok(backends.spec("gateway/backend@revision"));
+});
+
 test("JSON rejects duplicate escaped keys and nonfinite values", () => {
   assert.throws(() => parseFleetJson('{"schema": "test", "schema": "test"}'),
     /duplicate JSON object field/);
@@ -99,5 +123,7 @@ test("JSON rejects duplicate escaped keys and nonfinite values", () => {
     assert.throws(() => parseFleetJson(text), err => err instanceof Error &&
       !err.message.includes("do not print"));
   }
+  assert.throws(() => parseFleetJson('{"secret": "do not print\ud800"}'), err =>
+    err instanceof Error && err.message === "fleet: invalid UTF-8");
   assert.throws(() => parseFleetJson(" ".repeat(MAX_CONFIG_BYTES + 1)), /exceeds/);
 });
