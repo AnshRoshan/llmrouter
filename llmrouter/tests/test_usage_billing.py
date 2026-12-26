@@ -227,3 +227,42 @@ def test_delegation_uses_same_write_tier_cost_as_execution():
     pair = router.pairs.get("lead", "sidekick")
     assert pair.measured_cost_per_task == pytest.approx(.00565)
     assert result.tokens_used == 5_150
+
+
+def test_deepseek_hit_miss_only_cumulative_correction_to_zero():
+    old = _openai_usage({"prompt_cache_hit_tokens": 8_000, "prompt_cache_miss_tokens": 2_000})
+    new = _openai_usage({"prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 10_000})
+    merged = _merge_usage(old, new)
+    assert _buckets(merged) == (10_000, 0, 0)
+    assert merged.total_input_tokens == 10_000
+    assert merged.learning_miss_tokens == 10_000
+
+
+def test_anthropic_split_only_cumulative_correction_to_zero():
+    adapter = AnthropicAdapter()
+    first = adapter.parse_stream_event({"type": "message_start", "message": {
+        "usage": {"cache_creation": {"ephemeral_5m_input_tokens": 100,
+                                      "ephemeral_1h_input_tokens": 100}}
+    }}).usage
+    final = adapter.parse_stream_event({"type": "message_delta", "usage": {
+        "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}
+    }}).usage
+    merged = _merge_usage(first, final)
+    assert merged.cache_write_tokens == 0
+    assert merged.cache_write_1h_tokens == 0
+
+
+def test_anthropic_repeated_aggregate_write_count_preserves_known_split():
+    adapter = AnthropicAdapter()
+    first = adapter.parse_stream_event({"type": "message_start", "message": {
+        "usage": {"cache_creation_input_tokens": 200,
+                  "cache_creation": {"ephemeral_5m_input_tokens": 100,
+                                     "ephemeral_1h_input_tokens": 100}}
+    }}).usage
+    final = adapter.parse_stream_event({"type": "message_delta", "usage": {
+        "cache_creation_input_tokens": 200, "output_tokens": 3
+    }}).usage
+    merged = _merge_usage(first, final)
+    assert merged.cache_write_tokens == 200
+    assert merged.cache_write_1h_tokens == 100
+    assert merged.output_tokens == 3

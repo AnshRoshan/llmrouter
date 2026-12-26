@@ -137,7 +137,16 @@ def _merge_usage(old: Usage | None, new: Usage | None) -> Usage | None:
     # OpenAI-style cumulative usage updates contain an inclusive prompt total.
     # Replace all three normalized prompt buckets together, including zeros:
     # merging them independently can reintroduce overlap after a correction.
-    whole_prompt = new.raw is not None and new.raw.get("prompt_tokens") is not None
+    whole_prompt = new.raw is not None and (
+        new.raw.get("prompt_tokens") is not None
+        or (new.raw.get("prompt_cache_hit_tokens") is not None
+            and new.raw.get("prompt_cache_miss_tokens") is not None)
+    )
+    creation = (new.raw or {}).get("cache_creation")
+    has_write_split = isinstance(creation, Mapping) and (
+        "ephemeral_5m_input_tokens" in creation
+        or "ephemeral_1h_input_tokens" in creation
+    )
 
     def latest(a: int, b: int, key: str) -> int:
         # Anthropic puts input counters at message_start and output at
@@ -153,7 +162,7 @@ def _merge_usage(old: Usage | None, new: Usage | None) -> Usage | None:
         cache_read_tokens=(new.cache_read_tokens if whole_prompt else
                            latest(old.cache_read_tokens, new.cache_read_tokens,
                                   "cache_read_input_tokens")),
-        cache_write_tokens=(new.cache_write_tokens if whole_prompt else
+        cache_write_tokens=(new.cache_write_tokens if whole_prompt or has_write_split else
                             latest(old.cache_write_tokens, new.cache_write_tokens,
                                    "cache_creation_input_tokens")),
         model=new.model or old.model,
@@ -163,7 +172,8 @@ def _merge_usage(old: Usage | None, new: Usage | None) -> Usage | None:
         cache_write_1h_tokens=(new.cache_write_1h_tokens if whole_prompt
                                or new.cache_write_1h_tokens is not None
                                or (new.raw is not None
-                                   and "cache_creation_input_tokens" in new.raw)
+                                   and "cache_creation_input_tokens" in new.raw
+                                   and new.cache_write_tokens != old.cache_write_tokens)
                                else old.cache_write_1h_tokens),
     )
 
