@@ -501,6 +501,25 @@ from llmrouter import Router, QualityModel
 router = Router.with_defaults(anthropic_key=..., quality_model=QualityModel.load("quality.json"))
 ```
 
+**Attribute feedback to the decision being judged.** For immediate feedback,
+`router.report_feedback("session-a", misrouted=False)` labels the latest
+decision when its explicit session ID matches. If another request has run,
+supply the original SDK request and its matching decision instead:
+
+```python
+decision = router.decide(request)  # request.session_id == "session-a"
+# Later, after other requests:
+router.report_feedback("session-a", misrouted=False, request=request, decision=decision)
+```
+
+The caller is responsible for matching the exact turn; an explicit session ID
+alone is not a turn ID. An uncorrelated report still counts toward the aggregate
+misroute statistic when applicable but produces no training or feedback trace
+row. This intentionally replaces the old fallback to an unrelated last request.
+The router keeps no additional per-session prompt history. A decision label
+is not a receipt for actual provider delivery. This is the Python SDK's offline
+training path, not an HTTP session or gateway authorization API.
+
 The blend is `quality = clamp(prior + λ·(b + w·x))` with `λ = n/(n+k)`:
 a model with no feedback behaves exactly like before; the learned delta only
 talks as loudly as its sample count earns. The feature vector is 17 bounded

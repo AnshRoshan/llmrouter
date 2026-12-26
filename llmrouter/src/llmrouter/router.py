@@ -170,7 +170,10 @@ class Router:
         self._misroutes = 0
         self._delegations = 0
         self._last_decision: Decision | None = None
-        self._last_user_text = ""
+        # At most the last observation, recorded as one unit even when
+        # asynchronous completions finish in a different order. Never keep
+        # an additional per-session prompt index or put prompt text in state.
+        self._feedback_context: tuple[Decision, str] | None = None
         #: Feedback records awaiting training (the learning loop's outbox).
         #: Bounded so a long-running router cannot grow it without limit; the
         #: oldest records are the least relevant when the traffic mix shifts.
@@ -502,11 +505,14 @@ class Router:
             raise ValueError("request identity does not match configured router")
         session = self.sessions.touch(req.sticky_key())
         decision = self.engine_decide(req, session, at_utc=at_utc)
-        self._last_decision = decision
-        self._last_user_text = req.first_user_text()
+        self._remember_decision(req, decision)
         if self._trace is not None:
             self._trace.write("decision", decision_fields(req, decision))
         return decision
+
+    def _remember_decision(self, req: RoutingRequest, decision: Decision) -> None:
+        self._last_decision = decision
+        self._feedback_context = (decision, req.first_user_text()) if req.session_id else None
 
     def engine_decide(self, req: RoutingRequest,
                       session: SessionPolicy | None,
@@ -628,12 +634,12 @@ class Router:
             health.record_success(latency_ms)
             self._learn(decision, completion.usage, req, latency_ms=latency_ms)
             self._last_attempts = attempt + 1
-            self._last_decision = replace(
+            self._remember_decision(req, replace(
                 decision,
                 cache_read_tokens=completion.usage.cache_read_tokens,
                 cache_write_tokens=completion.usage.cache_write_tokens,
                 latency_ms=latency_ms,
-            )
+            ))
             return completion
 
         raise RouterError(
@@ -782,12 +788,12 @@ class Router:
             self._learn(decision, completion.usage, req,
                         latency_ms=completion.latency_ms)
             self._last_attempts = attempt + 1
-            self._last_decision = replace(
+            self._remember_decision(req, replace(
                 decision,
                 cache_read_tokens=completion.usage.cache_read_tokens,
                 cache_write_tokens=completion.usage.cache_write_tokens,
                 latency_ms=completion.latency_ms,
-            )
+            ))
             yield StreamChunk(completion=completion)
             return
 
@@ -1187,31 +1193,42 @@ class Router:
             self._trace.close()
 
     def report_feedback(self, session_id: str, *, misrouted: bool,
-                        expected_model: str | None = None) -> None:
-        """Record a human/eval judgement.
+                        expected_model: str | None = None,
+                        request: RoutingRequest | None = None,
+                        decision: Decision | None = None) -> None:
+        """Report a human judgement; export a training row only when attributable.
 
-        This closes the loop: every report becomes a training sample for the
-        learned quality heads (`export_feedback` -> `llmrouter train` ->
-        `QualityModel.load` -> pass it back to the Router). `expected_model`
-        turns the pair (expected, chosen) into a preference row automatically.
+        Without explicit context this labels only the router's latest decision
+        and only if its explicit session ID matches. For delayed feedback supply the original
+        request and the decision the caller is judging. The caller owns
+        turn-level correlation; session keys alone do not identify a turn.
+        This records a judgement about that decision, not proof of execution.
         """
+        if (request is None) != (decision is None):
+            raise ValueError("supply both the original request and decision")
+        key = f"sid:{session_id}"
+        if request is not None and decision is not None:
+            if (not session_id or request.session_id != session_id
+                    or request.identity != self.identity or decision.identity != self.identity
+                    or decision.session_key != key or decision.sticky_key != key):
+                raise ValueError("feedback context does not match the session or router identity")
+            context = (decision, request.first_user_text())
+        else:
+            context = self._feedback_context
+            if context is not None and context[0].session_key != key:
+                context = None
+
+        # The existing aggregate counts reported misroutes. An uncorrelated
+        # report can count here, but cannot supply a labelled model/text row.
         if misrouted:
             self._misroutes += 1
-        session = self.sessions.peek(f"sid:{session_id}")
-        chosen = session.pinned_model if session else (
-            self._last_decision.model_id if self._last_decision else None
-        )
-        if chosen is None:
-            return  # nothing to attribute the judgement to
-        workload = session.workload if session else (
-            self._last_decision.workload if self._last_decision else None
-        )
+        if context is None:
+            return
+        target, text = context
+        chosen = target.model_id
         row: dict[str, object] = {
-            "text": self._last_user_text,
-            "session_id": session_id,
+            "text": text, "session_id": session_id, "workload": target.workload.value,
         }
-        if workload is not None:
-            row["workload"] = workload.value
         if expected_model and misrouted:
             row.update({"model_a": expected_model, "model_b": chosen,
                         "winner": "a"})
