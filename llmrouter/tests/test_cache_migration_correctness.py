@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
 import unittest
 
 from llmrouter import (
@@ -248,6 +250,54 @@ class WeightedMigrationTests(unittest.TestCase):
         self.assertTrue(d.switched)
         self.assertFalse(d.stranded)
         self.assertEqual(d.ttl_by_segment[SegmentKind.SYSTEM], "1h")
+
+
+class SharedEconomicsOracleTests(unittest.TestCase):
+    def test_integer_microdollar_oracle(self):
+        fixture = json.loads((Path(__file__).parent / "fixtures" /
+                              "cache-economics.json").read_text(encoding="utf-8"))
+
+        def make_card(name):
+            spec = fixture["cards"][name]
+            return PriceCard(name, spec["input_per_mtok"], 1, CacheSemantics(
+                read_mult=spec["read_mult"], write_mult_5m=spec["write_mult_5m"],
+                write_mult_1h=spec["write_mult_1h"], min_cacheable_tokens=spec["minimum"],
+                ttl_options=("5m", "1h"), supports_mixed_ttl=True),
+                off_peak_input_mult=spec.get("off_peak_input_mult", 1),
+                peak_windows_utc=tuple(tuple(w) for w in spec.get("peak_windows_utc", [])))
+
+        for row in fixture["cases"]:
+            cur, tgt = make_card(row["cur"]), make_card(row["tgt"])
+            n_tokens = row["prefix_tokens"]
+            stamp = (datetime.fromisoformat(row["at_utc"].replace("Z", "+00:00"))
+                     if row["at_utc"] else None)
+            price = dict(at_utc=stamp, current_cold=row["current_cold"],
+                         cur_write_1h_tokens=row["cur_write_1h_tokens"],
+                         tgt_write_1h_tokens=row["tgt_write_1h_tokens"],
+                         cur_cost_factor=row["cur_factor"], tgt_cost_factor=row["tgt_factor"])
+            expected = row["expected"]
+            cr, cw, tr, tw = expected["rates_micro_usd"]
+            fraction = expected["following_reads"]
+            r_star = float("inf") if fraction == "infinity" else fraction[0] / fraction[1]
+            for turns, should_switch in expected["horizons"]:
+                with self.subTest(case=row["name"], turns=turns):
+                    for model, read, write, long_tokens, factor in (
+                            (cur, cr, cw, row["cur_write_1h_tokens"], row["cur_factor"]),
+                            (tgt, tr, tw, row["tgt_write_1h_tokens"], row["tgt_factor"])):
+                        # Sum the hand-derived integer charges, not the runtime's rates.
+                        total = 0 if turns <= 0 else write + (turns - 1) * read
+                        self.assertAlmostEqual(prefix_cost(model, n_tokens, turns,
+                            at_utc=stamp, write_1h_tokens=long_tokens, cost_factor=factor),
+                            total / 1_000_000, places=12)
+                    verdict = evaluate_switch(cur, tgt, n_tokens, turns, **price)
+                    self.assertAlmostEqual(break_even_turns(cur, tgt, n_tokens, **price), r_star)
+                    self.assertAlmostEqual(verdict.break_even_turns, r_star)
+                    self.assertEqual(verdict.turns_remaining, turns)
+                    self.assertEqual(verdict.should_switch, should_switch)
+                    extra = tw - (cw if row["current_cold"] else cr) if cr > tr else 0
+                    saving = cr - tr if cr > tr else 0
+                    self.assertAlmostEqual(verdict.one_time_cost_usd, extra / 1_000_000, places=12)
+                    self.assertAlmostEqual(verdict.per_turn_saving_usd, saving / 1_000_000, places=12)
 
 
 if __name__ == "__main__":
