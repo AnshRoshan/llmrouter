@@ -60,11 +60,20 @@ export class PriceCard {
     p50LatencyMs;
     tokenEfficiency;
     reworkFactor;
+    offPeakInputMult;
+    peakWindowsUtc;
+    peakWeekdaysOnly;
     constructor(modelId, inputPerMtok, outputPerMtok, cache = new CacheSemantics(), contextWindow = 200_000, supportsTools = true, supportsVision = false, deployment = DeploymentClass.Api, residencyTags = new Set(), 
     /** Quality prior per workload class. Placeholders — calibrate on YOUR traffic. */
     qualityPrior = {}, p50LatencyMs = 800.0, 
     /** Price-per-task factors (Cognition's Fusion finding). */
-    tokenEfficiency = 1.0, reworkFactor = 1.0) {
+    tokenEfficiency = 1.0, reworkFactor = 1.0, 
+    /** Input-price multiplier outside peakWindowsUtc (DeepSeek: 0.5). */
+    offPeakInputMult = 1.0, 
+    /** Peak windows in minutes-since-midnight UTC, [start, end). */
+    peakWindowsUtc = [], 
+    /** True: weekends are always off-peak (DeepSeek's schedule). */
+    peakWeekdaysOnly = true) {
         this.modelId = modelId;
         this.inputPerMtok = inputPerMtok;
         this.outputPerMtok = outputPerMtok;
@@ -78,6 +87,9 @@ export class PriceCard {
         this.p50LatencyMs = p50LatencyMs;
         this.tokenEfficiency = tokenEfficiency;
         this.reworkFactor = reworkFactor;
+        this.offPeakInputMult = offPeakInputMult;
+        this.peakWindowsUtc = peakWindowsUtc;
+        this.peakWeekdaysOnly = peakWeekdaysOnly;
     }
     /** Effective cost per TASK relative to sticker price per token. */
     get taskCostMultiplier() {
@@ -86,17 +98,38 @@ export class PriceCard {
     quality(workload) {
         return this.qualityPrior[workload] ?? 0.5;
     }
-    inputCost(tokens) {
-        return (tokens / 1_000_000) * this.inputPerMtok;
+    /** True when atUtc (must be UTC) falls inside a peak window. */
+    isPeak(atUtc) {
+        if (this.peakWindowsUtc.length === 0)
+            return false;
+        if (this.peakWeekdaysOnly && (atUtc.getUTCDay() === 0 || atUtc.getUTCDay() === 6)) {
+            return false;
+        }
+        const minuteOfDay = atUtc.getUTCHours() * 60 + atUtc.getUTCMinutes();
+        return this.peakWindowsUtc.some(([start, end]) => start <= minuteOfDay && minuteOfDay < end);
+    }
+    /** Input-price multiplier at atUtc. null means "deterministic": callers
+     *  who do not opt into time-of-day pricing get list price. */
+    inputMultiplier(atUtc = null) {
+        if (atUtc === null || this.peakWindowsUtc.length === 0 || this.isPeak(atUtc)) {
+            return 1.0;
+        }
+        return this.offPeakInputMult;
+    }
+    effectiveInputPerMtok(atUtc = null) {
+        return this.inputPerMtok * this.inputMultiplier(atUtc);
+    }
+    inputCost(tokens, atUtc = null) {
+        return (tokens / 1_000_000) * this.effectiveInputPerMtok(atUtc);
     }
     outputCost(tokens) {
         return (tokens / 1_000_000) * this.outputPerMtok;
     }
-    cacheReadCost(tokens) {
-        return this.inputCost(tokens) * this.cache.readMult;
+    cacheReadCost(tokens, atUtc = null) {
+        return this.inputCost(tokens, atUtc) * this.cache.readMult;
     }
-    cacheWriteCost(tokens, ttl = "5m") {
-        return this.inputCost(tokens) * this.cache.writeMult(ttl);
+    cacheWriteCost(tokens, ttl = "5m", atUtc = null) {
+        return this.inputCost(tokens, atUtc) * this.cache.writeMult(ttl);
     }
 }
 // Verified 2026-09-12 against primary docs.
@@ -104,6 +137,24 @@ export const ANTHROPIC_CACHE = new CacheSemantics(0.10, 1.25, 2.0, 1024, ["5m", 
 export const ANTHROPIC_CACHE_SMALL = new CacheSemantics(0.10, 1.25, 2.0, 4096, ["5m", "1h"], true, true, 4, null);
 export const OPENAI_CACHE_LEGACY = new CacheSemantics(0.50, 1.0, 1.0, 1024, ["5m"], true, false, 0, "prompt_cache_key");
 export const OPENAI_CACHE_CURRENT = new CacheSemantics(0.10, 1.0, 1.0, 1024, ["5m"], true, false, 0, "prompt_cache_key");
+// GPT-5.6-era OpenAI: explicit cache-write pricing (input / cache-read /
+// cache-write buckets). The 1.25x magnitude is a PLACEHOLDER — override with
+// the number on your invoice.
+export const OPENAI_CACHE_WRITE = new CacheSemantics(0.10, 1.25, 1.25, 1024, ["5m"], true, false, 0, "prompt_cache_key");
+// DeepSeek: hit tokens ~30x cheaper than misses (readMult ~= 1/30), no write
+// premium, caches form from 64-token prefixes.
+export const DEEPSEEK_CACHE = new CacheSemantics(1 / 30, 1.0, 1.0, 64, ["5m"], true, false, 0, null);
+// DeepSeek peak/off-peak billing: off-peak input is HALF of peak. Windows are
+// 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri; everything else (including all of
+// Saturday and Sunday) is off-peak. Minutes-since-midnight UTC.
+export const DEEPSEEK_OFF_PEAK_MULT = 0.5;
+export const DEEPSEEK_PEAK_WINDOWS_UTC = [
+    [60, 240], [360, 600],
+];
+// Gemini: implicit caching 90% off, 2048-token minimum prefix, 5m TTL.
+export const GEMINI_CACHE = new CacheSemantics(0.10, 1.0, 1.0, 2048, ["5m"], true, false, 0, null);
+// Kimi (Moonshot): billed cache-hit tier around 80% off list (0.20 tier).
+export const KIMI_CACHE = new CacheSemantics(0.20, 1.0, 1.0, 1024, ["5m"], true, false, 0, null);
 export const SELF_HOSTED_CACHE = new CacheSemantics(1.0, 1.0, 1.0, 512, [], false, false, 0, null);
 /** Bundled defaults. $ figures are illustrative; multipliers are verified. */
 export function defaultPriceCards() {
@@ -117,6 +168,12 @@ export function defaultPriceCards() {
         new PriceCard("gpt-frontier-class", 5.0, 20.0, OPENAI_CACHE_CURRENT, 200_000, true, true, DeploymentClass.Api, new Set(), strong, 1000),
         new PriceCard("gpt-legacy-class", 2.5, 10.0, OPENAI_CACHE_LEGACY, 200_000, true, false, DeploymentClass.Api, new Set(), mid, 800),
         new PriceCard("gpt-mini-class", 0.75, 3.0, OPENAI_CACHE_CURRENT, 200_000, true, false, DeploymentClass.Api, new Set(), weak, 450),
+        // 2026-10 additions: the cache-economics leaders. Bundled but NOT wired
+        // into the default backends (which serve only the claude*/gpt* prefixes) —
+        // they become candidates the moment you register a backend for them.
+        new PriceCard("deepseek-class", 0.30, 1.20, DEEPSEEK_CACHE, 128_000, true, false, DeploymentClass.Api, new Set(), weak, 900, 1.0, 1.0, DEEPSEEK_OFF_PEAK_MULT, DEEPSEEK_PEAK_WINDOWS_UTC, true),
+        new PriceCard("gemini-class", 1.50, 7.50, GEMINI_CACHE, 1_000_000, true, true, DeploymentClass.Api, new Set(), mid, 700),
+        new PriceCard("kimi-class", 0.75, 3.50, KIMI_CACHE, 256_000, true, false, DeploymentClass.Api, new Set(), weak, 850),
     ];
     return new Map(cards.map((c) => [c.modelId, c]));
 }

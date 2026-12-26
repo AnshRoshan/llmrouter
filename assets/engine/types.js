@@ -4,11 +4,11 @@
  * This is the TypeScript port of the Python decision layer
  * (`llmrouter/src/llmrouter`). Formulas, thresholds and defaults are kept
  * identical on purpose: the two packages must make the SAME decision for the
- * SAME request and price cards. Where a hash is involved (fingerprints, sticky
- * keys) the digest differs between runtimes by design — a sticky key is only
- * ever compared within one process.
+ * SAME request and price cards. Legacy identity digests differ by runtime;
+ * operator-selected canonical-v2 gives matching derived IDs.
  */
 import { hash16 } from "./hash.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, canonicalDigest, canonicalEncode } from "./canonical_identity.js";
 // --------------------------------------------------------------------------- //
 // Enums
 // --------------------------------------------------------------------------- //
@@ -88,7 +88,8 @@ export class RoutingRequest {
     clientId;
     constraints;
     tags;
-    constructor(messages, workload = null, sessionId = null, agentProfile = null, tools = [], retrieved = [], tags = new Set(), constraints = DEFAULT_CONSTRAINTS, expectedTurns = null, expectedGapS = null, expectedGenerationS = null, clientId = null) {
+    identity;
+    constructor(messages, workload = null, sessionId = null, agentProfile = null, tools = [], retrieved = [], tags = new Set(), constraints = DEFAULT_CONSTRAINTS, expectedTurns = null, expectedGapS = null, expectedGenerationS = null, clientId = null, identity = DEFAULT_IDENTITY) {
         this.messages = messages;
         this.workload = workload;
         this.sessionId = sessionId;
@@ -102,6 +103,38 @@ export class RoutingRequest {
         this.tags =
             tags instanceof Set ? tags : new Set(tags);
         this.constraints = constraints;
+        validateAllowedPairShape(this.constraints.allowedPairs);
+        this.identity = identityConfig(identity.scheme, identity.namespace);
+        if (this.identity.scheme === CANONICAL_V2) {
+            if ([this.clientId, this.agentProfile, this.sessionId].some(v => v !== null && typeof v !== "string")) {
+                throw new Error("canonical identity IDs must be strings");
+            }
+            if (this.messages.some(m => typeof m.role !== "string" ||
+                (typeof m.content !== "string" && !Array.isArray(m.content)))) {
+                throw new Error("canonical identity messages require JSON content");
+            }
+            for (const m of this.messages)
+                if (Array.isArray(m.content)) {
+                    if (m.content.some(block => typeof block !== "string" &&
+                        (typeof block !== "object" || block === null || Array.isArray(block)))) {
+                        throw new Error("canonical identity content blocks require JSON objects or strings");
+                    }
+                }
+            if (this.tools.some(tool => typeof tool !== "object" || tool === null || Array.isArray(tool))) {
+                throw new Error("canonical identity tools require JSON objects");
+            }
+            canonicalEncode([this.sessionId, this.clientId, this.agentProfile,
+                this.messages.map(m => [m.role, m.content]), this.tools]);
+            // Validate digest frames and their extra nesting before mutation.
+            this.stickyKey();
+            this.promptFingerprint();
+            this.invalidatorsFingerprint();
+        }
+    }
+    canonicalApplication() {
+        return [this.identity.namespace, this.agentProfile,
+            this.messages.filter(m => m.role === "system" || m.role === "developer").map(m => [m.role, m.content]),
+            this.tools];
     }
     /** Number of prior user turns. 1 == first turn of a conversation. */
     get turnIndex() {
@@ -131,6 +164,8 @@ export class RoutingRequest {
     }
     /** Hash of the stable part of the prompt: system text + tool schemas. */
     promptFingerprint() {
+        if (this.identity.scheme === CANONICAL_V2)
+            return "pf2:" + canonicalDigest("prompt", this.canonicalApplication());
         return hash16(`${this.systemText()}\x00${stableJson(this.tools)}`);
     }
     /**
@@ -138,23 +173,42 @@ export class RoutingRequest {
      * OUTSIDE the prefix text: tool schemas and image presence (Rule F).
      */
     invalidatorsFingerprint() {
+        if (this.identity.scheme === CANONICAL_V2)
+            return "iv2:" + canonicalDigest("invalidators", [this.canonicalApplication(), this.hasImages()]);
         return hash16(`${stableJson(this.tools)}\x00${this.hasImages() ? 1 : 0}`);
     }
     /** Session key WITHOUT requiring the caller to send a session id. */
     stickyKey() {
         if (this.sessionId)
             return `sid:${this.sessionId}`;
+        if (this.identity.scheme === CANONICAL_V2) {
+            const app = this.canonicalApplication();
+            const firstContent = this.messages.find(m => m.role === "user")?.content ?? "";
+            return firstContent.length > 0
+                ? "ctx2:" + canonicalDigest("context", [app, this.clientId, firstContent])
+                : "fp2:" + canonicalDigest("fallback", [app, this.clientId]);
+        }
         const first = this.firstUserText();
         if (first)
             return `ctx:${hash16(first)}`;
         return `fp:${this.promptFingerprint()}:${this.clientId ?? "anon"}`;
     }
+    allowsPair(modelId, backendId) {
+        const pairs = this.constraints.allowedPairs;
+        return pairs === undefined
+            || pairs.some((p) => p.modelId === modelId && p.backendId === backendId);
+    }
     /** Wire form for the HTTP decide endpoint — snake_case, mirrors Python
      *  RoutingRequest.from_payload exactly. */
-    static fromPayload(obj) {
+    static fromPayload(obj, identity = DEFAULT_IDENTITY) {
         const rawMessages = obj.messages;
         if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
             throw new Error("payload needs a non-empty 'messages' array");
+        }
+        if (identity.scheme === CANONICAL_V2 && rawMessages.some((m) => typeof m !== "object" || m === null || Array.isArray(m)
+            || ("role" in m && typeof m.role !== "string")
+            || ("content" in m && typeof m.content !== "string" && !Array.isArray(m.content)))) {
+            throw new Error("canonical identity messages require JSON roles and content");
         }
         const messages = rawMessages.map((m) => new Message(String(m.role ?? "user"), m.content ?? ""));
         const workload = workloadFromName(obj.workload);
@@ -166,9 +220,41 @@ export class RoutingRequest {
             residencyTags: new Set((c.residency_tags ?? []).map(String)),
             requireTools: !!c.require_tools,
             allowedModels: new Set((c.allowed_models ?? []).map(String)),
+            ...("allowed_pairs" in c
+                ? { allowedPairs: allowedPairsFromPayload(c.allowed_pairs) } : {}),
         };
-        return new RoutingRequest(messages, workload, obj.session_id ?? null, obj.agent_profile ?? null, (obj.tools ?? []).map((t) => t), (obj.retrieved ?? []).map(String), new Set((obj.tags ?? []).map(String)), constraints, obj.expected_turns ?? null, obj.expected_gap_s ?? null, obj.expected_generation_s ?? null, obj.client_id ?? null);
+        return new RoutingRequest(messages, workload, obj.session_id ?? null, obj.agent_profile ?? null, (obj.tools ?? []).map((t) => t), (obj.retrieved ?? []).map(String), new Set((obj.tags ?? []).map(String)), constraints, obj.expected_turns ?? null, obj.expected_gap_s ?? null, obj.expected_generation_s ?? null, obj.client_id ?? null, identity);
     }
+}
+function validPairId(value) {
+    return typeof value === "string" && [...value].length > 0 && [...value].length <= 256
+        && !/[\x00-\x1f\x7f]/.test(value)
+        && ![...value].some((ch) => ch.codePointAt(0) >= 0xd800 && ch.codePointAt(0) <= 0xdfff);
+}
+export function validateAllowedPairShape(value) {
+    if (value === undefined)
+        return;
+    if (!Array.isArray(value))
+        throw new Error("constraints.allowed_pairs must be an array");
+    for (const pair of value) {
+        if (!pair || typeof pair !== "object" || Array.isArray(pair)
+            || !validPairId(pair.modelId) || !validPairId(pair.backendId)) {
+            throw new Error("allowed_pairs must contain non-empty model/backend IDs");
+        }
+    }
+}
+function allowedPairsFromPayload(raw) {
+    if (!Array.isArray(raw))
+        throw new Error("constraints.allowed_pairs must be an array");
+    const pairs = raw.map((item) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)
+            || Object.keys(item).length !== 2 || !("model_id" in item) || !("backend_id" in item)) {
+            throw new Error("allowed_pairs items must contain model_id and backend_id");
+        }
+        return { modelId: item.model_id, backendId: item.backend_id };
+    });
+    validateAllowedPairShape(pairs);
+    return pairs;
 }
 function workloadFromName(value) {
     if (typeof value !== "string" || value.length === 0)
@@ -204,7 +290,10 @@ export class Decision {
     ttlBySegment;
     candidates;
     reasons;
-    constructor(modelId, backendId, workload, workloadSource, workloadConfidence, stickyKey, sessionKey, isFirstTurn, reusedSession, switched, stranded, ttlBySegment, candidates, reasons) {
+    identity;
+    constructor(modelId, backendId, workload, workloadSource, workloadConfidence, stickyKey, sessionKey, isFirstTurn, reusedSession, switched, stranded, ttlBySegment, candidates, reasons, 
+    // Local provenance only. toPayload deliberately omits this config.
+    identity = DEFAULT_IDENTITY) {
         this.modelId = modelId;
         this.backendId = backendId;
         this.workload = workload;
@@ -219,6 +308,7 @@ export class Decision {
         this.ttlBySegment = ttlBySegment;
         this.candidates = candidates;
         this.reasons = reasons;
+        this.identity = identity;
     }
     /** The full auditable decision — every decision reports why. */
     explain() {

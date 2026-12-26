@@ -12,10 +12,130 @@
  */
 import { nowMonotonic } from "./clock.js";
 import { affinityPrior, pickBackend, SessionPolicy, SessionStore, } from "./affinity.js";
-import { chooseTtlBySegment, evaluateSwitch, } from "./economics.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig } from "./canonical_identity.js";
+import { chooseTtlBySegment, evaluateSwitch, prefixCost, } from "./economics.js";
 import { extractFeatures } from "./learning.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
-import { Decision, SegmentKind, WorkloadClass, } from "./types.js";
+import { Decision, SegmentKind, WorkloadClass, WorkloadSource, } from "./types.js";
+import { validateAllowedPairShape } from "./types.js";
+/** Count code points like Python's len, not UTF-16 units. */
+function textChars(value) {
+    return [...value].length;
+}
+const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text"]);
+const TOOL_CALL_TYPES = new Set(["tool_use", "tool_call", "function_call", "function"]);
+const TOOL_RESULT_TYPES = new Set(["tool_result", "tool_output", "function_call_output"]);
+const NON_TEXT_BLOCK_TYPES = new Set([
+    "image", "image_url", "input_image", "audio", "input_audio", "audio_url",
+    "video", "input_video", "document", "file", "input_file", "binary",
+]);
+const KNOWN_BLOCK_TYPES = new Set([
+    ...TEXT_BLOCK_TYPES, ...TOOL_CALL_TYPES, ...TOOL_RESULT_TYPES, ...NON_TEXT_BLOCK_TYPES,
+]);
+const CONTROL_ROLES = new Set(["system", "developer"]);
+const INPUT_ROLES = new Set(["user", "tool", "function"]);
+function asObject(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? value : undefined;
+}
+function compactText(value) {
+    return value == null ? "" : typeof value === "string" ? value : JSON.stringify(value) ?? "";
+}
+/** Distinguish typed tool-result block arrays from literal JSON output. */
+function isContentArray(values) {
+    const pending = [...values];
+    while (pending.length > 0) {
+        const value = pending.pop();
+        const kind = asObject(value)?.type;
+        if (typeof kind === "string" && KNOWN_BLOCK_TYPES.has(kind))
+            return true;
+        if (Array.isArray(value))
+            for (const item of value)
+                pending.push(item);
+    }
+    return false;
+}
+/** Text-only heuristic: count known tool-call text and nested result text,
+ * not raw modality representations. Plain structured tool output and call
+ * arguments are approximated as compact JSON; actual provider usage wins. */
+function estimateText(message) {
+    if (typeof message.content === "string")
+        return message.content;
+    const parts = [];
+    const pending = Array.from(message.content, (value) => ({ value, mode: "block" })).reverse();
+    while (pending.length > 0) {
+        const { value, mode } = pending.pop();
+        if (value == null)
+            continue;
+        if (typeof value === "string") {
+            if (value)
+                parts.push(value);
+            continue;
+        }
+        if (Array.isArray(value)) {
+            if (mode === "result_block" || isContentArray(value)) {
+                for (let i = value.length - 1; i >= 0; i--)
+                    pending.push({ value: value[i], mode: "result_block" });
+            }
+            else
+                parts.push(compactText(value));
+            continue;
+        }
+        const block = asObject(value);
+        if (block === undefined) {
+            parts.push(compactText(value));
+            continue;
+        }
+        const kind = block.type;
+        if (typeof kind === "string" && TEXT_BLOCK_TYPES.has(kind)) {
+            if (typeof block.text === "string" && block.text)
+                parts.push(block.text);
+        }
+        else if (typeof kind === "string" && TOOL_CALL_TYPES.has(kind)) {
+            const fn = asObject(block.function) ?? {};
+            const name = block.name || fn.name;
+            if (typeof name === "string" && name)
+                parts.push(name);
+            const args = Object.hasOwn(block, "input") ? block.input
+                : Object.hasOwn(block, "arguments") ? block.arguments : fn.arguments;
+            if (args != null) {
+                const text = compactText(args);
+                if (text)
+                    parts.push(text);
+            }
+        }
+        else if (typeof kind === "string" && TOOL_RESULT_TYPES.has(kind)) {
+            pending.push({ value: Object.hasOwn(block, "content") ? block.content : block.output, mode: "result" });
+        }
+        else if (typeof kind === "string" && NON_TEXT_BLOCK_TYPES.has(kind)) {
+            continue;
+        }
+        else if (mode === "result" || (mode === "result_block" && kind == null)) {
+            parts.push(compactText(value));
+        }
+    }
+    return parts.join("\n");
+}
+/** Conservative contiguous message prefix before the newest input group.
+ * Leading controls may be stable; trailing system/developer inputs are not. */
+function prefixBoundary(messages) {
+    let leading = 0;
+    while (leading < messages.length && CONTROL_ROLES.has(messages[leading].role))
+        leading++;
+    for (let i = messages.length - 1; i >= leading; i--) {
+        const role = messages[i].role;
+        if (CONTROL_ROLES.has(role))
+            continue;
+        let boundary = i;
+        if (INPUT_ROLES.has(role)) {
+            while (boundary > leading && (INPUT_ROLES.has(messages[boundary - 1].role)
+                || CONTROL_ROLES.has(messages[boundary - 1].role)))
+                boundary--;
+        }
+        return boundary;
+    }
+    return leading;
+}
 export const DEFAULT_WEIGHTS = {
     quality: 1.0,
     cost: 1.0,
@@ -37,14 +157,22 @@ export class PolicyEngine {
     resolver;
     config;
     sessions;
+    /** Total decisions made since construction — the /metrics decisions counter
+     *  (Python's Router tracks the same counter on its side of the facade). */
+    decisionCount = 0;
+    identity;
     /** Offline-trained quality heads (optional). When set, the quality term is
      *  prior + shrunk learned delta, identical to the Python engine. */
     qualityModel = null;
-    constructor(prices, backends, resolver = new WorkloadResolver(), config = DEFAULT_CONFIG, sessions = null, qualityModel = null) {
+    constructor(prices, backends, resolver = new WorkloadResolver(), config = DEFAULT_CONFIG, sessions = null, qualityModel = null, identity = DEFAULT_IDENTITY) {
         this.prices = prices;
         this.backends = backends;
         this.resolver = resolver;
         this.config = config;
+        this.identity = identityConfig(identity.scheme, identity.namespace);
+        if (this.identity.scheme === CANONICAL_V2 && sessions !== null) {
+            throw new Error("canonical-v2 requires a new engine-owned session store");
+        }
         this.sessions = sessions ?? new SessionStore();
         this.qualityModel = qualityModel;
     }
@@ -57,47 +185,121 @@ export class PolicyEngine {
     // ------------------------------------------------------------------ //
     // feature estimation
     // ------------------------------------------------------------------ //
+    /** Eligible reusable text prefix, not guaranteed cache hits or newest input. */
     estimatePrefixTokens(req) {
+        const boundary = prefixBoundary(req.messages);
         let chars = 0;
-        for (const m of req.messages) {
-            if (m.role === "system")
-                chars += m.text.length;
-            else if (m.role !== "user" || !req.isFirstTurn)
-                chars += m.text.length;
-        }
+        for (const m of req.messages.slice(0, boundary))
+            chars += textChars(estimateText(m));
         for (const t of req.tools)
-            chars += JSON.stringify(t).length;
+            chars += textChars(JSON.stringify(t));
         for (const r of req.retrieved)
-            chars += r.length;
+            chars += textChars(r);
         const est = Math.trunc(chars * this.config.estTokensPerChar);
         return est > 0 ? est : 0;
     }
-    /** Full prompt INCLUDING the current user turn — the window check uses this. */
+    /** Full estimated textual prompt, including current user input; modality
+     * tokens are not measured by this heuristic. */
     estimateTotalTokens(req) {
         let chars = 0;
         for (const m of req.messages)
-            chars += m.text.length;
+            chars += textChars(estimateText(m));
         for (const t of req.tools)
-            chars += JSON.stringify(t).length;
+            chars += textChars(JSON.stringify(t));
         for (const r of req.retrieved)
-            chars += r.length;
+            chars += textChars(r);
         const est = Math.trunc(chars * this.config.estTokensPerChar);
         return Math.max(est, this.estimatePrefixTokens(req));
     }
-    estimateTurnCost(card, prefixTokens, hitRate, outputTokens = 500) {
-        const cached = Math.trunc(prefixTokens * hitRate);
-        const uncached = prefixTokens - cached;
-        const sticker = card.cacheReadCost(cached) + card.inputCost(uncached) + card.outputCost(outputTokens);
+    /** Modeled (not billed) full-prompt + output cost. Only the eligible prior
+     * prefix can be cache reads; fresh input and misses are ordinary input.
+     * Actual write charges require provider usage/TTL evidence. */
+    estimateTurnCost(card, prefixTokens, hitRate, outputTokens = 500, atUtc = null, totalTokens = prefixTokens) {
+        const total = Math.max(0, totalTokens);
+        const eligible = Math.min(Math.max(0, prefixTokens), total);
+        const cached = card.cache.canCache(eligible)
+            ? Math.trunc(eligible * Math.min(1, Math.max(0, hitRate))) : 0;
+        const uncached = total - cached;
+        const sticker = card.cacheReadCost(cached, atUtc) +
+            card.inputCost(uncached, atUtc) +
+            card.outputCost(outputTokens);
         return sticker * card.taskCostMultiplier;
     }
     // ------------------------------------------------------------------ //
     // the decision
     // ------------------------------------------------------------------ //
-    decide(req, now = nowMonotonic()) {
+    decide(req, now = nowMonotonic(), atUtc = null, useSession = true) {
+        // Keep existing stateful/stateless API and classifier behavior.
+        return this.decideInternal(req, now, atUtc, useSession, false, null);
+    }
+    /** Trusted authoritative coordinator preview. No live session/counters,
+     * classifier/fingerprint work, or lazy health/canary allocation. The
+     * ordinary scoring logic may mutate only a privately copied session. */
+    decideDetached(req, snapshot, now = nowMonotonic(), atUtc = null) {
+        this.validateIdentity(req);
+        const key = req.stickyKey();
+        if (this.identity.scheme !== CANONICAL_V2
+            || typeof now !== "number" || !Number.isFinite(now) || Math.abs(now) > Number.MAX_SAFE_INTEGER
+            || typeof req.sessionId !== "string" || !/^sid:aff2:[0-9a-f]{64}$/.test(key) || key.length !== 73
+            || !req.constraints.allowedPairs?.length) {
+            throw new Error("invalid authoritative detached request");
+        }
+        let copy = null;
+        if (snapshot !== null) {
+            if (!(snapshot instanceof SessionPolicy) || Object.getPrototypeOf(snapshot) !== SessionPolicy.prototype) {
+                throw new Error("invalid authoritative detached session");
+            }
+            copy = new SessionPolicy(snapshot.sessionKey, snapshot.workload, snapshot.source, snapshot.confidence, snapshot.pinnedModel, snapshot.pinnedBackend, snapshot.pinnedAt, snapshot.lastSeen);
+            copy.lastSeen = snapshot.lastSeen; // preserve a malformed value for validation, not constructor defaulting
+            copy.switchedAt = snapshot.switchedAt;
+            copy.expiresAt = snapshot.expiresAt;
+            copy.turnsSeen = snapshot.turnsSeen;
+            copy.turnsSeenSemantics = snapshot.turnsSeenSemantics;
+            copy.prefixTokens = snapshot.prefixTokens;
+            copy.hydrateEwma(...snapshot.ewma, snapshot.observedCacheHitRate);
+            copy.strandedCount = snapshot.strandedCount;
+            copy.invalidatorsHash = snapshot.invalidatorsHash;
+            this.validateDetachedSession(req, copy, now);
+        }
+        return this.decideInternal(req, now, atUtc, false, true, copy);
+    }
+    validateDetachedSession(req, s, now) {
+        const finite = (n) => typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
+        const count = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+        const [hits, total] = s.ewma;
+        if (s.sessionKey !== req.stickyKey() || s.invalidatorsHash !== req.invalidatorsFingerprint()
+            || s.turnsSeenSemantics !== "recorded" || !count(s.turnsSeen) || s.turnsSeen < 1
+            || !count(s.prefixTokens) || !count(s.strandedCount)
+            || !Object.values(WorkloadClass).includes(s.workload) || !Object.values(WorkloadSource).includes(s.source)
+            || !finite(s.confidence) || !(s.confidence >= 0 && s.confidence <= 1)
+            || typeof s.pinnedModel !== "string" || !s.pinnedModel || typeof s.pinnedBackend !== "string" || !s.pinnedBackend
+            || ![s.pinnedAt, s.lastSeen, s.expiresAt].every(finite)
+            || !(s.pinnedAt <= s.lastSeen && s.lastSeen <= now && now < s.expiresAt)
+            || (s.switchedAt !== null && (!finite(s.switchedAt) || !(s.pinnedAt <= s.switchedAt && s.switchedAt <= s.lastSeen)))
+            || !finite(hits) || !finite(total) || !(0 <= hits && hits <= total && total <= 1)) {
+            throw new Error("invalid authoritative detached session");
+        }
+        const observed = s.observedCacheHitRate;
+        if (total === 0 ? observed !== null
+            : !finite(observed) || !(observed >= 0 && observed <= 1) || Math.abs(observed - hits / total) > 1e-12) {
+            throw new Error("invalid authoritative detached session");
+        }
+    }
+    decideInternal(req, now, atUtc, useSession, detached, snapshot) {
+        this.validateIdentity(req);
+        this.validateAllowedPairs(req);
+        if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
+            throw new Error("allowed_pairs explicitly empty; no eligible routes");
+        }
+        if (useSession)
+            this.decisionCount += 1;
         const reasons = [];
         const w = this.config.weights;
         // ---- 1. workload class (Path A then Path B) -------------------------
-        const signal = this.resolver.resolve(req);
+        const signal = detached ? WorkloadResolver.prototype.resolve.call(this.resolver, req, false, false)
+            : this.resolver.resolve(req, useSession);
+        const available = (modelId) => detached
+            ? this.backends.availableFor(modelId, now, true) : this.backends.availableFor(modelId, now);
         const workload = signal.workload;
         reasons.push(`workload=${workload} via ${signal.source}: ${signal.reason}`);
         const allowed = this.allowedModels(req);
@@ -120,9 +322,11 @@ export class PolicyEngine {
         // ---- 3. affinity ------------------------------------------------------
         const affinityEnabled = prefixTokens >= this.config.minPrefixTokensForAffinity;
         let prior = affinityEnabled ? affinityPrior(workload, gapS) : 0.0;
-        const session = this.sessions.get(stickyKey, now);
+        const session = detached ? snapshot : useSession ? this.sessions.touch(stickyKey, now) : null;
         const pinnedModel = session?.pinnedModel ?? null;
         const pinnedBackend = session?.pinnedBackend ?? null;
+        // Inclusive horizon: recorded turns BEFORE this request. Old snapshots
+        // retain their explicitly marked, unchanged lookup-count baseline.
         const turnsRemaining = Math.max(1, turns - (session?.turnsSeen ?? 0));
         // ---- 3b. Rule F: cache-invalidating fields ----------------------------
         const invFp = req.invalidatorsFingerprint();
@@ -142,32 +346,46 @@ export class PolicyEngine {
         const scored = [];
         const overBudget = [];
         const cap = req.constraints.maxCostUsd ?? null;
+        const segments = this.segmentTokens(req, prefixTokens);
+        const ttlPlans = new Map();
+        const longTokens = new Map();
         for (const card of this.prices.all()) {
             if (!allowed.has(card.modelId))
                 continue;
             if (!this.passesHardConstraints(card, req, workload, totalTokens, features))
                 continue;
-            for (const backend of this.backends.availableFor(card.modelId, now)) {
-                let hitRate = prior;
-                if (session && card.modelId === pinnedModel) {
+            // Price and emit exactly the same per-model TTL recommendation.
+            const sem = card.cache;
+            const plan = new Map([...chooseTtlBySegment(sem, segments, gapS, genS).entries()].filter(([, ttl]) => sem.ttlOptions.includes(ttl)));
+            ttlPlans.set(card.modelId, plan);
+            longTokens.set(card.modelId, Math.min(prefixTokens, [...plan.entries()].reduce((sum, [k, ttl]) => sum + (ttl === "1h" ? segments.get(k) ?? 0 : 0), 0)));
+            for (const backend of available(card.modelId)) {
+                if (!req.allowsPair(card.modelId, backend.backendId))
+                    continue;
+                const cacheEligible = affinityEnabled && card.cache.canCache(prefixTokens);
+                let hitRate = cacheEligible ? prior : 0.0;
+                if (cacheEligible && session && card.modelId === pinnedModel
+                    && (req.constraints.allowedPairs === undefined || backend.backendId === pinnedBackend)) {
                     hitRate = session.hitRate(prior);
                 }
                 if (ruleFInvalidated)
                     hitRate = 0.0;
-                const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate);
+                const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate, 500, atUtc, totalTokens);
                 const cost = turnCost * backend.costFactor;
-                const health = this.backends.health(backend.backendId);
+                const health = detached ? this.backends.peekHealth(backend.backendId) : this.backends.health(backend.backendId);
+                if (!health)
+                    throw new Error("backend health changed during detached scoring");
                 const latency = (health.ewmaLatencyMs || card.p50LatencyMs) +
                     health.inFlight * 5.0 +
                     backend.coldStartRisk * 2000.0;
-                const isWarm = !!session &&
+                const isWarm = cacheEligible && !!session &&
                     card.modelId === pinnedModel &&
                     backend.backendId === pinnedBackend;
                 const affinityBonus = ruleFInvalidated ? 0.0 : isWarm ? hitRate : 0.0;
                 let switchCost = 0.0;
-                if (session && !isWarm && affinityEnabled && !ruleFInvalidated) {
+                if (session && !isWarm && cacheEligible && !ruleFInvalidated) {
                     if (workload !== WorkloadClass.Batch) {
-                        switchCost = card.cacheWriteCost(prefixTokens, "5m");
+                        switchCost = prefixCost(card, prefixTokens, 1, "5m", atUtc, longTokens.get(card.modelId), backend.costFactor);
                     }
                 }
                 const quality = this.quality(card, workload, features);
@@ -240,7 +458,9 @@ export class PolicyEngine {
         let chosenModel = best.candidate.modelId;
         let chosenBackend = best.candidate.backendId;
         if (session) {
-            const pinnedAvailable = this.backends.availableFor(session.pinnedModel, now).length > 0;
+            const pinnedAvailable = req.constraints.allowedPairs !== undefined
+                ? scored.some((s) => s.candidate.modelId === session.pinnedModel)
+                : available(session.pinnedModel).length > 0;
             const wantsSwitch = chosenModel !== session.pinnedModel;
             let forced = false;
             if (wantsSwitch && !pinnedAvailable) {
@@ -248,13 +468,27 @@ export class PolicyEngine {
                 switched = true;
                 session.switchedAt = now;
                 reasons.push(`forced failover: pinned ${session.pinnedModel} has no healthy ` +
-                    "backend (not a cost-driven switch)");
+                    (req.constraints.allowedPairs !== undefined ? "eligible " : "")
+                    + "backend (not a cost-driven switch)");
             }
             if (wantsSwitch && !forced) {
-                const cur = this.prices.get(session.pinnedModel);
-                const tgt = best.card;
-                if (cur && tgt) {
-                    const verdict = evaluateSwitch(cur, tgt, prefixTokens, turnsRemaining, session.alreadySwitched);
+                // The viable stay pair may be a same-model overflow backend;
+                // compare its actual factor, not that of a stale/filtered pin.
+                const stayOptions = scored.filter(s => s.candidate.modelId === session.pinnedModel);
+                const stayId = pickBackend(stickyKey, available(session.pinnedModel)
+                    .filter(b => req.allowsPair(session.pinnedModel, b.backendId))
+                    .map(b => b.backendId), session.pinnedBackend, this.identity);
+                const stay = stayOptions.find(s => s.backendId === stayId) ?? stayOptions[0];
+                if (!stay) {
+                    switched = true;
+                    session.switchedAt = now;
+                    reasons.push(`pinned ${session.pinnedModel} produced no viable candidate; fell back to ${chosenModel}`);
+                }
+                else {
+                    const verdict = evaluateSwitch(stay.card, best.card, prefixTokens, turnsRemaining, session.alreadySwitched, atUtc, ruleFInvalidated || stay.backendId !== session.pinnedBackend, { curWrite1hTokens: longTokens.get(stay.card.modelId),
+                        tgtWrite1hTokens: longTokens.get(best.card.modelId),
+                        curCostFactor: stay.backendCostFactor,
+                        tgtCostFactor: best.backendCostFactor });
                     if (verdict.shouldSwitch) {
                         switched = true;
                         session.switchedAt = now;
@@ -265,35 +499,22 @@ export class PolicyEngine {
                         if (stranded)
                             session.strandedCount += 1;
                         chosenModel = session.pinnedModel;
-                        const healthyIds = this.backends
-                            .availableFor(chosenModel, now)
-                            .map((b) => b.backendId);
-                        chosenBackend =
-                            pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
-                                session.pinnedBackend;
+                        chosenBackend = stay.backendId;
                         reasons.push(`staying pinned: ${verdict.reason}`);
                     }
                 }
             }
             else if (!wantsSwitch || forced) {
                 // Same model: keep the backend sticky, overflow accepts the miss.
-                const healthyIds = this.backends
-                    .availableFor(chosenModel, now)
+                const healthyIds = available(chosenModel)
+                    .filter((b) => req.allowsPair(chosenModel, b.backendId))
                     .map((b) => b.backendId);
                 chosenBackend =
-                    pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
+                    pickBackend(stickyKey, healthyIds, session.pinnedBackend, this.identity) ??
                         chosenBackend;
             }
         }
-        // ---- 6. TTL policy per breakpoint --------------------------------------
-        const segmentTokens = this.segmentTokens(req, prefixTokens);
-        const sem = best.card.cache;
-        const ttlBySegment = chooseTtlBySegment(sem, segmentTokens, gapS, genS);
-        if (sem.supportsMixedTtl &&
-            [...ttlBySegment.values()].includes("1h")) {
-            reasons.push(`mixed TTL: ${[...ttlBySegment.entries()].map(([k, v]) => `${k}=${v}`).join(", ")}`);
-        }
-        // ---- 7. build the decision ----------------------------------------------
+        // ---- 6. Resolve the final eligible pair ---------------------------
         const ordered = scored.map((s) => s.candidate);
         let final = ordered.find((c) => c.modelId === chosenModel && c.backendId === chosenBackend) ?? null;
         if (!final) {
@@ -310,33 +531,75 @@ export class PolicyEngine {
             }
             chosenBackend = final.backendId;
         }
-        return new Decision(final.modelId, final.backendId, workload, signal.source, signal.confidence, stickyKey, stickyKey, req.isFirstTurn, session !== null, switched, stranded, ttlBySegment, ordered, reasons);
+        // ---- 7. TTL uses the actual selected model -------------------------
+        // A sticky/fallback choice may differ from the ranked leader.
+        const sem = this.prices.require(final.modelId).cache;
+        const ttlBySegment = ttlPlans.get(final.modelId);
+        if (sem.supportsMixedTtl && [...ttlBySegment.values()].includes("1h")) {
+            reasons.push("mixed TTL: " + [...ttlBySegment.entries()].map(([k, v]) => k + "=" + v).join(", "));
+        }
+        return new Decision(final.modelId, final.backendId, workload, signal.source, signal.confidence, stickyKey, stickyKey, req.isFirstTurn, session !== null, switched, stranded, ttlBySegment, ordered, reasons, this.identity);
     }
     /**
      * Execution-layer hook: create or re-pin the session after a call completes,
      * mirroring the Python `Router._learn`. Without it, decision-only usage
-     * never builds session state and turn 2 never sees a warm cache. Pass the
-     * provider's usage counters when you have them — that is what turns the
-     * affinity bonus from a prior into a measurement.
+     * never builds session state and turn 2 never sees a warm cache. Every
+     * explicit call records one logical turn (not idempotent); v1 sidecar
+     * records are predictions, not proof of completed upstream execution.
+     * Pass the provider's usage counters when you have them.
      */
     recordDecision(req, d, usage, now = nowMonotonic()) {
-        let session = this.sessions.get(d.stickyKey, now);
+        this.validateIdentity(req);
+        const decisionIdentity = d.identity ?? DEFAULT_IDENTITY;
+        if (decisionIdentity.scheme !== this.identity.scheme || decisionIdentity.namespace !== this.identity.namespace) {
+            throw new Error("request/decision identity does not match configured engine");
+        }
+        if (this.identity.scheme === CANONICAL_V2 &&
+            (d.stickyKey !== req.stickyKey() || d.sessionKey !== d.stickyKey)) {
+            throw new Error("decision session identity does not match request");
+        }
+        let session = this.sessions.touch(d.stickyKey, now);
         if (!session) {
             session = new SessionPolicy(d.stickyKey, d.workload, d.workloadSource, d.workloadConfidence, d.modelId, d.backendId, now);
             session.invalidatorsHash = req.invalidatorsFingerprint();
         }
-        else if (d.switched) {
-            // Re-pin after a migration so subsequent turns are sticky again.
-            session.pinnedModel = d.modelId;
-            session.pinnedBackend = d.backendId;
+        else {
+            const strictPairChanged = req.constraints.allowedPairs !== undefined
+                && (session.pinnedModel !== d.modelId || session.pinnedBackend !== d.backendId);
+            if (d.switched || strictPairChanged) {
+                session.pinnedModel = d.modelId;
+                session.pinnedBackend = d.backendId;
+            }
+            if (strictPairChanged) {
+                session.hydrateEwma(0, 0, null);
+            }
         }
         if (usage) {
             session.recordUsage(usage.cacheReadTokens, usage.cacheWriteTokens);
         }
+        session.recordTurn();
         this.sessions.put(session, now);
         return session;
     }
     // ------------------------------------------------------------------ //
+    validateIdentity(req) {
+        if (req.identity.scheme !== this.identity.scheme || req.identity.namespace !== this.identity.namespace) {
+            throw new Error("request identity does not match configured engine");
+        }
+    }
+    /** Reject unknown exact mappings before any sidecar feedback or scoring. */
+    validateAllowedPairs(req) {
+        const pairs = req.constraints.allowedPairs;
+        validateAllowedPairShape(pairs);
+        if (pairs === undefined)
+            return;
+        for (const pair of pairs) {
+            const spec = this.backends.spec(pair.backendId);
+            if (!this.prices.get(pair.modelId) || !spec || !spec.supports(pair.modelId)) {
+                throw new Error(`allowed_pairs contains unknown model/backend pair ${pair.modelId}@${pair.backendId}`);
+            }
+        }
+    }
     allowedModels(req) {
         let allowed = null;
         if (req.agentProfile) {
@@ -378,8 +641,11 @@ export class PolicyEngine {
         return true;
     }
     segmentTokens(req, prefixTokens) {
-        const toks = (s) => Math.trunc(s.length * this.config.estTokensPerChar);
-        const sysT = toks(req.systemText());
+        const toks = (s) => Math.trunc(textChars(s) * this.config.estTokensPerChar);
+        const boundary = prefixBoundary(req.messages);
+        const sysChars = req.messages.slice(0, boundary)
+            .filter(m => CONTROL_ROLES.has(m.role)).reduce((n, m) => n + textChars(estimateText(m)), 0);
+        const sysT = Math.trunc(sysChars * this.config.estTokensPerChar);
         const toolsT = req.tools.reduce((a, t) => a + toks(JSON.stringify(t)), 0);
         const retrT = req.retrieved.reduce((a, r) => a + toks(r), 0);
         const histT = Math.max(0, prefixTokens - sysT - toolsT - retrT);

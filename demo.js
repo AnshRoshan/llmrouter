@@ -59,6 +59,9 @@ function route() {
   let decision;
   try {
     decision = engine.decide(req);
+    // Mirror the sidecar's state update so the next local route can reuse
+    // this simulated session. No provider usage or cache hits are fabricated.
+    engine.recordDecision(req, decision);
   } catch (err) {
     $("demo-out").innerHTML =
       `<div class="demo-fail"><span class="df-title">unroutable</span>` +
@@ -100,7 +103,7 @@ function render(d, decideMs) {
           <span class="dr-c">$${c.costUsd.toFixed(5)}</span>
           <span class="dr-l">${c.latencyMs.toFixed(0)}ms</span>
           ${c.switchCostUsd > 0 ? `<span class="dr-sw">switch $${c.switchCostUsd.toFixed(5)}</span>` : ""}
-          ${c.affinity > 0 ? `<span class="dr-af">warm ${(c.affinity * 100).toFixed(0)}%</span>` : ""}
+          ${c.affinity > 0 ? `<span class="dr-af">aff ${(c.affinity * 100).toFixed(0)}%</span>` : ""}
         </span>
       </div>
       <div class="dr-bar"><i style="width:${width.toFixed(1)}%"></i></div>
@@ -116,7 +119,7 @@ function render(d, decideMs) {
         <div class="dh-model">${esc(d.modelId)}<span class="dh-at">@${esc(d.backendId)}</span></div>
       </div>
       <div class="dh-stats">
-        <span class="stat"><b>${decideMs.toFixed(2)}</b><i>ms to decide</i></span>
+        <span class="stat"><b>${decideMs.toFixed(2)}</b><i>local route ms</i></span>
         <span class="stat"><b>$${chosen.costUsd.toFixed(5)}</b><i>est / turn</i></span>
         <span class="stat"><b>${d.workload}</b><i>${esc(d.workloadSource)} · conf ${d.workloadConfidence.toFixed(2)}</i></span>
       </div>
@@ -127,8 +130,8 @@ function render(d, decideMs) {
       <summary class="mono">decision trace</summary>
       <ul>${reasons}</ul>
     </details>
-    <p class="demo-hint">Route again with the same session id to see the reuse chip and the
-    affinity bonus appear; raise the idle gap past 300s to watch the 1-hour TTL kick in.</p>`;
+    <p class="demo-hint">Route again with the same session id for simulated reuse and affinity.
+    Try longer gaps with a mixed-TTL provider. No live cache hits or billed costs are measured.</p>`;
 }
 
 const esc = (s) =>

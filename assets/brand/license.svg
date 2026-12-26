@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="20" viewBox="0 0 128 20" role="img" aria-labelledby="license-title">
+  <title id="license-title">License: Apache 2.0</title>
+  <defs><clipPath id="pill"><rect width="128" height="20" rx="3"/></clipPath></defs>
+  <g clip-path="url(#pill)"><rect width="128" height="20" fill="#38435b"/><rect width="49" height="20" fill="#555b65"/></g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana, Arial, sans-serif" font-size="11"><text x="24.5" y="14">license</text><text x="88" y="14">Apache 2.0</text></g>
+</svg>

@@ -7,18 +7,21 @@
 import { nowMonotonic } from "./clock.js";
 import { WorkloadClass } from "./types.js";
 import { hash8Big } from "./hash.js";
+import { CANONICAL_V2, DEFAULT_IDENTITY, canonicalDigest } from "./canonical_identity.js";
 export const DEFAULT_IDLE_TTL_S = 3600.0;
 /** Deterministic, orderable rendezvous score for (key, node). */
-function hrw(key, node) {
+function hrw(key, node, identity = DEFAULT_IDENTITY) {
+    if (identity.scheme === CANONICAL_V2)
+        return BigInt("0x" + canonicalDigest("rendezvous", [identity.namespace, key, node]));
     return hash8Big(key + "\x00" + node);
 }
-export function rendezvousPick(key, nodes) {
+export function rendezvousPick(key, nodes, identity = DEFAULT_IDENTITY) {
     if (nodes.length === 0)
         return null;
     let best = nodes[0];
-    let bestScore = hrw(key, nodes[0]);
+    let bestScore = hrw(key, nodes[0], identity);
     for (const n of nodes.slice(1)) {
-        const s = hrw(key, n);
+        const s = hrw(key, n, identity);
         if (s > bestScore) {
             best = n;
             bestScore = s;
@@ -26,7 +29,11 @@ export function rendezvousPick(key, nodes) {
     }
     return best;
 }
-export function rendezvousRank(key, nodes) {
+export function rendezvousRank(key, nodes, identity = DEFAULT_IDENTITY) {
+    if (identity.scheme === CANONICAL_V2) {
+        return [...nodes].map(node => ({ node, score: hrw(key, node, identity) }))
+            .sort((a, b) => a.score === b.score ? 0 : a.score < b.score ? 1 : -1).map(v => v.node);
+    }
     return [...nodes].sort((a, b) => (hrw(key, a) < hrw(key, b) ? 1 : -1));
 }
 /** Mutable per-session routing state. */
@@ -41,7 +48,10 @@ export class SessionPolicy {
     lastSeenNow;
     switchedAt = null;
     expiresAt = 0.0;
+    /** Recorded logical turns, or legacy lookup baseline + new records. */
     turnsSeen = 0;
+    /** Old snapshots counted lookups; preserve their number and provenance. */
+    turnsSeenSemantics = "recorded";
     prefixTokens = 0;
     /** Learned, not assumed: seeded by a prior, updated from usage counters. */
     observedCacheHitRate = null;
@@ -65,6 +75,10 @@ export class SessionPolicy {
     }
     get alreadySwitched() {
         return this.switchedAt !== null;
+    }
+    /** Advance one explicitly recorded logical turn, never a lookup. */
+    recordTurn() {
+        this.turnsSeen += 1;
     }
     /** Fold the provider's usage counters into an EWMA hit rate. */
     recordUsage(cacheReadTokens, cacheWriteTokens, alpha = 0.3) {
@@ -102,7 +116,12 @@ export class SessionStore {
         this.idleTtlS = idleTtlS;
         this.maxSessions = maxSessions;
     }
+    /** Compatibility alias for touch; never count a turn on lookup. */
     get(sessionKey, now = nowMonotonic()) {
+        return this.touch(sessionKey, now);
+    }
+    /** Check expiry and update LRU activity, but do not count or extend TTL. */
+    touch(sessionKey, now = nowMonotonic()) {
         const sess = this.sessions.get(sessionKey);
         if (!sess)
             return null;
@@ -111,7 +130,6 @@ export class SessionStore {
             return null;
         }
         sess.lastSeen = now;
-        sess.turnsSeen += 1;
         return sess;
     }
     put(session, now = nowMonotonic()) {
@@ -134,7 +152,7 @@ export class SessionStore {
     evict(sessionKey) {
         this.sessions.delete(sessionKey);
     }
-    /** Read without side effects (no turn counting, no TTL sweep). */
+    /** Read without side effects (no LRU touch, no expiry sweep). */
     peek(sessionKey) {
         return this.sessions.get(sessionKey) ?? null;
     }
@@ -192,10 +210,10 @@ export function affinityPrior(workload, gapS, ttlS = 300.0) {
     return 0.95 - 0.5 * (gapS / ttlS);
 }
 /** Affinity-first backend selection with deterministic overflow. */
-export function pickBackend(key, healthy, current = null) {
+export function pickBackend(key, healthy, current = null, identity = DEFAULT_IDENTITY) {
     if (healthy.length === 0)
         return null;
     if (current !== null && healthy.includes(current))
         return current;
-    return rendezvousPick(key, healthy);
+    return rendezvousPick(key, healthy, identity);
 }

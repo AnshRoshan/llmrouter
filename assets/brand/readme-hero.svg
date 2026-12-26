@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="320" viewBox="0 0 1120 320" role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">LLM Router</title>
+  <desc id="hero-desc">Cache-aware routing for your gateway. A blue route leaves a fan of possible paths and reaches the highlighted mint endpoint.</desc>
+  <defs>
+    <linearGradient id="plate" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop stop-color="#14171f"/><stop offset=".52" stop-color="#0e1016"/><stop offset="1" stop-color="#111724"/>
+    </linearGradient>
+    <linearGradient id="signal" x1="630" y1="0" x2="1020" y2="0" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#3b6bff"/><stop offset="1" stop-color="#84a6ff"/>
+    </linearGradient>
+    <pattern id="grid" x="1" y="0" width="34" height="34" patternUnits="userSpaceOnUse">
+      <path d="M34 0H0v34" fill="none" stroke="#7684a3" stroke-opacity=".13"/>
+    </pattern>
+    <clipPath id="panel"><rect x="1" y="1" width="1118" height="318" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#panel)">
+    <rect width="1120" height="320" fill="url(#plate)"/>
+    <path d="M652 0h468v320H542z" fill="url(#grid)"/>
+    <path d="M597 320 704 0" fill="none" stroke="#8a9cbd" stroke-opacity=".15"/>
+    <g transform="translate(47 48) scale(.72)">
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="#111318" stroke="#313640" stroke-width="2"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 33h13c5 0 8 2 11 6l5 7h10" stroke="#526076" stroke-width="5"/>
+    <path d="M12 33h38" stroke="#738198" stroke-width="5"/>
+    <path d="M12 33h10c5 0 8-2 11-6l7-9h11" stroke="#7096ff" stroke-width="7"/>
+  </g>
+  <rect x="46.5" y="13.5" width="9" height="9" rx="2" fill="#51dfb6"/>
+    </g>
+    <g font-family="Arial, Helvetica, sans-serif">
+      <text x="109" y="77" fill="#acbad7" font-size="14" letter-spacing="2.6" font-weight="700">OPEN SOURCE ROUTING ENGINE</text>
+      <text x="44" y="182" fill="#f6f7fb" font-size="87" font-weight="700" letter-spacing="-5">LLM Router</text>
+      <text x="50" y="230" fill="#c7d0df" font-size="26" letter-spacing="-.45">Cache-aware routing for your gateway.</text>
+    </g>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M645 182h75c45 0 59 0 93-41l12-15c20-24 32-32 59-32h144" stroke="#293851" stroke-width="2"/>
+      <path d="M645 182h383" stroke="#3c4d67" stroke-width="4"/>
+      <path d="M645 182h91c37 0 54 8 79 36l10 11c19 22 34 30 68 30h135" stroke="#465775" stroke-width="4"/>
+      <path d="M645 182h69c37 0 54-8 77-37l32-40c24-30 41-41 77-41h128" stroke="#3b6bff" stroke-opacity=".12" stroke-width="21"/>
+      <path d="M645 182h69c37 0 54-8 77-37l32-40c24-30 41-41 77-41h128" stroke="url(#signal)" stroke-width="6"/>
+    </g>
+    <circle cx="645" cy="182" r="9" fill="#111621" stroke="#7fa2ff" stroke-width="4"/>
+    <rect x="1019" y="55" width="18" height="18" rx="4" fill="#51dfb6"/>
+    <circle cx="1028" cy="94" r="4.5" fill="#243249" stroke="#586880" stroke-width="2"/>
+    <circle cx="1028" cy="182" r="5" fill="#1b2230" stroke="#738299" stroke-width="2.5"/>
+    <circle cx="1028" cy="259" r="5" fill="#1b2230" stroke="#738299" stroke-width="2.5"/>
+    <g fill="#8494af" font-family="ui-monospace, Consolas, monospace" font-size="12" letter-spacing="1.5">
+      <text x="50" y="280">PYTHON  /  NODE.JS  /  HTTP SIDECAR</text>
+      <text x="903" y="43" fill="#7fddbc">SELECTED PAIR</text>
+    </g>
+  </g>
+  <rect x="1" y="1" width="1118" height="318" rx="22" fill="none" stroke="#313744" stroke-width="2"/>
+</svg>

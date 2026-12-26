@@ -5,39 +5,61 @@ export const R_10 = 0.10;
 export const EXPIRY_THRESHOLD_E_STAR = (W_1H - W_5M) / (W_5M - R_10); // 0.652...
 export const KEEPALIVE_BREAK_EVEN_MIN = ((W_1H - W_5M) / R_10) * 5; // 37.5
 export const TTL_5M_S = 300.0;
-/** Cost of a shared prefix over `turns` turns on one model. */
-export function prefixCost(card, prefixTokens, turns, ttl = "5m") {
+/** Effective USD/M rates for warm/cold prefix input. No read/write tier
+ * applies below the card's cache minimum. Null assumes an eligible prefix. */
+function prefixRates(card, prefixTokens, atUtc = null, ttl = "5m", write1hTokens = 0, costFactor = 1) {
+    if (!Number.isFinite(costFactor) || costFactor < 0) {
+        throw new Error("cost_factor must be finite and nonnegative");
+    }
+    if (!Number.isInteger(write1hTokens) || write1hTokens < 0 ||
+        (write1hTokens !== 0 && (prefixTokens === null || write1hTokens > prefixTokens ||
+            !card.cache.ttlOptions.includes("1h")))) {
+        throw new Error("invalid 1h write token count for this prefix/card");
+    }
+    const price = card.effectiveInputPerMtok(atUtc) * costFactor;
+    if (prefixTokens !== null && !card.cache.canCache(prefixTokens))
+        return [price, price];
+    let writeMult = card.cache.writeMult(ttl);
+    if (write1hTokens !== 0 && prefixTokens !== null) {
+        const fraction = write1hTokens / prefixTokens;
+        writeMult = (1 - fraction) * card.cache.writeMult("5m") + fraction * card.cache.writeMult("1h");
+    }
+    return [price * card.cache.readMult, price * writeMult];
+}
+/** Modeled prefix cost; first turn is cold. Freeze rates at atUtc. */
+export function prefixCost(card, prefixTokens, turns, ttl = "5m", atUtc = null, write1hTokens = 0, costFactor = 1) {
     if (turns <= 0)
         return 0.0;
-    const w = card.cache.writeMult(ttl);
-    const perTok = card.inputPerMtok / 1_000_000;
-    return prefixTokens * perTok * (w + (turns - 1) * card.cache.readMult);
+    const [read, write] = prefixRates(card, prefixTokens, atUtc, ttl, write1hTokens, costFactor);
+    return prefixTokens / 1e6 * (write + (turns - 1) * read);
 }
-/** Direct summation: `switchAt` turns on `cur`, the remainder on `tgt`. */
-export function sessionCostWithSwitch(cur, tgt, prefixTokens, totalTurns, switchAt) {
+/** Direct summation: switchAt turns on cur, remainder on tgt. */
+export function sessionCostWithSwitch(cur, tgt, prefixTokens, totalTurns, switchAt, atUtc = null) {
     const stay = switchAt;
     const remaining = totalTurns - switchAt;
     if (stay < 0 || remaining < 0 || stay + remaining !== totalTurns) {
-        throw new Error(`switchAt=${switchAt} inconsistent with totalTurns=${totalTurns}`);
+        throw new Error("switchAt=" + switchAt + " inconsistent with totalTurns=" + totalTurns);
     }
-    return prefixCost(cur, prefixTokens, stay) + prefixCost(tgt, prefixTokens, remaining);
+    return prefixCost(cur, prefixTokens, stay, "5m", atUtc) +
+        prefixCost(tgt, prefixTokens, remaining, "5m", atUtc);
 }
-/** R* — turns needed for a one-way migration to pay for itself. */
-export function breakEvenTurns(cur, tgt) {
-    const r = cur.cache.readMult;
-    const denom = (cur.inputPerMtok - tgt.inputPerMtok) * r;
-    if (denom <= 0)
+/** R*: following prefix reads AFTER the migration request needed for payback.
+ * Each model has separate warm and cold prices; no whole-request cost claim. */
+export function breakEvenTurns(cur, tgt, prefixTokens = null, atUtc = null, currentCold = false, pricing = {}) {
+    const [curRead, curWrite] = prefixRates(cur, prefixTokens, atUtc, "5m", pricing.curWrite1hTokens, pricing.curCostFactor);
+    const [tgtRead, tgtWrite] = prefixRates(tgt, prefixTokens, atUtc, "5m", pricing.tgtWrite1hTokens, pricing.tgtCostFactor);
+    const saving = curRead - tgtRead;
+    if (saving <= 0)
         return Number.POSITIVE_INFINITY;
-    const num = tgt.inputPerMtok * tgt.cache.writeMult5m - cur.inputPerMtok * r;
-    return num / denom;
+    return (tgtWrite - (currentCold ? curWrite : curRead)) / saving;
 }
-/**
- * Should we migrate a live session from `cur` to `tgt`?
- *   1. No oscillation — a session that already migrated once never does again.
- *   2. Amortization — must pay back inside the turns left.
- *   3. Otherwise stranded (a surfaced metric, not a silent no-op).
- */
-export function evaluateSwitch(cur, tgt, prefixTokens, turnsRemaining, alreadySwitched = false) {
+/** One-way prefix amortization: turnsRemaining INCLUDES the migration
+ * request; following reads count from the next request. Freeze pricing at
+ * the decision timestamp and use the per-pair cost factor and recommended
+ * 1h write tokens (remaining tokens use 5m). Following turns assume warm
+ * reads; future expiry/rate changes and non-prefix/task cost are not modeled.
+ * Preserve the no-oscillation lock. */
+export function evaluateSwitch(cur, tgt, prefixTokens, turnsRemaining, alreadySwitched = false, atUtc = null, currentCold = false, pricing = {}) {
     if (alreadySwitched) {
         return {
             shouldSwitch: false, breakEvenTurns: 0, turnsRemaining,
@@ -45,30 +67,35 @@ export function evaluateSwitch(cur, tgt, prefixTokens, turnsRemaining, alreadySw
             reason: "no-oscillation lock: session already migrated once",
         };
     }
-    const rStar = breakEvenTurns(cur, tgt);
-    if (!Number.isFinite(rStar)) {
+    const [curRead, curWrite] = prefixRates(cur, prefixTokens, atUtc, "5m", pricing.curWrite1hTokens, pricing.curCostFactor);
+    const [tgtRead, tgtWrite] = prefixRates(tgt, prefixTokens, atUtc, "5m", pricing.tgtWrite1hTokens, pricing.tgtCostFactor);
+    const saving = curRead - tgtRead;
+    if (saving <= 0) {
         return {
-            shouldSwitch: false, breakEvenTurns: rStar, turnsRemaining,
+            shouldSwitch: false, breakEvenTurns: Number.POSITIVE_INFINITY, turnsRemaining,
             oneTimeCostUsd: 0, perTurnSavingUsd: 0,
-            reason: "target is not cheaper per turn",
+            reason: "target is not cheaper per warm prefix turn",
         };
     }
-    const oneTime = prefixTokens *
-        ((tgt.inputPerMtok / 1e6) * tgt.cache.writeMult5m -
-            (cur.inputPerMtok / 1e6) * cur.cache.readMult);
-    let perTurn = ((cur.inputPerMtok - tgt.inputPerMtok) * cur.cache.readMult) / 1e6;
-    perTurn *= prefixTokens;
-    if (turnsRemaining >= rStar) {
+    const overhead = tgtWrite - (currentCold ? curWrite : curRead);
+    const rStar = overhead / saving;
+    const scale = prefixTokens / 1e6;
+    const oneTime = scale * overhead, perTurn = scale * saving;
+    const following = Math.max(0, turnsRemaining - 1);
+    const recovered = following * saving;
+    const paysBack = recovered >= overhead || Math.abs(recovered - overhead) <=
+        1e-12 * Math.max(Math.abs(recovered), Math.abs(overhead));
+    if (turnsRemaining > 0 && paysBack) {
         return {
             shouldSwitch: true, breakEvenTurns: rStar, turnsRemaining,
             oneTimeCostUsd: oneTime, perTurnSavingUsd: perTurn,
-            reason: `amortizes in ${rStar.toFixed(2)} turns, ${turnsRemaining} left`,
+            reason: "amortizes in " + rStar.toFixed(2) + " following turns, " + following + " left after migration",
         };
     }
     return {
         shouldSwitch: false, breakEvenTurns: rStar, turnsRemaining,
         oneTimeCostUsd: oneTime, perTurnSavingUsd: perTurn,
-        reason: `stranded: needs ${rStar.toFixed(2)} turns, only ${turnsRemaining} left`,
+        reason: "stranded: needs " + rStar.toFixed(2) + " following turns, only " + following + " left after migration",
     };
 }
 /** How many times a 5m cache is expected to expire over the session. */
