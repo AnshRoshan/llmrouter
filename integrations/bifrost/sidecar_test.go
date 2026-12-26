@@ -52,8 +52,9 @@ s.serve_forever()
 	if p == "" {
 		t.Fatal("sidecar failed to bind an ephemeral port")
 	}
+	t.Setenv("TEST_ROUTER_ID_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	t.Setenv("TEST_ROUTER_TOKEN", "dummy-test-secret")
-	if err := Init(settings{Endpoint: "http://127.0.0.1:" + p + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", TimeoutMS: 1000, Deployments: []deployment{{"openai", "gpt-frontier-class", "openai", "configured-model"}}}); err != nil {
+	if err := Init(settings{Endpoint: "http://127.0.0.1:" + p + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", IdentityKeyEnv: "TEST_ROUTER_ID_KEY", TimeoutMS: 1000, Deployments: []deployment{{"openai", "gpt-frontier-class", "openai", "configured-model"}}}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = Cleanup() })

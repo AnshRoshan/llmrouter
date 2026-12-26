@@ -29,7 +29,7 @@ Follow Bifrost's release-specific build instructions for its HTTP binary and use
 
 ## Configuration
 
-1. Start the existing Python or Node sidecar on a trusted network, with a randomly generated high-entropy bearer token from your secret manager. For a local development instance, for example, run `python -m llmrouter serve --host 127.0.0.1 --port 8787 --token "$LLMROUTER_TOKEN"`. Consult the sidecar's deployment security (including the visibility of process arguments). Supply the same secret via the **Bifrost process environment**, not JSON.
+1. Start the existing Python or Node sidecar on a trusted network, with a randomly generated high-entropy bearer token from your secret manager. For a local development instance, for example, run `python -m llmrouter serve --host 127.0.0.1 --port 8787 --token "$LLMROUTER_TOKEN"`. Consult the sidecar's deployment security (including the visibility of process arguments). Supply the same secret via the **Bifrost process environment**, not JSON. Also provision a **different** private identity key in `LLMROUTER_ID_KEY`: 32 cryptographically random bytes encoded as standard Base64 (for example, generate separately using `openssl rand -base64 32` and keep it in your secret manager). All plugin replicas should use the same identity key for stable opaque namespaces; rotating it resets those namespaces. This key is never sent to the sidecar or used as the sidecar bearer token.
 2. Configure concrete deployments on Bifrost first. Install the plugin using a compatible dynamic-plugin build and enable a configuration store. Add the following object to Bifrost's `plugins` array; replace model names with the deployment IDs that actually correspond to the router's model-class price/quality cards:
 
 ```json
@@ -42,6 +42,7 @@ Follow Bifrost's release-specific build instructions for its HTTP binary and use
   "config": {
     "endpoint": "http://127.0.0.1:8787/decide",
     "token_env": "LLMROUTER_TOKEN",
+    "identity_key_env": "LLMROUTER_ID_KEY",
     "virtual_model": "llmrouter-auto",
     "timeout_ms": 300,
     "deployments": [
@@ -74,6 +75,7 @@ The secure default requires a resolved Bifrost virtual-key or user grant and fil
 curl -sS http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "x-bf-vk: $BIFROST_VIRTUAL_KEY" \
+  -H "x-bf-session-id: my-conversation-123" \
   -d '{"model":"llmrouter-auto","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
@@ -81,10 +83,18 @@ Before enabling user traffic, exercise the reserved alias with a mock local prov
 
 ## Behavior and limits
 
-- One authenticated decision POST per virtual request. No provider URLs, credentials, or routing fallback chain are accepted from the sidecar; only a known pair in the deployment table can select a concrete route. The adapter hashes tenant/session identity into a separate namespace (default session inference uses the first user message).
+- One authenticated decision POST per virtual request. No provider URLs, credentials, or routing fallback chain are accepted from the sidecar; only a known pair in the deployment table can select a concrete route. The adapter requires a one-to-one symbolic pair to concrete provider/model table; duplicate concrete mappings (including case variants), wildcard IDs, and invalid decisions are rejected. Tenant/project, session and request IDs are domain-separated HMACs using the independent identity secret. Only Bifrost's active, explicit or harness-supplied session ID participates in affinity; absent or opted-out sessions receive a fresh cryptographically random identifier, so independent identical prompts never share a v1 sticky session. Raw session IDs are never sent to the sidecar; prompt contents are never used to invent a session ID.
 - Existing v1 `constraints.allowed_models` filters symbolic models, **not individual backend/model pairs**. If the sidecar returns a disallowed pair sharing an allowed model class, the adapter rejects it. This may reject requests for which a second admissible pair exists; it is safer than executing an unauthorized provider.
-- A routing failure marks the request denied before returning. Bifrost's `PreRequestHook` error is advisory rather than rejecting, so a `PreLLMHook` guard prevents any resulting upstream attempt and disables fallbacks for a denied request. After success, any later attempt (including gateway-chosen fallback) must remain within the pre-approved mappings and current grant. Bifrost remains the authoritative final governor.
-- This first slice supports normalized, simple text chat and chat streaming requests only. Multimodal inputs, tool history/tools, non-chat calls, raw passthrough, safeguard calls, competing routing rules and caller-supplied fallbacks for the alias are not supported. No request input or generation settings are replaced.
+- A routing failure marks the request denied before returning. Bifrost's `PreRequestHook` error is advisory rather than rejecting, so a `PreLLMHook` guard prevents any resulting upstream attempt and disables fallbacks for a denied request. After success, any later attempt (including gateway-chosen fallback) must remain within the pre-approved mappings, current grant and current provider allowlist. Bifrost remains the authoritative final governor.
+- This first slice supports normalized, simple text chat and chat streaming requests only. Multimodal inputs, tool history/tools, non-chat calls, raw passthrough, safeguard calls, competing routing rules, direct provider credentials, and caller-supplied fallbacks for the alias are not supported. In particular, the plugin refuses direct-key requests before selection: otherwise a caller-supplied provider credential could be sent to whichever provider the router chooses. Use an explicit provider/model for direct-key requests. No request input or generation settings are replaced.
 - The prototype consumes existing v1 `/decide` only; it neither applies the decision's per-breakpoint TTL settings nor reports usage or actual provider outcomes. The sidecar still records its predicted route/pinning when deciding, not necessarily the route that Bifrost ultimately executes. A later, idempotent actual-attempt outcome contract will close that feedback loop. Do not advertise actual cache savings solely from these decisions.
+
+### Provider cache identity is not the same as a model route
+
+A concrete Bifrost provider/model is only the **routing target**. It does not ensure that requests use the same API key, account, deployment region or provider cache scope. Do not map separate llmrouter backends to the same target and label them as different cache domains. Configure separate concrete Bifrost providers for genuinely distinct deployment/region pools when applicable and make sure the price/model classes correspond to those deployments.
+
+The pinned Bifrost release has [native session affinity](https://github.com/maximhq/bifrost/blob/transports/v2.9.2/docs/providers/session-affinity.mdx). Use a stable session ID (e.g. `x-bf-session-id`) across conversation turns, leave affinity enabled, and ensure the gateway's binding store is available for the relevant instances. The release's native key-affinity code reuses a previously served key only when it remains eligible, and only reorders providers already in the gateway's route chain. Session bindings are recorded after a served request; failures, key removal, quota/region changes, TTL expiry, and concurrent first requests can change the actual cache identity. The adapter honors `x-bf-session-affinity: off` by treating the request as non-sticky on the sidecar too.
+
+Bifrost also supports [native API-key ID/name selection](https://github.com/maximhq/bifrost/blob/transports/v2.9.2/docs/providers/request-options.mdx#api-key-selection). A pin must be present in the selected provider's eligible pool and is not automatically carried to fallback providers. The adapter does not synthesize key IDs, mutate gateway affinity, bypass key pools, or force credentials on the selected deployment; operators should use native governance and explicit routes where a key/region must be fixed. These are supported upstream mechanisms, not deployment behaviors verified by this prototype. Until actual provider attempts and cache counters come back through an outcome contract, cache economics remain a prediction.
 
 No mandatory Python/Node dependencies, sidecar wire changes, or new gateway service are introduced.

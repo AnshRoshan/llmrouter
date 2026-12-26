@@ -126,6 +126,26 @@ func tenantScope(ctx *schemas.BifrostContext, cfg settings) (string, func(deploy
 	return "", nil, errors.New("llmrouter requires a resolved Bifrost tenant grant")
 }
 
+// A present allowlist is a restriction, including an empty list or an
+// unexpected type (which must fail closed). Re-evaluate during each attempt:
+// later routing engines can narrow the allowed providers.
+func providerAllowed(ctx *schemas.BifrostContext, provider string) bool {
+	raw := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders)
+	if raw == nil {
+		return true
+	}
+	providers, ok := raw.([]schemas.ModelProvider)
+	if !ok {
+		return false
+	}
+	for _, p := range providers {
+		if string(p) == provider {
+			return true
+		}
+	}
+	return false
+}
+
 func requestedAlias(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, alias string) bool {
 	if req == nil {
 		return false
@@ -152,6 +172,11 @@ func PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) er
 	// Mark before doing anything else. Returning an error from this hook alone
 	// DOES NOT stop Bifrost; the per-attempt hook below blocks denied requests.
 	ctx.SetValue(stateKey{}, &routeState{})
+	// A caller-supplied direct provider credential applies to whichever
+	// provider becomes first. Never auto-route it to another provider.
+	if ctx.Value(schemas.BifrostContextKeyDirectKey) != nil {
+		return errors.New("llmrouter alias does not accept direct provider credentials")
+	}
 	provider, model, fallbacks := req.GetRequestFields()
 	if provider != "" || model != s.cfg.VirtualModel || len(fallbacks) > 0 {
 		return errors.New("llmrouter alias cannot be combined with other routing rules or explicit fallbacks")
@@ -180,19 +205,15 @@ func PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) er
 	// immediately after governance (and before routing rules) so the normal
 	// provider allowlist is calculated on the selected concrete model, not on
 	// the artificial alias.
-	if value := ctx.Value(schemas.BifrostContextKeyRoutingAllowedProviders); value != nil {
-		providers, ok := value.([]schemas.ModelProvider)
-		if !ok {
-			return errors.New("unexpected Bifrost routing allowlist type")
-		}
-		upstream := map[string]bool{}
-		for _, p := range providers {
-			upstream[string(p)] = true
-		}
-		original := allowed
-		allowed = func(d deployment) bool { return upstream[d.Provider] && original(d) }
+	originalAllowed := allowed
+	allowed = func(d deployment) bool { return providerAllowed(ctx, d.Provider) && originalAllowed(d) }
+
+	session := ""
+	// Respect Bifrost's native session-affinity opt-out; no prompt-based
+	// llmrouter session inference when the gateway declines stickiness.
+	if schemas.IsSessionAffinityActive(ctx) {
+		session, _ = ctx.Value(schemas.BifrostContextKeySessionID).(string)
 	}
-	session, _ := ctx.Value(schemas.BifrostContextKeySessionID).(string)
 	requestID, _ := ctx.Value(schemas.BifrostContextKeyRequestID).(string)
 	chosen, permitted, err := s.selectRoute(ctx, messages, tenant, session, requestID, allowed)
 	if err != nil {
@@ -218,7 +239,7 @@ func PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*sche
 		}
 	} else if req != nil {
 		provider, model, _ := req.GetRequestFields()
-		if state.permitted[target{string(provider), model}] {
+		if state.permitted[target{string(provider), model}] && providerAllowed(ctx, string(provider)) && ctx.Value(schemas.BifrostContextKeyDirectKey) == nil {
 			// Do not let a late route override or fallback escape the gateway's
 			// current grant, even when it was admissible at decision time.
 			if g := ctx.Grant(); g != nil && g.Access() != nil {

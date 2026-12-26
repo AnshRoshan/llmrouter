@@ -53,8 +53,9 @@ func setup(t *testing.T, handler http.HandlerFunc, timeout int) settings {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
+	t.Setenv("TEST_ROUTER_ID_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	t.Setenv("TEST_ROUTER_TOKEN", "dummy-test-secret")
-	cfg := settings{Endpoint: srv.URL + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", TimeoutMS: timeout, Deployments: []deployment{
+	cfg := settings{Endpoint: srv.URL + "/decide", TokenEnv: "TEST_ROUTER_TOKEN", IdentityKeyEnv: "TEST_ROUTER_ID_KEY", TimeoutMS: timeout, Deployments: []deployment{
 		{BackendID: "openai", ModelID: "gpt-frontier-class", Provider: "openai", Model: "model-a"},
 		{BackendID: "azure", ModelID: "gpt-frontier-class", Provider: "azure", Model: "model-a-azure"},
 		{BackendID: "anthropic", ModelID: "claude-sonnet-class", Provider: "anthropic", Model: "model-b"},
@@ -232,8 +233,9 @@ func TestTimeoutRedirectAndOversize(t *testing.T) {
 	}
 }
 func TestConfigValidation(t *testing.T) {
+	t.Setenv("TEST_ROUTER_ID_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
 	t.Setenv("TEST_ROUTER_TOKEN", "dummy")
-	valid := settings{TokenEnv: "TEST_ROUTER_TOKEN", Deployments: []deployment{{"b", "m", "openai", "real-model"}}}
+	valid := settings{TokenEnv: "TEST_ROUTER_TOKEN", IdentityKeyEnv: "TEST_ROUTER_ID_KEY", Deployments: []deployment{{"b", "m", "openai", "real-model"}}}
 	for _, endpoint := range []string{"http://example.com/decide", "https://user:pass@example.com/decide", "https://example.com/decide?foo=x", "http://127.0.0.1:9/no"} {
 		cfg := valid
 		cfg.Endpoint = endpoint
@@ -248,6 +250,22 @@ func TestConfigValidation(t *testing.T) {
 	bad.Deployments = append(append([]deployment{}, valid.Deployments...), valid.Deployments[0])
 	if _, err := newSelector(bad); err == nil {
 		t.Fatal("duplicate pair mapping accepted")
+	}
+	bad = valid
+	bad.Deployments = append(append([]deployment{}, valid.Deployments...), deployment{"other-backend", "other-class", "OPENAI", "Real-Model"})
+	if _, err := newSelector(bad); err == nil {
+		t.Fatal("ambiguous case-folded concrete target mapping accepted")
+	}
+	bad = valid
+	bad.IdentityKeyEnv = bad.TokenEnv
+	if _, err := newSelector(bad); err == nil {
+		t.Fatal("identity-key/token environment reuse accepted")
+	}
+	bad = valid
+	bad.IdentityKeyEnv = "MISSING_ID_KEY_FOR_TEST"
+	t.Setenv(bad.IdentityKeyEnv, "")
+	if _, err := newSelector(bad); err == nil {
+		t.Fatal("missing independent identity key accepted")
 	}
 }
 
@@ -288,5 +306,140 @@ func TestMockProviderBoundary(t *testing.T) {
 	attempt(ctxFor("denied", map[target]bool{{"anthropic", "model-b"}: true}), chat("", defaultAlias))
 	if providerCalls.Load() != 1 {
 		t.Fatalf("expected one mock provider call, got %d", providerCalls.Load())
+	}
+}
+
+func TestOpaqueSessionIdentityAndOptOut(t *testing.T) {
+	var mu sync.Mutex
+	var recorded []request
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		recorded = append(recorded, req)
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai"}`))
+	}, 300)
+	allowed := map[target]bool{{"openai", "model-a"}: true}
+	// Two turns with the same explicit gateway session, two identical
+	// independent requests, and two requests that opt out of affinity.
+	for i := 0; i < 6; i++ {
+		ctx := ctxFor("tenant", allowed)
+		ctx.SetValue(schemas.BifrostContextKeyRequestID, "same-session")
+		if i == 2 || i == 3 {
+			ctx.SetValue(schemas.BifrostContextKeySessionID, "")
+		}
+		if i == 4 || i == 5 {
+			ctx.SetValue(schemas.BifrostContextKeySessionAffinity, false)
+		}
+		if err := PreRequestHook(ctx, chat("", defaultAlias)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(recorded) != 6 {
+		t.Fatal("expected 6 decisions")
+	}
+	if recorded[0].SessionID != recorded[1].SessionID {
+		t.Fatal("explicit session ID changed across turns")
+	}
+	if recorded[0].SessionID == recorded[0].RequestID {
+		t.Fatal("request/session HMAC domain separation failed")
+	}
+	// No content-derived identity, even though prompts/request IDs match.
+	unique := map[string]bool{recorded[0].SessionID: true}
+	for _, r := range recorded[2:] {
+		if unique[r.SessionID] {
+			t.Fatal("independent or opt-out request shared a sticky session")
+		}
+		unique[r.SessionID] = true
+	}
+	for _, r := range recorded {
+		if len(r.SessionID) != 64 || len(r.RequestID) != 64 || strings.Contains(r.SessionID, "same-session") {
+			t.Fatal("raw identifier leaked")
+		}
+	}
+}
+
+func TestLateProviderRestrictionFailsClosed(t *testing.T) {
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai"}`))
+	}, 300)
+	for _, restriction := range []any{[]schemas.ModelProvider{"anthropic"}, []schemas.ModelProvider{}, "unexpected type"} {
+		ctx := ctxFor("tenant", map[target]bool{{"openai", "model-a"}: true})
+		req := chat("", defaultAlias)
+		if err := PreRequestHook(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+		ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, restriction)
+		if _, short, _ := PreLLMHook(ctx, req); short == nil {
+			t.Fatal("late provider restriction bypassed")
+		}
+	}
+}
+
+func TestMalformedDecisionsRejected(t *testing.T) {
+	for _, body := range []string{
+		`{"model_id":"gpt-frontier-class","backend_id":"openai","error":"failure"}`,
+		`{"model_id":"bad","model_id":"gpt-frontier-class","backend_id":"openai"}`,
+		`{"model_id":"gpt-frontier-class","backend_id":"openai","Backend_ID":"bad"}`,
+		`{"model_id":"gpt-frontier-class","backend_id":"openai","Error":null}`,
+		`{"model_id":"gpt-frontier-class","backend_id":"openai"}null`,
+		`{"model_id":"*","backend_id":"openai"}`,
+	} {
+		if _, err := parseDecision([]byte(body)); err == nil {
+			t.Errorf("malformed decision accepted: %s", body)
+		}
+	}
+	if _, err := parseDecision([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai","error":null,"candidates":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"*", "model-*", "any?", "model\u0001prefix", "a\u2003b"} {
+		if cleanID(id) {
+			t.Errorf("not an explicit clean deployment id: %q", id)
+		}
+	}
+}
+
+func TestDirectProviderCredentialRequiresExplicitRoute(t *testing.T) {
+	var calls atomic.Int32
+	setup(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(`{"model_id":"gpt-frontier-class","backend_id":"openai"}`))
+	}, 300)
+	ctx := ctxFor("tenant", map[target]bool{{"openai", "model-a"}: true})
+	ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{})
+	req := chat("", defaultAlias)
+	if err := PreRequestHook(ctx, req); err == nil {
+		t.Fatal("automatic routing accepted direct key")
+	}
+	if _, short, _ := PreLLMHook(ctx, req); short == nil {
+		t.Fatal("direct key not blocked")
+	}
+	if calls.Load() != 0 {
+		t.Fatal("sidecar contacted for direct-key alias")
+	}
+	req = chat("openai", "model-a")
+	if err := PreRequestHook(ctx, req); err != nil {
+		t.Fatal("explicit route was mutated")
+	}
+	if _, short, _ := PreLLMHook(ctx, req); short != nil {
+		t.Fatal("explicit direct-key route blocked by plugin")
+	}
+	// Even a late direct credential injected downstream must not be sent
+	// to a provider chosen by automatic routing.
+	ctx = ctxFor("tenant", map[target]bool{{"openai", "model-a"}: true})
+	req = chat("", defaultAlias)
+	if err := PreRequestHook(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	ctx.SetValue(schemas.BifrostContextKeyDirectKey, schemas.Key{})
+	if _, short, _ := PreLLMHook(ctx, req); short == nil {
+		t.Fatal("late direct key escaped guard")
 	}
 }

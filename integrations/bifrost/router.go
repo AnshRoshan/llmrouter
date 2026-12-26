@@ -6,7 +6,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
@@ -34,10 +38,11 @@ type deployment struct {
 	Model     string `json:"model"`
 }
 type settings struct {
-	Endpoint     string `json:"endpoint"`
-	TokenEnv     string `json:"token_env"`
-	VirtualModel string `json:"virtual_model"`
-	TimeoutMS    int    `json:"timeout_ms"`
+	Endpoint       string `json:"endpoint"`
+	TokenEnv       string `json:"token_env"`
+	IdentityKeyEnv string `json:"identity_key_env"`
+	VirtualModel   string `json:"virtual_model"`
+	TimeoutMS      int    `json:"timeout_ms"`
 	// Unsafe to enable on a multi-tenant gateway. It admits only requests
 	// that present no credential or unresolved identity/grant.
 	AllowUnscoped bool         `json:"allow_unscoped"`
@@ -48,13 +53,22 @@ type pair struct{ Backend, Model string }
 type target struct{ Provider, Model string }
 
 type selector struct {
-	cfg    settings
-	token  string
-	client *http.Client
+	cfg         settings
+	token       string
+	identityKey []byte
+	client      *http.Client
 }
 
 func cleanID(s string) bool {
-	return s != "" && len(s) <= 256 && !strings.ContainsAny(s, "\r\n\t ") && strings.IndexByte(s, 0) < 0
+	if s == "" || len(s) > 256 || strings.ContainsAny(s, "*?") {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func newSelector(cfg settings) (*selector, error) {
@@ -89,12 +103,24 @@ func newSelector(cfg settings) (*selector, error) {
 	if strings.TrimSpace(token) == "" || strings.ContainsAny(token, "\r\n") {
 		return nil, errors.New("sidecar bearer token is required in the configured environment variable")
 	}
+	if cfg.IdentityKeyEnv == "" {
+		cfg.IdentityKeyEnv = "LLMROUTER_ID_KEY"
+	}
+	if cfg.IdentityKeyEnv == cfg.TokenEnv {
+		return nil, errors.New("identity_key_env must be separate from the bearer token environment variable")
+	}
+	encodedKey := os.Getenv(cfg.IdentityKeyEnv)
+	identityKey, err := base64.StdEncoding.DecodeString(encodedKey)
+	if err != nil || len(identityKey) != 32 || encodedKey == token || string(identityKey) == token {
+		return nil, errors.New("identity_key_env requires a separate base64-encoded 32-byte secret")
+	}
 	if len(cfg.Deployments) == 0 || len(cfg.Deployments) > 256 {
 		return nil, errors.New("deployments must contain 1..256 mappings")
 	}
 	seen := map[pair]bool{}
+	concrete := map[target]bool{}
 	for _, d := range cfg.Deployments {
-		if !cleanID(d.BackendID) || !cleanID(d.ModelID) || !cleanID(d.Provider) || !cleanID(d.Model) || strings.Contains(d.Provider, "/") || d.Model == cfg.VirtualModel {
+		if !cleanID(d.BackendID) || !cleanID(d.ModelID) || !cleanID(d.Provider) || !cleanID(d.Model) || strings.Contains(d.Provider, "/") || strings.EqualFold(d.Model, cfg.VirtualModel) {
 			return nil, errors.New("invalid deployment mapping")
 		}
 		p := pair{d.BackendID, d.ModelID}
@@ -102,6 +128,14 @@ func newSelector(cfg settings) (*selector, error) {
 			return nil, errors.New("duplicate symbolic deployment mapping")
 		}
 		seen[p] = true
+		// Two symbolic pairs mapping to one gateway target falsely imply two
+		// independent deployment/cache identities. Reject ambiguity even if
+		// spelling differs only by case.
+		t := target{strings.ToLower(d.Provider), strings.ToLower(d.Model)}
+		if concrete[t] {
+			return nil, errors.New("duplicate concrete provider/model deployment mapping")
+		}
+		concrete[t] = true
 	}
 	transport := &http.Transport{
 		// Deliberately do not read proxy environment: prompt and bearer key
@@ -112,7 +146,10 @@ func newSelector(cfg settings) (*selector, error) {
 		TLSHandshakeTimeout:    time.Duration(cfg.TimeoutMS) * time.Millisecond,
 		DisableCompression:     true,
 	}
-	return &selector{cfg, token, &http.Client{Transport: transport, Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+	return &selector{
+		cfg: cfg, token: token, identityKey: identityKey,
+		client: &http.Client{Transport: transport, Timeout: time.Duration(cfg.TimeoutMS) * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}, nil
 }
 
 type message struct {
@@ -132,20 +169,28 @@ type decision struct {
 	BackendID string `json:"backend_id"`
 }
 
-// namespaceSession avoids cross-tenant affinity collisions and never sends raw
-// credentials or user/session IDs. No session inference is shared by tenants.
-func namespaceSession(tenant, session string, messages []message) string {
-	if session == "" {
-		for _, m := range messages {
-			if m.Role == "user" {
-				session = m.Content
-				break
-			}
-		}
+// opaqueID uses domain-separated HMACs so low-entropy identity/session IDs
+// cannot be recovered by dictionary attacks on sidecar traces. The separate
+// operator-managed identity key is never transmitted to the sidecar.
+func (s *selector) opaqueID(purpose, tenant, id string) string {
+	material, _ := json.Marshal([]string{"llmrouter-bifrost-v1", purpose, tenant, id})
+	h := hmac.New(sha256.New, s.identityKey)
+	_, _ = h.Write(material)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// namespaceSession never infers conversation identity from prompt text. If
+// Bifrost has no enabled explicit/harness session, use an independent opaque
+// random ID; omitting session_id would cause v1 to infer a shared prompt key.
+func (s *selector) namespaceSession(tenant, session string) (string, error) {
+	if session != "" {
+		return s.opaqueID("session", tenant, session), nil
 	}
-	b, _ := json.Marshal([]string{tenant, session})
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+	var randomID [32]byte
+	if _, err := rand.Read(randomID[:]); err != nil {
+		return "", errors.New("could not generate isolated session ID")
+	}
+	return hex.EncodeToString(randomID[:]), nil
 }
 
 // selectRoute filters *pairs* locally using the gateway's resolved grant.
@@ -171,13 +216,15 @@ func (s *selector) selectRoute(ctx context.Context, messages []message, tenant, 
 	if len(messages) == 0 {
 		return target{}, nil, errors.New("no text messages to route")
 	}
-	r := request{Messages: messages, SessionID: namespaceSession(tenant, session, messages)}
+	sessionID, err := s.namespaceSession(tenant, session)
+	if err != nil {
+		return target{}, nil, err
+	}
+	r := request{Messages: messages, SessionID: sessionID}
 	if requestID != "" {
 		// The legacy sidecar echoes request_id into a header. Use a fixed-length
 		// safe opaque ID, rather than raw user-controlled header text.
-		material, _ := json.Marshal([]string{tenant, requestID})
-		sum := sha256.Sum256(material)
-		r.RequestID = hex.EncodeToString(sum[:])
+		r.RequestID = s.opaqueID("request", tenant, requestID)
 	}
 	for m := range models {
 		r.Constraints.AllowedModels = append(r.Constraints.AllowedModels, m)
@@ -208,13 +255,60 @@ func (s *selector) selectRoute(ctx context.Context, messages []message, tenant, 
 	if err != nil || len(body) > maxResponse {
 		return target{}, nil, errors.New("llmrouter response too large or unreadable")
 	}
-	var d decision
-	if err = json.Unmarshal(body, &d); err != nil || !cleanID(d.ModelID) || !cleanID(d.BackendID) {
-		return target{}, nil, errors.New("invalid llmrouter decision response")
+	d, err := parseDecision(body)
+	if err != nil {
+		return target{}, nil, err
 	}
 	t, ok := candidates[pair{d.BackendID, d.ModelID}]
 	if !ok {
 		return target{}, nil, errors.New("llmrouter selected an unmapped or unauthorized pair")
 	}
 	return t, permitted, nil
+}
+
+// parseDecision rejects ambiguous top-level keys and any non-null error even
+// if the response also contains plausible model/backend IDs. Other decision
+// metadata is intentionally ignored, never treated as an execution directive.
+func parseDecision(body []byte) (decision, error) {
+	invalid := errors.New("invalid llmrouter decision response")
+	dec := json.NewDecoder(bytes.NewReader(body))
+	start, err := dec.Token()
+	if err != nil || start != json.Delim('{') {
+		return decision{}, invalid
+	}
+	fields := map[string]json.RawMessage{}
+	seen := map[string]bool{}
+	for dec.More() {
+		token, err := dec.Token()
+		k, ok := token.(string)
+		if err != nil || !ok || seen[strings.ToLower(k)] {
+			return decision{}, invalid
+		}
+		seen[strings.ToLower(k)] = true
+		var v json.RawMessage
+		if err := dec.Decode(&v); err != nil {
+			return decision{}, invalid
+		}
+		fields[k] = v
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim('}') {
+		return decision{}, invalid
+	}
+	var discard json.RawMessage
+	if err := dec.Decode(&discard); err != io.EOF {
+		return decision{}, invalid
+	}
+	// Keys in the v1 decision contract are lowercase snake_case; variants
+	// of the error key are treated conservatively as invalid too.
+	for k, v := range fields {
+		if strings.EqualFold(k, "error") && (k != "error" || !bytes.Equal(bytes.TrimSpace(v), []byte("null"))) {
+			return decision{}, invalid
+		}
+	}
+	var d decision
+	if json.Unmarshal(fields["model_id"], &d.ModelID) != nil || json.Unmarshal(fields["backend_id"], &d.BackendID) != nil || !cleanID(d.ModelID) || !cleanID(d.BackendID) {
+		return decision{}, invalid
+	}
+	return d, nil
 }
