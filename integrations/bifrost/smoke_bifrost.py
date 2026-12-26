@@ -1,11 +1,18 @@
 """Local, no-provider-credential Bifrost integration smoke; expects ABI-matched host/plugin."""
-import argparse, base64, contextlib, http.server, json, os, pathlib, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
+import argparse, base64, contextlib, http.server, json, os, pathlib, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 TOKEN = "synthetic-router-smoke-token"
 VK_FULL = "sk-bf-local-smoke-all"
 VK_LIMITED = "sk-bf-local-smoke-a-only"
+VK_B_ONLY = "sk-bf-local-smoke-b-only"
 MODEL = "smoke-model"
 PROVIDER_KEYS = {"mock-a": "synthetic-provider-a-key", "mock-b": "synthetic-provider-b-key"}
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+OPEN_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+MAX_TRACE_BYTES = 1 << 20
+CLI_MARKER = "synthetic-private-bifrost-cli-fixture"
+CLI_SESSION = "synthetic-owned-bifrost-session"
 
 def read_json(handler):
     return json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
@@ -43,10 +50,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send({"error": "unexpected path"}, 404)
         self.server.calls.append(r)
         if self.headers.get("Authorization") != "Bearer " + PROVIDER_KEYS[kind] or r.get("model") != MODEL:
+            self.server.provider_statuses.append(401)
             return self.send({"error": {"message": "wrong synthetic target or credential", "type": "authentication_error"}}, 401)
         prompt = r["messages"][-1]["content"]
         if kind == "mock-a" and prompt == "fallback":
+            self.server.provider_statuses.append(503)
             return self.send({"error": {"message": "synthetic upstream unavailable", "type": "server_error", "code": "server_error"}}, 503)
+        self.server.provider_statuses.append(200)
         if r.get("stream"):
             events = [
                 {"id":"mock","object":"chat.completion.chunk","created":1,"model":MODEL,"choices":[{"index":0,"delta":{"role":"assistant","content":kind},"finish_reason":None}]},
@@ -64,7 +74,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 @contextlib.contextmanager
 def mock(kind):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    srv.kind, srv.calls, srv.received_headers = kind, [], []
+    srv.kind, srv.calls, srv.received_headers, srv.provider_statuses = kind, [], [], []
     t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
     try: yield srv
     finally: srv.shutdown(); srv.server_close(); t.join()
@@ -84,18 +94,161 @@ def vk(value, name, providers):
     return {"id":name,"value":value,"name":name,"is_active":True,
             "provider_configs":[{"provider":p,"allowed_models":[MODEL],"key_ids":[p+"-key"],"weight":1.0} for p in providers]}
 
-def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False):
-    body = json.dumps({"model":model,"messages":[{"role":"user","content":prompt}],"stream":stream}).encode()
+def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False, session=None, metadata=False):
+    messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
+    body = json.dumps({"model": model, "messages": messages, "stream": stream}).encode()
     headers = {"Content-Type": "application/json"}
     if key is not None: headers["x-bf-vk"] = key
+    if session is not None: headers["x-bf-session-id"] = session
     r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers=headers)
+    def result(resp):
+        data = resp.read(MAX_TRACE_BYTES + 1)
+        if len(data) > MAX_TRACE_BYTES:
+            raise RuntimeError("oversized synthetic gateway response")
+        response = (resp.code, data.decode())
+        if metadata: response += ({k.lower(): v for k, v in resp.headers.items()},)
+        return response
     try:
-        with urllib.request.urlopen(r, timeout=12) as resp: return resp.status, resp.read().decode()
-    except urllib.error.HTTPError as e: return e.code, e.read().decode()
+        with OPEN_LOCAL.open(r, timeout=12) as resp: return result(resp)
+    except urllib.error.HTTPError as e:
+        with e: return result(e)
 
-def smoke(binary, plugin):
-    with mock("sidecar") as side, mock("mock-a") as a, mock("mock-b") as b, tempfile.TemporaryDirectory(prefix="bifrost-smoke-") as td:
-        root=pathlib.Path(td)
+
+@contextlib.contextmanager
+def actual_cli(root):
+    """Run the repository's actual Python CLI with one explicit toy model/fleet."""
+    trace = root / "cli-decisions.jsonl"
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR") if k in os.environ}
+    env.update({"HOME": str(root), "TMPDIR": str(root), "PYTHONDONTWRITEBYTECODE":"1",
+                "PYTHONUTF8":"1", "PYTHONPATH":str(ROOT / "llmrouter" / "src")})
+    with (root / "cli.log").open("w+") as log:
+        child = subprocess.Popen([
+            sys.executable, "-B", "-m", "llmrouter", "serve", "--host", "127.0.0.1",
+            "--port", str(port), "--token", TOKEN, "--fleet-config",
+            str(HERE / "fixtures" / "local-fleet.json"),
+            "--trace", str(trace), "--trace-redact",
+        ], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            end = time.monotonic() + 20
+            while time.monotonic() < end:
+                if child.poll() is not None:
+                    raise RuntimeError("actual CLI exited before readiness")
+                health = urllib.request.Request(base + "/healthz", headers={"Authorization": "Bearer " + TOKEN})
+                try:
+                    with OPEN_LOCAL.open(health, timeout=.5) as resp:
+                        data = json.loads(resp.read(16384))
+                        assert data["ok"] is True and data["engine"] == "llmrouter"
+                        assert (data["models"], data["backends"]) == (1, 2)
+                        assert "allowed_pairs_v1" in data["capabilities"]
+                        break
+                except (OSError, TimeoutError):
+                    time.sleep(.1)
+            else:
+                raise RuntimeError("actual configured CLI startup timed out")
+            # Authentication is real. An unauthenticated diagnostic cannot
+            # declare readiness or obtain the configuration.
+            try:
+                with OPEN_LOCAL.open(base + "/healthz", timeout=1):
+                    raise AssertionError("CLI healthz answered without bearer authorization")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401, e.code
+                e.close()
+            print("actual configured Python CLI authenticated health + exact pair capability: PASS")
+            yield base + "/decide", trace
+        except BaseException:
+            log.flush()
+            log.seek(0)
+            print("CLI synthetic diagnostics:", log.read()[-4000:])
+            raise
+        finally:
+            child.terminate()
+            try: child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
+
+def decision_rows(trace):
+    if not trace.exists():
+        return []
+    assert trace.stat().st_size <= MAX_TRACE_BYTES
+    return [row for line in trace.read_text(encoding="utf-8").splitlines()
+            if (row := json.loads(line)).get("event") == "decision"]
+
+def real_cli_checks(port, trace, a, b):
+    # This test deliberately configures the same symbolic model on the two
+    # backends. A is much cheaper. Only B is eligible for the restricted VK,
+    # so a model-only allowlist cannot enforce the actual backend boundary.
+    system = (CLI_MARKER + " stable system prefix ") * 32
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": CLI_MARKER + " turn one"}]
+    for index in range(2):
+        status, body, headers = req(port, messages, key=VK_B_ONLY, session=CLI_SESSION, metadata=True)
+        assert status == 200, (status, body)
+        assert json.loads(body)["choices"][0]["message"]["content"] == "mock-b"
+        assert headers.get("x-bifrost-routing-info-provider") == "mock-b"
+        assert headers.get("x-bifrost-routing-info-model") == MODEL
+        assert len(a.calls) == 0 and len(b.calls) == index + 1
+        assert b.calls[-1]["model"] == MODEL
+        assert b.received_headers[-1].get("authorization") == "Bearer " + PROVIDER_KEYS["mock-b"]
+        assert TOKEN not in json.dumps(b.received_headers[-1])
+        rows = decision_rows(trace)
+        assert len(rows) == index + 1
+        assert (rows[-1]["model_id"], rows[-1]["backend_id"]) == ("fixture-chat", "backend-b")
+        if index == 0:
+            messages = messages + [{"role":"assistant", "content":"mock-b"},
+                                   {"role":"user", "content":CLI_MARKER + " turn two"}]
+    rows = decision_rows(trace)
+    assert rows[0]["session_key"] == rows[1]["session_key"]
+    assert rows[0]["request_id"] != rows[1]["request_id"]
+    print("real CLI -> native Bifrost -> restricted backend B for both turns; cheaper denied A zero dispatch: PASS")
+    # A direct allowed model request still bypasses router selection entirely.
+    status, body, headers = req(port, "explicit", model="mock-b/" + MODEL, key=VK_B_ONLY, metadata=True)
+    assert status == 200 and json.loads(body)["choices"][0]["message"]["content"] == "mock-b", (status, body)
+    assert headers.get("x-bifrost-routing-info-provider") == "mock-b"
+    assert len(a.calls) == 0 and len(b.calls) == 3 and len(decision_rows(trace)) == 2
+    print("real CLI trace unchanged by explicit allowed model bypass: PASS")
+
+    # Fresh full grant and session: cheaper backend A is selected by the actual
+    # CLI, A returns a synthetic 503; Bifrost's configured fallback serves B.
+    # Unlike the trace's recommendation, HTTP fixture records prove dispatch.
+    status, body, headers = req(port, "fallback", session="synthetic-full-fallback", metadata=True)
+    assert status == 200 and json.loads(body)["choices"][0]["message"]["content"] == "mock-b", (status, body)
+    assert headers.get("x-bifrost-routing-info-provider") == "mock-b"
+    assert headers.get("x-bifrost-routing-info-is-fallback", "").lower() == "true"
+    assert len(a.calls) == 1 and len(b.calls) == 4
+    assert a.provider_statuses == [503] and b.provider_statuses == [200] * 4
+    assert a.calls[-1]["messages"][-1]["content"] == "fallback"
+    assert b.calls[-1]["messages"][-1]["content"] == "fallback"
+    assert a.received_headers[-1].get("authorization") == "Bearer " + PROVIDER_KEYS["mock-a"]
+    assert b.received_headers[-1].get("authorization") == "Bearer " + PROVIDER_KEYS["mock-b"]
+    rows = decision_rows(trace)
+    assert len(rows) == 3
+    assert [(row["model_id"], row["backend_id"]) for row in rows] == [
+        ("fixture-chat", "backend-b"), ("fixture-chat", "backend-b"), ("fixture-chat", "backend-a")]
+    assert rows[2]["session_key"] != rows[0]["session_key"]
+    assert len({row["request_id"] for row in rows}) == 3
+    raw = trace.read_text(encoding="utf-8")
+    for marker in (CLI_MARKER, CLI_SESSION, TOKEN, VK_FULL, VK_B_ONLY, *PROVIDER_KEYS.values()):
+        assert marker not in raw, "raw synthetic marker unexpectedly persisted"
+    print("real CLI planned A, actual Bifrost-controlled 503 fallback served B; redacted correlated trace: PASS")
+
+def smoke(binary, plugin, real_sidecar=False):
+    with contextlib.ExitStack() as stack:
+        a = stack.enter_context(mock("mock-a"))
+        b = stack.enter_context(mock("mock-b"))
+        td = stack.enter_context(tempfile.TemporaryDirectory(prefix="bifrost-smoke-"))
+        root = pathlib.Path(td)
+        if real_sidecar:
+            endpoint, trace = stack.enter_context(actual_cli(root))
+            model_a = model_b = "fixture-chat"
+            side = None
+        else:
+            side = stack.enter_context(mock("sidecar"))
+            endpoint, trace = url(side) + "/decide", None
+            model_a, model_b = "class-a", "class-b"
         pricing=root/"pricing.json"; pricing.write_text(json.dumps({MODEL:{"provider":"openai","base_model":MODEL,"mode":"chat","input_cost_per_token":1e-6,"output_cost_per_token":1e-6,"max_input_tokens":8192,"max_output_tokens":4096}}))
         params=root/"params.json"; params.write_text("{}")
         mcp=root/"mcp-library.json"; mcp.write_text("[]")
@@ -104,9 +257,9 @@ def smoke(binary, plugin):
           "config_store":{"enabled":True,"type":"sqlite","config":{"path":str(root/"config.db")}},
           "framework":{"pricing":{"pricing_url":pricing.as_uri(),"model_parameters_url":params.as_uri(),"mcp_library_url":mcp.as_uri(),"pricing_sync_interval":86400}},
           "providers":{"mock-a":provider(a),"mock-b":provider(b)},
-          "governance":{"auth_config":{"is_enabled":False},"virtual_keys":[vk(VK_FULL,"smoke-full",["mock-a","mock-b"]),vk(VK_LIMITED,"smoke-limited",["mock-a"])],
+          "governance":{"auth_config":{"is_enabled":False},"virtual_keys":[vk(VK_FULL,"smoke-full",["mock-a","mock-b"]),vk(VK_LIMITED,"smoke-limited",["mock-a"])] + ([vk(VK_B_ONLY,"smoke-b-only",["mock-b"])] if real_sidecar else []),
              "routing_rules":[{"id":"local-fallback","name":"Mock fallback","enabled":True,"cel_expression":"provider == 'mock-a' && model == '"+MODEL+"'","targets":[{"provider":"mock-a","model":MODEL,"weight":1.0}],"fallbacks":["mock-b/"+MODEL],"scope":"global","priority":0}]},
-          "plugins":[{"name":"telemetry","enabled":False},{"name":"llmrouter","enabled":True,"path":str(plugin),"placement":"builtin","order":4,"config":{"endpoint":url(side)+"/decide","token_env":"LLMROUTER_TOKEN","identity_key_env":"LLMROUTER_ID_KEY","require_exact_pairs":True,"timeout_ms":3000,"deployments":[{"backend_id":"backend-a","model_id":"class-a","provider":"mock-a","model":MODEL},{"backend_id":"backend-b","model_id":"class-b","provider":"mock-b","model":MODEL}]}}]
+          "plugins":[{"name":"telemetry","enabled":False},{"name":"llmrouter","enabled":True,"path":str(plugin),"placement":"builtin","order":4,"config":{"endpoint":endpoint,"token_env":"LLMROUTER_TOKEN","identity_key_env":"LLMROUTER_ID_KEY","require_exact_pairs":True,"timeout_ms":3000,"deployments":[{"backend_id":"backend-a","model_id":model_a,"provider":"mock-a","model":MODEL},{"backend_id":"backend-b","model_id":model_b,"provider":"mock-b","model":MODEL}]}}]
         }
         (root/"config.json").write_text(json.dumps(config))
         with socket.socket() as s: s.bind(("127.0.0.1",0)); port=s.getsockname()[1]
@@ -118,10 +271,13 @@ def smoke(binary, plugin):
                 while time.monotonic()<end:
                     if child.poll() is not None: raise RuntimeError("Bifrost process exited")
                     try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=1): break
+                        with OPEN_LOCAL.open(f"http://127.0.0.1:{port}/health",timeout=1): break
                     except urllib.error.HTTPError: time.sleep(.2)
                     except (OSError,TimeoutError): time.sleep(.2)
                 else: raise RuntimeError("Bifrost startup timed out")
+                if real_sidecar:
+                    real_cli_checks(port, trace, a, b)
+                    return
                 # Route, explicit bypass, streaming, unauthorized pair, and native fallback.
                 status,text=req(port,"normal")
                 assert status==200 and "mock-a" in text,(status,text)
@@ -177,4 +333,6 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--bifrost",required=True,type=lambda p:pathlib.Path(p).resolve())
     p.add_argument("--plugin",required=True,type=lambda p:pathlib.Path(p).resolve())
-    args=p.parse_args();smoke(args.bifrost,args.plugin)
+    args=p.parse_args()
+    smoke(args.bifrost, args.plugin)
+    smoke(args.bifrost, args.plugin, real_sidecar=True)
