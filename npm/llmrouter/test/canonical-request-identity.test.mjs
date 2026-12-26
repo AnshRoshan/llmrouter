@@ -13,6 +13,16 @@ for (const row of requests.rows) test("canonical request identity: "+row.name, (
   assert.deepEqual({sticky_key:req.stickyKey(),prompt_fingerprint:req.promptFingerprint(),invalidators_hash:req.invalidatorsFingerprint()},row.expected);
   assert.equal(RoutingRequest.fromPayload({...row.request,identity:{scheme:"canonical-v2",namespace:"evil"}}).identity.scheme,"legacy-v1");
 });
+test("canonical request rejects non-array tools and accepts optional tools",()=>{
+  const payload={messages:[{role:"user",content:"synthetic"}]}, identity=identityConfig("canonical-v2","fixture-pool");
+  for (const tools of [{}, "", false, 0]) {
+    assert.throws(()=>RoutingRequest.fromPayload({...payload,tools},identity));
+  }
+  assert.deepEqual(RoutingRequest.fromPayload(payload,identity).tools,[]);
+  for (const tools of [null, [], [{name:"lookup"}]]) {
+    assert.deepEqual(RoutingRequest.fromPayload({...payload,tools},identity).tools,tools ?? []);
+  }
+});
 test("request handoff and rendezvous",()=>{
   const row=requests.rendezvous, identity=identityConfig("canonical-v2",row.namespace);
   assert.deepEqual(rendezvousRank(row.key,row.nodes,identity),row.rank);

@@ -20,6 +20,24 @@ def test_request_identity(row):
     assert RoutingRequest.from_payload({**row["request"], "identity": {"scheme": CANONICAL_V2, "namespace": "evil"}}).identity.scheme == "legacy-v1"
 
 
+@pytest.mark.parametrize("tools", [{}, "", False, 0])
+def test_canonical_request_rejects_non_array_tools(tools):
+    payload = {"messages": [{"role": "user", "content": "synthetic"}], "tools": tools}
+    identity = IdentityConfig(CANONICAL_V2, "fixture-pool")
+    with pytest.raises(ValueError, match="tools"):
+        RoutingRequest.from_payload(payload, identity=identity)
+    assert RoutingRequest.from_payload(payload).tools == ()  # legacy-v1
+
+
+def test_canonical_request_accepts_optional_tools():
+    payload = {"messages": [{"role": "user", "content": "synthetic"}]}
+    identity = IdentityConfig(CANONICAL_V2, "fixture-pool")
+    assert RoutingRequest.from_payload(payload, identity=identity).tools == ()
+    tool = {"name": "lookup"}
+    for tools in (None, [], [tool], (tool,)):
+        assert RoutingRequest.from_payload({**payload, "tools": tools}, identity=identity).tools == tuple(tools or ())
+
+
 def test_request_handoff_and_rendezvous():
     row = REQUESTS["rendezvous"]
     identity = IdentityConfig(CANONICAL_V2, row["namespace"])

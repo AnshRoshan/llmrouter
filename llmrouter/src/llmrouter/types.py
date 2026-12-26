@@ -313,7 +313,10 @@ class RoutingRequest:
         raw_messages = obj.get("messages") or []
         if not isinstance(raw_messages, Sequence) or not raw_messages:
             raise ValueError("payload needs a non-empty 'messages' array")
+        raw_tools = obj.get("tools")
         if identity.scheme == CANONICAL_V2:
+            if raw_tools is not None and type(raw_tools) not in (list, tuple):
+                raise ValueError("canonical identity tools must be an array")
             if any(type(m) is not dict
                    or ("role" in m and type(m["role"]) is not str)
                    or ("content" in m and type(m["content"]) not in (str, list, tuple))
@@ -348,7 +351,7 @@ class RoutingRequest:
             workload=WorkloadClass(str(workload)) if workload else None,
             session_id=obj.get("session_id"),
             agent_profile=obj.get("agent_profile"),
-            tools=tuple(obj.get("tools") or ()),
+            tools=tuple(raw_tools or ()),
             retrieved=tuple(str(r) for r in (obj.get("retrieved") or ())),
             tags=frozenset(str(t) for t in (obj.get("tags") or ())),
             constraints=constraints,
