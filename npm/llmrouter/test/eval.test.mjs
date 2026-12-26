@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { roundEvalMetric } from "../dist/cli.js";
 
 import {
   baselineFailures,
@@ -56,8 +57,8 @@ test("eval report matches the Python anchor (declared-workload section)", () => 
   assert.deepEqual(report.routing_mix, { "gpt-frontier-class": 6 });
   assert.equal(report.avg_quality, 0.8917);
   assert.equal(report.best_selection_rate, 1.0);
-  assert.equal(report.est_cost_usd, 0.06031);
-  assert.equal(report.est_cost_frontier_baseline_usd, 0.06031);
+  assert.equal(report.est_cost_usd, 0.06051);
+  assert.equal(report.est_cost_frontier_baseline_usd, 0.06051);
   assert.equal(report.savings_vs_frontier_pct, 0.0);
   assert.deepEqual(report.misroutes, []);
   assert.deepEqual(report.workload_mismatches, []);
@@ -67,6 +68,18 @@ test("eval report matches the Python anchor (declared-workload section)", () => 
     asserted_turns: 0, reused: 0, switched: 0, violations: [],
   });
   assert.deepEqual(report.robustness, { pairs: 0, agreed: 0, agreement_rate: null });
+});
+
+test("eval rounding matches Python exact binary near-half and real ties", () => {
+  // Multiplying by 1e6 rounds the first value to a false .5 tie; the raw
+  // binary sum itself is below that tie. Do not scale before rounding.
+  assert.equal(roundEvalMetric(0.036645499999999998, 6), 0.036645);
+  assert.equal(roundEvalMetric(0.036645500000000005, 6), 0.036646);
+  assert.equal(roundEvalMetric(.125, 2), .12);
+  assert.equal(roundEvalMetric(.375, 2), .38);
+  assert.equal(roundEvalMetric(-.125, 2), -.12);
+  assert.equal(roundEvalMetric(2.5, 0), 2);
+  assert.equal(roundEvalMetric(3.5, 0), 4);
 });
 
 test("eval full suite: stickiness, robustness and tier assertions hold", () => {
