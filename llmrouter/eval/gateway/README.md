@@ -1,0 +1,198 @@
+# Gateway-observation report (offline, v1)
+
+llmrouter decides; the installed gateway executes and owns its retry chain,
+credentials, policy, logging and billing. This tool aggregates already
+collected, **normalized logical-request** observations (not task/session ground truth). It does not install a gateway plugin,
+read raw OTLP/vendor exports, contact an evaluator, or invoke any model.
+The separate [v0 engine contract](../v0/README.md) remains the deterministic
+test of routing behavior. Neither its quality priors nor this sample's scores
+are measurements of answer quality.
+
+From the repository root, Python 3.10+ (standard library only):
+
+```sh
+python llmrouter/eval/gateway/report.py llmrouter/eval/gateway/example.synthetic.jsonl
+python -m unittest discover -s llmrouter/eval/gateway -p 'test_*.py'
+# Use "-" to stream a normalized export from a pipe.
+```
+
+## Observation format
+
+One JSON object per completed **logical request** (including failed/cancelled
+requests), not one per retry, span, SSE chunk, or fallback. Emit all arms even
+when usage/quality is unavailable. Omit unavailable optional fields or use
+`null`. Explicit zero denotes a known zero. Use opaque IDs; never include raw
+prompts, outputs, account identifiers, service URLs with embedded credentials,
+keys, or headers. This report does not store input or echo arbitrary fields.
+
+Required:
+
+| Field | Meaning |
+|---|---|
+| `schema` | `llmrouter-gateway-observation-v1` |
+| `experiment_id` | Stable experiment/run ID. Keep model versions, pricing dates, gateway release/config, sampling and evaluator versions in an external run manifest. |
+| `gateway` | Same gateway/version in both arms (e.g. `bifrost-pinned-build`). |
+| `evidence` | `actual_provider` for real provider traffic, even if cost is a gateway estimate; `synthetic` for simulated/mocked/replayed fixtures. |
+| `arm` | `native_baseline` = native gateway policy; `sidecar` = same gateway plus llmrouter decision integration. |
+| `case_id` | Same replay case/turn ID across arms. Include replicate/turn number so it is unique within an arm. |
+| `request_id` | Unique logical request correlation ID within an arm, not an upstream attempt ID. |
+| `status` | `success`, `failure`, or `cancelled`. Transport success is not answer quality. |
+
+Optional:
+
+| Field | Meaning |
+|---|---|
+| `session_id` | Opaque session correlation for source analysis; report pairs by case, not session. |
+| `selected_route` | Predicted/primary route before dispatch, object `{"provider":"p","model":"m","backend":"deployment-id"}`; backend optional. |
+| `served_route` | The actual route verified from execution after fallback, same shape. Do not fill from the prediction or client model alias. Omit when unknown or a response cache answered without upstream service. |
+| `fallback` | Gateway observed fallback (boolean); absence is not false. |
+| `response_cache_hit` | Gateway response/semantic cache hit (boolean), **not** provider prompt-cache reuse. |
+| `latency_ms`, `ttft_ms`, `decision_latency_ms` | Nonnegative elapsed milliseconds: logical request wall latency, first generated output token/chunk, sidecar decision including its RPC. Keep timing boundaries identical across arms. TTFT is optional even on successful responses. |
+| `usage` | Object with `source` = `provider_reported`, `gateway_estimate`, or `fixture`. Fields are nonnegative integer counters: disjoint ordinary `input_tokens`, `cache_read_tokens`, `cache_write_tokens`; optional inclusive `total_input_tokens`, `output_tokens`, non-additive `cache_miss_tokens` and subset `cache_write_1h_tokens`. Normalize counts for the actual served inference. Do not double-count attempts or stream totals; keep unknown counts absent. |
+| `cost` | Object with `source` = `gateway_estimate`, `invoice`, or `fixture` and nonnegative `usd`: **total logical-request** cost, including incurred costs of failed attempts, fallbacks and any classifier/evaluator-on-hot-path decisions. If some charges are unknown, omit the whole request cost; put infrastructure overhead in the external manifest. Use invoice only for cost attributable to that request. |
+| `quality` | Array of external judgments, each `{"metric":"task-correctness-rubric-v2","score":0.9}` (score 0–1, higher is better, identical rubric/calibration/version across arms). Join offline evaluation results to the observation using experiment/arm/request ID before import. Missing scores are never guessed or treated as zero; report failed-task labels when the rubric defines them. |
+
+Token normalization follows llmrouter's disjoint `Usage` billing buckets:
+`input_tokens` is **ordinary non-cache input** (not inclusive prompt tokens).
+`total_input_tokens` is inclusive, exactly ordinary + read + write when all
+three disjoint counts are known. The reporter derives a total only if all
+three counts are available, or validates a supplied total against them.
+For providers with inclusive prompt usage (e.g. 10,000 prompt tokens, 8,000
+cache reads, zero billed writes), export ordinary input=2,000, read=8,000,
+write=0, total=10,000. If any bucket is unknown, keep it absent/null;
+do not subtract guessed zeros. A provider's cache miss count is an
+affinity-only observation which can overlap ordinary input and writes; it
+is not another billable bucket, and an implicit-cache miss is not a billed
+write. `cache_write_1h_tokens` is a subset of the write count, not another
+charge. Output includes billed reasoning tokens when available. Response-cache
+hits and upstream prefix-cache tokens are different mechanisms. Omit usage
+values that a gateway cannot verify; never promote an estimate to
+provider-reported. Synthetic rows may use only fixture cost/usage sources;
+actual rows may not use fixture sources. Evidence and cost/usage source
+labels are exporter declarations, not independently authenticated by the
+offline tool.
+
+A gateway outcome ledger may report request/decision/event/attempt IDs,
+an actual model/backend, terminal attempt outcome and disjoint usage.
+Collapse its attempts using the logical request ID; map the *actual* model
+and backend into an approved provider identity from gateway configuration.
+Supply evidence, arm, case ID and usage source from the export context;
+only map the final outcome to logical-request status after fallback is
+resolved. Ledger counters alone do not supply request-wide cost, provider
+billing provenance, or an external quality judgment: if unverified, leave
+them absent. The ledger-shaped unit fixture covers a 10k/8k implicit-cache
+fallback observation without inventing cost.
+
+## Reading the report
+
+Groups are separated by experiment, gateway and evidence; native and sidecar
+arms remain distinct. Duplicate case/request IDs in an arm are errors (collapse
+retries beforehand). Matched-case comparisons only join equal case IDs in the
+same group. Report shows unmatched cases, metric coverage, nulls for unavailable
+metrics, and separate observed cost/usage by source. It does not manufacture
+a full-cohort result from missing prices: `usd_per_successful_request` appears
+only when every request has cost from one source, and paired cost deltas/savings
+refer to the subset with prices of the same source in both arms. Consider
+`full_cohort_comparable`, success counts, label coverage, and missing prices
+before drawing conclusions. Quality comparisons only pair scores with the same
+metric ID; the exporter must guarantee equal rubrics. There is no automatic
+winner or CI quality gate; every success rate and cost-per-success metric is
+request-level, never per-task or per-session. Only an external evaluator with
+complete task/session outcomes can establish task success.
+
+Prefix-cache read rate is the share of rows with known read counts that are
+nonzero; cache-read token share is weighted by **inclusive** total input on
+rows with both counts. The separate explicit-cache-hit-token rate uses reads
+and affinity-only misses when both are known; it never substitutes billed
+writes for unknown misses. Source-specific missing counts use all requests as the denominator.
+Selected/served matching compares provider/model and backend when both supply
+it; a backend provided on just one side is indeterminate. A route mismatch
+doesn't itself prove a fallback. Percentiles use median for p50 and
+nearest-rank for p95. All-request and successful-only timings are separate;
+paired timing deltas are sidecar minus native. Throughput requires a measured
+wall-clock load window and concurrency, not the sum of individual latencies.
+Do that measurement in the external load generator.
+
+The included example is **invented**, not captured from Bifrost, LiteLLM, or
+any real model. It includes a cross-provider fallback, equal external fixture
+scores for the first two turns, and deliberately missing usage/cost/quality
+on the third. It exists to make incomplete-data behavior reproducible; none
+of its apparent savings, latency deltas or quality scores is market evidence.
+
+## Gateway integration seams and source mapping
+
+These are candidates for future adapters, **not** supported/shipped code.
+Keep integration endpoints inside the gateway trust boundary, preserve its
+model and tenant allowlists and explicit model requests, use bounded timeouts,
+and let it handle fallback. Never give an untrusted sidecar or client arbitrary
+upstream targets, credentials, or authority to bypass authz.
+
+| Gateway | Native capability / possible decision seam | Outcome and effort |
+|---|---|---|
+| Bifrost | [Native gateway](https://docs.getbifrost.ai/overview), [model router](https://www.getmaxim.ai/resources/llm-router), [Go plugin hooks](https://docs.getbifrost.ai/plugins/writing-go-plugin). A once-per-request routing hook can map an approved decision to configured provider/model and fallbacks. | Best initial pilot: a small version-pinned Go (or supported plugin runtime) bridge and routing precedence tests. Use its [causal trace](https://docs.getbifrost.ai/api-reference/logging/get-the-causal-trace-of-a-request) to collapse attempts and identify the actual provider. Keep its per-attempt governance, retry, and accounting authoritative. |
+| LiteLLM | [Native routing and affinity](https://docs.litellm.ai/docs/routing), [custom strategies and groups](https://docs.litellm.ai/docs/router/learn/strategies). A custom strategy can select an installed deployment, subject to authorization and route filters. | Python integration is plausible; validate the version-specific strategy contract, model aliases, streams and retries. [Callbacks](https://docs.litellm.ai/docs/observability/custom_callback) and [routing cost telemetry](https://docs.litellm.ai/docs/routing) can supply attempt, response, cost and usage. Some streamed log model fields can identify the requested name rather than the served name; resolve actual deployment or omit. |
+| Envoy / agentgateway | [Envoy external processing](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/ext_proc/v3/ext_proc.proto) exposes a gRPC request/response processor; [agentgateway ExtProc](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/traffic-management/extproc/) documents a compatible seam plus target expressions. Plain Envoy is a general-purpose proxy; agentgateway has AI-specific backends. | Requires an ext_proc bridge instead of pointing the filter directly at HTTP `/decide`. Verify route resolution order, trust boundaries, bounded body buffering and streamed response handling. Preserve approved route identifiers (not arbitrary destinations); reconcile final execution via spans/logs. |
+| Kong | [AI Proxy Advanced](https://developer.konghq.com/plugins/ai-proxy-advanced/) provides provider/model proxying, native load balancing and fallback. [AI custom policies](https://developer.konghq.com/ai-gateway/entities/ai-custom-policy/) share Kong plugin mechanisms; [request PDK](https://developer.konghq.com/gateway/pdk/reference/kong.service.request/) supports request mutation. | A version/edition-specific Lua policy and precedence/target-selection validation are needed. Do not assume a body rewrite overrides installed AI model/target configuration. Use [AI metrics](https://developer.konghq.com/ai-gateway/monitor-ai-llm-metrics/) and request-correlated logs; aggregate Prometheus counters alone cannot identify each paired case. |
+| Apache APISIX | [ai-proxy-multi](https://apisix.apache.org/docs/apisix/plugins/ai-proxy-multi/) supplies configured provider/model balancing, health/fallback, semantic routing and summary logging. [External plugin runner](https://apisix.apache.org/docs/apisix/external-plugin/) exposes custom request processing. | Prototype an early plugin using a bounded sidecar lookup and approved instance selection; test when native AI balancing executes, and prove policy and streaming remain intact. Normalize actual instance and token summaries, not embedding-router predictions or raw headers. |
+
+### OpenTelemetry and external quality
+
+Use [GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md)
+and [evaluation events](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-events.md)
+as an export reference. Request model and response model differ. The response
+model and actual provider selected by the gateway should feed `served_route`.
+GenAI usage attributes carry provider token counts when reported, including
+cached-input subsets. Its inclusive input count belongs in `total_input_tokens`,
+not the reporter's disjoint ordinary `input_tokens`; normalize ordinary input
+only when the remaining billed categories are known. Durations measured in
+seconds need conversion to ms.
+Join by trace/span and response correlation, collapse nested logical/attempt
+spans, and do not sum duplicated parent/child counters. Per-request currency,
+gateway arm, fallback and response-cache status may require gateway attributes;
+there is no assumption OTLP alone supplies them. Use the semantic-convention
+version emitted by the gateway.
+
+For quality, use application/task assertions, human labels, or an already
+approved evaluation system such as [Maxim offline evaluation](https://www.getmaxim.ai/blog/what-are-offline-evaluations-and-how-to-set-them-up-for-your-ai-system-using-maxim-ai/).
+Export comparable external scores with a versioned metric identifier;
+normalize scales in the exporter and keep the raw evaluator audit with the
+external experiment. Never use router quality priors as outcome labels. Avoid
+exporting prompts/completions or private user data without consent.
+
+## What a credible later comparison looks like
+
+1. Freeze the gateway build, eligible model/backend fleet, provider
+   credentials/regions, available routes, tools and pricing snapshot. Run
+   separate matched experiments (distinct `experiment_id`) for **native
+   default vs sidecar** and **strongest relevant tuned native policy vs
+   sidecar**, with identical eligible deployments, traffic and measurements.
+   The two-arm schema intentionally does not combine baselines; a fixed-model
+   control belongs in another experiment if useful. Tune native policies on
+   calibration traffic, not the evaluation set. For LiteLLM, a meaningful
+   tuned control uses its documented [native deployment session affinity](https://docs.litellm.ai/docs/routing)
+   on a supported proxy/async strategy (`optional_pre_call_checks: [session_affinity]`
+   and, where appropriate, `session_affinity_repin_on_failover: true`);
+   distinguish it from [Auto Router model affinity](https://docs.litellm.ai/docs/proxy/auto_routing).
+   For Bifrost, consider native session-aware complexity routing where relevant.
+   Confirm native features are actually enabled and record configuration.
+   Disable or equally control semantic response caching. Preserve provider
+   prefix-cache behavior.
+2. Replay consented/redacted or synthetic multi-turn tasks, with identical
+   cases and replicated cold, warm, expired caches and provider outage
+   scenarios. Isolate session/cache namespaces by arm so one cannot warm
+   the other. Randomize order when possible; record cache-hit evidence and
+   fallback outcomes. Use a mock provider only to test mechanics, and mark
+   resulting rows synthetic.
+3. Collect end-to-end wall-clock throughput at the same concurrency; record
+   logical-request and actual-served inference timing, cache read/write usage,
+   full costs including unsuccessful attempts and any classifier calls,
+   fallback and request success. Include actual sidecar RPC overhead.
+4. Score final task outcomes with the same external evaluator/version, ideally
+   blind to routing arm. Keep unscored cases visible. Aggregate session/task
+   outcomes separately, using complete sessions and their full cost across
+   turns, not just successful HTTP requests. Establish a quality floor and
+   uncertainty intervals before judging savings.
+5. Compare paired requests in this tool, then assess cost per externally
+   successful task, quality, p95 TTFT/latency, throughput and resilience in
+   the broader external analysis. Publish coverage, raw reproducible manifests
+   and caveats, not superiority claims from fixtures.
