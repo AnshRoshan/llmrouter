@@ -33,6 +33,35 @@ and main-branch pushes with a read-only token and no provider credentials.
 A live negotiated exact-pair smoke test runs when the core sidecar supports
 `allowed_pairs_v1`; on earlier cores it is explicitly skipped.
 
+### Local end-to-end provider HTTP smoke
+
+With a core version that supports `--fleet-config` and `allowed_pairs_v1`, run:
+
+```sh
+python -B -m unittest discover -s integrations/litellm/tests -p test_loopback_gateway.py -v
+```
+
+This starts the real Python CLI sidecar in a subprocess with an explicit
+[invented fleet](tests/fixtures/local-fleet.json) and three loopback
+OpenAI-compatible provider HTTP servers. Unlike tests using LiteLLM's
+`mock_response`, the SDK makes real (local-only) provider requests, including
+SSE streaming. The test asserts the actual provider model/backend per request,
+opaque same-session and cross-tenant trace keys, and that the cheaper denied
+backend never receives a call. It injects a 503 into the primary endpoint to
+verify no implicit cross-provider fallback, then makes a fresh, explicitly
+alternate-authorized host call. The sidecar trace records the recommendation,
+not proof of actual upstream execution: the separate HTTP call records prove
+which fixture endpoint received it.
+
+The fixture's token counters use word counts and a toy backend-local cache
+for repeated exact system prefixes. These are **synthetic fixture values**,
+not model tokenizer measurements, actual provider cache hits, real costs,
+or measured model quality. No paid API credentials or requests are used.
+All listeners bind to IPv4 loopback and are stopped on test completion; the
+same path-filtered SDK CI also runs this test. This does not test LiteLLM Proxy
+YAML, a full deployed gateway, external providers, production load or actual
+quality/cost gains.
+
 Run the llmrouter sidecar separately (loopback is the default). Keep the
 sidecar private, turn **off** prompt-bearing traces, and use an authenticated
 TLS endpoint if deployed on another host. See the main package's documentation
