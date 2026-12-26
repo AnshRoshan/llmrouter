@@ -46,6 +46,7 @@ from .signals import AgentProfile, FingerprintRegistry, WorkloadClassifier, Work
 from .store import FileStateStore
 from .trace import TraceSink, decision_fields, usage_fields
 from .types import (
+    Constraints,
     Decision,
     DeploymentClass,
     Message,
@@ -513,6 +514,7 @@ class Router:
         expected_turns: int | None = None,
         expected_gap_s: float | None = None,
         expected_generation_s: float | None = None,
+        constraints: Constraints | None = None,
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> Completion:
@@ -522,6 +524,7 @@ class Router:
             tools=tools, retrieved=retrieved, tags=tags,
             expected_turns=expected_turns, expected_gap_s=expected_gap_s,
             expected_generation_s=expected_generation_s,
+            constraints=constraints if constraints is not None else Constraints(),
         )
         decision = self.decide(req)
         card = self.prices.require(decision.model_id)
@@ -632,6 +635,7 @@ class Router:
         expected_turns: int | None = None,
         expected_gap_s: float | None = None,
         expected_generation_s: float | None = None,
+        constraints: Constraints | None = None,
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> "AsyncIterator[StreamChunk]":
@@ -652,6 +656,7 @@ class Router:
             tools=tools, retrieved=retrieved, tags=tags,
             expected_turns=expected_turns, expected_gap_s=expected_gap_s,
             expected_generation_s=expected_generation_s,
+            constraints=constraints if constraints is not None else Constraints(),
         )
         decision = self.decide(req)
         card = self.prices.require(decision.model_id)
@@ -798,6 +803,8 @@ class Router:
                       req: RoutingRequest, breakpoints, max_tokens: int,
                       kwargs: Mapping[str, Any], *, stream: bool = False
                       ) -> tuple[ModelAdapter, str, dict[str, str], Mapping[str, Any]]:
+        if not req.constraints.allows_pair(decision.model_id, backend.backend_id):
+            raise ConfigurationError("selected model/backend pair is not allowed")
         if self.transport is None:
             raise ConfigurationError(
                 "no transport configured — install llmrouter[http] and pass an "
@@ -861,6 +868,21 @@ class Router:
         costs a cache miss (the new model has its own, model-scoped cache) but
         that is far cheaper than an error, and the session re-pins afterwards.
         """
+        if req.constraints.allowed_pairs is not None:
+            # Do not mutate the shared registry or widen strict entitlements
+            # during retries. Only re-decide within the authorized remainder.
+            remaining = frozenset(pair for pair in req.constraints.allowed_pairs
+                                  if pair[0] != dead_model)
+            if not remaining:
+                return None
+            restricted = replace(req, constraints=replace(req.constraints, allowed_pairs=remaining))
+            try:
+                decision = self.engine.decide(restricted, session=None)
+            except RuntimeError:
+                return None
+            return replace(decision, switched=True, reasons=decision.reasons + (
+                f"forced failover: {dead_model} has no eligible backend",
+            ))
         # Temporarily hide every backend that serves only the dead model, so the
         # engine scores the remaining capacity honestly.
         hidden: dict[str, BackendSpec] = {}
@@ -886,7 +908,7 @@ class Router:
     def _next_backend(self, decision: Decision, req: RoutingRequest,
                       exclude: str) -> str | None:
         for b in self.backends.available_for(decision.model_id):
-            if b.backend_id != exclude:
+            if b.backend_id != exclude and req.constraints.allows_pair(decision.model_id, b.backend_id):
                 return b.backend_id
         return None
 
@@ -1028,9 +1050,17 @@ class Router:
             )
         else:
             # Re-pin after a migration so subsequent turns are sticky again.
-            if decision.switched:
+            strict_pair_changed = (req.constraints.allowed_pairs is not None
+                                   and (session.pinned_model, session.pinned_backend)
+                                   != (decision.model_id, decision.backend_id))
+            if decision.switched or strict_pair_changed:
                 session.pinned_model = decision.model_id
                 session.pinned_backend = decision.backend_id
+            if strict_pair_changed:
+                # Cache feedback belongs to the previous execution pair;
+                # do not carry it into a newly-authorized backend/model.
+                session.ewma_hits = session.ewma_total = 0.0
+                session.observed_cache_hit_rate = None
         session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
         self.sessions.put(session)
 

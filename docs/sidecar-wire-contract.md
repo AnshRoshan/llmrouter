@@ -35,7 +35,21 @@ single response echoes it as `X-Request-Id`. The chosen
 the exact selected and fallback pairs against its own authoritative policy and
 actual provider/model mappings before execution. In v1, omitted and empty
 `allowed_models` both mean no model restriction: do not send an empty eligible
-set expecting denial. Exact per-backend eligibility is tracked in #12.
+set expecting denial. A compatible sidecar advertises `allowed_pairs_v1` in `GET /healthz`
+`capabilities` and sends `X-LLMRouter-Capabilities: allowed_pairs_v1` on
+successful decisions. The executing gateway must check the exact token in
+this comma-delimited **same-response** header to avoid mixed-version replica
+races: discovery alone is not sufficient. A configured compatible gateway
+may supply the optional
+`constraints.allowed_pairs` array of exact objects, for example
+`[{"model_id":"gpt-mini-class","backend_id":"openai"}]`.
+Omission preserves legacy behavior; `[]` permits no route (422); null,
+malformed IDs, and unknown model/backend mappings return 400 before scoring.
+This list intersects the other constraints; it never widens them. A backend
+or model revoked from the list cannot be picked by sticky affinity, overflow
+or retry. If the selected exact pair changes, prior-pair cache observations
+do not transfer. Continue to revalidate actual exact pairs in the executing
+gateway: sidecar capability negotiation is not gateway authorization.
 
 Legacy `observed_usage` has these precise semantics:
 

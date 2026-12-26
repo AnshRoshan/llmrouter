@@ -105,6 +105,29 @@ class Constraints:
     #: `AgentProfile.allowed_models`, for caller-supplied restrictions that
     #: arrive with the request rather than with a named agent).
     allowed_models: frozenset[str] = frozenset()
+    #: Optional strict allowlist of (model_id, backend_id). None omits the
+    #: constraint; an explicitly empty set authorizes no route.
+    allowed_pairs: frozenset[tuple[str, str]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.allowed_pairs is None:
+            return
+        if not isinstance(self.allowed_pairs, (set, frozenset, list, tuple)):
+            raise ValueError("allowed_pairs must contain (model_id, backend_id) pairs")
+        normalized = set()
+        for pair in self.allowed_pairs:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or not all(isinstance(part, str) and 0 < len(part) <= 256
+                               and not any(ord(ch) < 32 or ord(ch) == 127 or 0xd800 <= ord(ch) <= 0xdfff
+                                           for ch in part)
+                               for part in pair)):
+                raise ValueError("allowed_pairs must contain non-empty model/backend IDs")
+            normalized.add(tuple(pair))
+        object.__setattr__(self, "allowed_pairs", frozenset(normalized))
+
+    def allows_pair(self, model_id: str, backend_id: str) -> bool:
+        return (self.allowed_pairs is None
+                or (model_id, backend_id) in self.allowed_pairs)
 
 
 @dataclass(frozen=True)
@@ -227,6 +250,10 @@ class RoutingRequest:
                 "residency_tags": sorted(self.constraints.residency_tags),
                 "require_tools": self.constraints.require_tools,
                 "allowed_models": sorted(self.constraints.allowed_models),
+                **({"allowed_pairs": [
+                    {"model_id": model, "backend_id": backend}
+                    for model, backend in sorted(self.constraints.allowed_pairs)
+                ]} if self.constraints.allowed_pairs is not None else {}),
             },
             "expected_turns": self.expected_turns,
             "expected_gap_s": self.expected_gap_s,
@@ -245,6 +272,15 @@ class RoutingRequest:
         )
         workload = obj.get("workload")
         c = obj.get("constraints") or {}
+        pairs = None
+        if "allowed_pairs" in c:
+            if not isinstance(c["allowed_pairs"], list):
+                raise ValueError("constraints.allowed_pairs must be an array")
+            pairs = []
+            for item in c["allowed_pairs"]:
+                if not isinstance(item, Mapping) or set(item) != {"model_id", "backend_id"}:
+                    raise ValueError("allowed_pairs items must contain model_id and backend_id")
+                pairs.append((item["model_id"], item["backend_id"]))
         constraints = Constraints(
             max_cost_usd=c.get("max_cost_usd"),
             max_latency_ms=c.get("max_latency_ms"),
@@ -252,6 +288,7 @@ class RoutingRequest:
             residency_tags=frozenset(str(t) for t in (c.get("residency_tags") or ())),
             require_tools=bool(c.get("require_tools")),
             allowed_models=frozenset(str(m) for m in (c.get("allowed_models") or ())),
+            allowed_pairs=pairs,
         )
         return cls(
             messages=messages,

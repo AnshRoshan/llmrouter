@@ -47,12 +47,33 @@ from .types import RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
+CAPABILITIES = ("allowed_pairs_v1",)
+CAPABILITY_HEADER = "X-LLMRouter-Capabilities"
 MAX_SAFE_INTEGER = (1 << 53) - 1
 _USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens",
                    "cache_write_tokens")
 _OPTIONAL_COUNTERS = ("cache_miss_tokens", "cache_write_1h_tokens")
 # Concurrent in-flight requests before shedding load with 503.
 MAX_CONCURRENT_REQUESTS = 64
+
+
+
+
+def _validate_unicode(value: Any) -> None:
+    """Reject lone UTF-16 surrogates anywhere in the JSON before mutation."""
+    stack = [value]
+    try:
+        while stack:
+            item = stack.pop()
+            if isinstance(item, str):
+                item.encode("utf-8")
+            elif isinstance(item, dict):
+                stack.extend(item.keys())
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+    except UnicodeEncodeError as exc:
+        raise ValueError("payload contains invalid Unicode scalar values") from exc
 
 
 def _counter(value: Any, name: str) -> int:
@@ -91,7 +112,7 @@ def _parse_request_id(value: Any) -> str | None:
     return value
 
 
-def _parse_request(payload: Mapping[str, Any]) -> tuple[RoutingRequest, Usage | None, str | None]:
+def _parse_request(payload: Mapping[str, Any], router: Router) -> tuple[RoutingRequest, Usage | None, str | None]:
     """Preflight every row before mutating affinity or writing trace events."""
     if not isinstance(payload, dict):
         raise ValueError("batch items must be JSON objects")
@@ -136,7 +157,9 @@ def _parse_request(payload: Mapping[str, Any]) -> tuple[RoutingRequest, Usage | 
         if constraints.get("require_tools") is not None and not isinstance(
                 constraints["require_tools"], bool):
             raise ValueError("constraints.require_tools must be boolean")
-    return (RoutingRequest.from_payload(payload), _parse_usage(payload.get("observed_usage")),
+    req = RoutingRequest.from_payload(payload)
+    router.engine.validate_allowed_pairs(req)
+    return (req, _parse_usage(payload.get("observed_usage")),
             _parse_request_id(payload.get("request_id")))
 
 
@@ -188,6 +211,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "version": __version__,
                 "models": len(self.server.router.prices),
                 "backends": len(self.server.router.backends),
+                "capabilities": list(CAPABILITIES),
             })
         if self.path.split("?", 1)[0] == "/stats":
             return self._send(200, self.server.router.stats())
@@ -223,6 +247,7 @@ class _Handler(BaseHTTPRequestHandler):
             if length <= 0 or length > MAX_BODY_BYTES:
                 return self._send(400, {"error": "body must be 10MB or less"})
             payload = json.loads(self.rfile.read(length))
+            _validate_unicode(payload)
             if not isinstance(payload, dict):
                 return self._send(400, {"error": "body must be a JSON object"})
         except (ValueError, json.JSONDecodeError, RecursionError) as exc:
@@ -265,7 +290,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _decide_one(self, payload: Mapping[str, Any]) -> None:
         try:
-            req, usage, request_id = _parse_request(payload)
+            req, usage, request_id = _parse_request(payload, self.server.router)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._send(400, {"error": str(exc)})
         try:
@@ -273,7 +298,9 @@ class _Handler(BaseHTTPRequestHandler):
                 decision = self._apply(req, usage, request_id)
         except RuntimeError as exc:  # every candidate filtered out
             return self._send(422, {"error": str(exc)})
-        headers = {"X-Request-Id": request_id} if request_id is not None else None
+        headers = {CAPABILITY_HEADER: ",".join(CAPABILITIES)}
+        if request_id is not None:
+            headers["X-Request-Id"] = request_id
         return self._send(200, decision, extra_headers=headers)
 
     def _decide_batch(self, payload: Mapping[str, Any]) -> None:
@@ -283,7 +310,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(requests) > MAX_BATCH:
             return self._send(400, {"error": f"batch is limited to {MAX_BATCH} requests"})
         try:
-            prepared = [_parse_request(item) for item in requests]
+            prepared = [_parse_request(item, self.server.router) for item in requests]
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._send(400, {"error": str(exc)})
         try:
@@ -293,7 +320,8 @@ class _Handler(BaseHTTPRequestHandler):
             # No partial response; accepted prefix operations may already
             # have updated state. A batch is not a transaction.
             return self._send(422, {"error": str(exc)})
-        return self._send(200, {"decisions": decisions})
+        return self._send(200, {"decisions": decisions},
+                          extra_headers={CAPABILITY_HEADER: ",".join(CAPABILITIES)})
 
 
 class _Sidecar(ThreadingHTTPServer):

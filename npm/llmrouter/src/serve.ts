@@ -33,6 +33,8 @@ import { VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
+const CAPABILITIES = ["allowed_pairs_v1"];
+const CAPABILITY_HEADER = "X-LLMRouter-Capabilities";
 /** Simultaneous open connections before the server refuses new ones. */
 const MAX_CONNECTIONS = 256;
 
@@ -136,6 +138,25 @@ function isObject(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function validateUnicode(value: unknown): void {
+  const stack: unknown[] = [value];
+  while (stack.length) {
+    const item = stack.pop();
+    if (typeof item === "string") {
+      for (const character of item) {
+        const code = character.codePointAt(0)!;
+        if (code >= 0xd800 && code <= 0xdfff) {
+          throw new Error("payload contains invalid Unicode scalar values");
+        }
+      }
+    } else if (Array.isArray(item)) {
+      for (const entry of item) stack.push(entry);
+    } else if (isObject(item)) {
+      for (const [key, entry] of Object.entries(item)) stack.push(key, entry);
+    }
+  }
+}
+
 function counter(value: unknown, name: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
     throw new Error(`observed_usage.${name} must be a non-negative safe integer`);
@@ -182,7 +203,7 @@ function validateNumber(value: unknown, name: string): void {
 }
 
 /** Preflight every row before mutating affinity or writing trace events. */
-function prepare(payload: unknown): Prepared {
+function prepare(payload: unknown, engine: PolicyEngine): Prepared {
   if (!isObject(payload)) throw new Error("batch items must be JSON objects");
   if (!Array.isArray(payload.messages) || !payload.messages.length) {
     throw new Error("payload needs a non-empty 'messages' array");
@@ -238,8 +259,10 @@ function prepare(payload: unknown): Prepared {
       throw new Error("constraints.require_tools must be boolean");
     }
   }
+  const request = RoutingRequest.fromPayload(payload);
+  engine.validateAllowedPairs(request);
   return {
-    request: RoutingRequest.fromPayload(payload),
+    request,
     usage: parseUsage(payload.observed_usage),
     requestId: parseRequestId(payload.request_id),
   };
@@ -305,13 +328,13 @@ function decideBatch(
   }
   let prepared: Prepared[];
   try {
-    prepared = requests.map(prepare);
+    prepared = requests.map((item) => prepare(item, engine));
   } catch (err) {
     return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
   }
   try {
     const decisions = prepared.map((row) => decideOne(engine, row, trace, statePath));
-    return send(res, 200, { decisions });
+    return send(res, 200, { decisions }, { [CAPABILITY_HEADER]: CAPABILITIES.join(",") });
   } catch (err) {
     // No partial response; accepted prefix operations may have updated state.
     return send(res, 422, { error: err instanceof Error ? err.message : String(err) });
@@ -363,6 +386,7 @@ export function createDecideServer(options: {
         version: VERSION,
         models: engine.prices.size,
         backends: engine.backends.size,
+        capabilities: CAPABILITIES,
       });
     }
     if (req.method === "GET" && path === "/stats") {
@@ -386,6 +410,7 @@ export function createDecideServer(options: {
       let payload: Record<string, any>;
       try {
         payload = JSON.parse(await readBody(req));
+        validateUnicode(payload);
         if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
           throw new Error("body must be a JSON object");
         }
@@ -403,14 +428,16 @@ export function createDecideServer(options: {
 
       let prepared: Prepared;
       try {
-        prepared = prepare(payload);
+        prepared = prepare(payload, engine);
       } catch (err) {
         return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
       }
       try {
         const decision = decideOne(engine, prepared, trace, sidecar.statePath);
-        return send(res, 200, decision,
-          prepared.requestId !== null ? { "X-Request-Id": prepared.requestId } : {});
+        return send(res, 200, decision, {
+          [CAPABILITY_HEADER]: CAPABILITIES.join(","),
+          ...(prepared.requestId !== null ? { "X-Request-Id": prepared.requestId } : {}),
+        });
       } catch (err) {
         return send(res, 422, {
           error: err instanceof Error ? err.message : String(err),
