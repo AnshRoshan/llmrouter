@@ -161,3 +161,60 @@ test("two successful hedged attempts have no authoritative winner", () => {
     assert.equal(ledger.record(scope, receipt.event).replayed, true);
   }
 });
+
+
+test("bounded plan snapshot is a single read and copies pairs", () => {
+  const ledger = new OutcomeLedger({max_pairs:1});
+  const primary = {model_id:"model-a", backend_id:"backend-a"};
+  const unauthorized = {model_id:"model-b", backend_id:"backend-b"};
+  let reads = 0;
+  const d = ledger.issue(scope, {
+    request_id:"r", planned:primary,
+    get authorized_pairs() { reads++; return reads === 1 ? [primary] : [primary,unauthorized]; },
+  });
+  assert.equal(reads, 1);
+  assert.deepEqual(d.authorized_pairs, [primary]);
+  assert.notEqual(d.authorized_pairs[0], primary);
+  assert.notEqual(d.planned, primary);
+  reject(409, "unauthorized_pair", () => ledger.record(scope, feedback(d)));
+  const values = [primary];
+  const d2 = ledger.issue(scope,{request_id:"r2",planned:primary,authorized_pairs:values});
+  values[0] = unauthorized;
+  assert.deepEqual(d2.authorized_pairs,[primary]);
+});
+
+test("bad clock fails closed preserving live replay protection", () => {
+  let now = 10;
+  const ledger = new OutcomeLedger({ttl_s:5,clock:() => {
+    if (now === "throw") throw Error("clock broken");
+    return now;
+  }});
+  const d = issue(ledger), event = feedback(d);
+  assert(ledger.record(scope,event).should_forward);
+  for (const badClock of [NaN,Infinity,-Infinity,9,1e308,"throw",true]) {
+    now = badClock;
+    reject(503,"ledger_clock_invalid",() => ledger.record(scope,event));
+    reject(503,"ledger_clock_invalid",() => issue(ledger,scope,"gw-002"));
+    assert.equal(ledger.entries.size, 1);
+    assert.equal(ledger.eventIndex.size, 1);
+  }
+  now = 11;
+  assert(ledger.record(scope,event).replayed);
+  assert.notEqual(issue(ledger,scope,"gw-002").decision_id,d.decision_id);
+});
+
+test("duplicate issuance is not request-level attempt dedupe", () => {
+  const ledger = new OutcomeLedger(), first = issue(ledger), second = issue(ledger);
+  assert.equal(first.request_id,second.request_id);
+  assert.notEqual(first.decision_id,second.decision_id);
+  assert(ledger.record(scope,feedback(first)).should_forward);
+  reject(409,"event_conflict",() => ledger.record(scope,feedback(second)));
+  const fresh = ledger.record(scope,feedback(second,{event_id:"other-event"}));
+  assert(fresh.should_forward);
+  assert.equal(fresh.event.attempt_id,feedback(first).attempt_id);
+});
+
+test("malformed library objects are rejected safely", () => {
+  const ledger = new OutcomeLedger();
+  reject(400,"invalid_plan",() => ledger.issue(scope,null));
+});
