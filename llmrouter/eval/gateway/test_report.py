@@ -1,0 +1,182 @@
+"""Run: python -m unittest discover -s llmrouter/eval/gateway -p 'test_*.py'."""
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import sys
+import unittest
+from unittest.mock import patch
+
+import report as subject
+
+
+def raw(arm="native_baseline", case_id="c1", **fields):
+    return {
+        "schema": subject.SCHEMA,
+        "experiment_id": "test",
+        "gateway": "example",
+        "case_id": case_id,
+        "request_id": f"{arm}-{case_id}",
+        "evidence": "synthetic",
+        "arm": arm,
+        "status": "success",
+        **fields,
+    }
+
+
+def run(*rows):
+    return subject.report(subject.validate(r) for r in rows)["groups"]
+
+
+class GatewayReportTest(unittest.TestCase):
+    def test_pair_comparison_reports_cost_quality_and_timing(self):
+        groups = run(
+            raw(latency_ms=100, cost={"source": "fixture", "usd": .02},
+                quality=[{"metric": "rubric-v1", "score": 1}]),
+            raw("sidecar", latency_ms=80, cost={"source": "fixture", "usd": .01},
+                quality=[{"metric": "rubric-v1", "score": .75}]),
+        )
+        comparison = groups[0]["paired_comparison"]
+        self.assertTrue(comparison["complete_pair_coverage"])
+        self.assertEqual(comparison["matched_cases"], 1)
+        cost = comparison["cost_by_same_source"]["fixture"]
+        self.assertEqual(cost["paired_subset_savings_pct"], 50)
+        self.assertTrue(cost["full_cohort_comparable"])
+        self.assertEqual(comparison["quality_by_same_metric"]["rubric-v1"]["mean_delta"], -.25)
+        self.assertEqual(comparison["timing_ms_delta"]["latency_ms"]["p95"], -20)
+
+    def test_unknown_is_not_zero_or_success(self):
+        [group] = run(
+            raw(cost={"source": "fixture", "usd": .02},
+                usage={"source": "fixture", "input_tokens": 200, "cache_read_tokens": 0}),
+            raw(case_id="c2", status="failure"),
+            raw("sidecar", cost={"source": "fixture", "usd": .01}),
+        )
+        base = group["arms"]["native_baseline"]
+        self.assertEqual(base["request_success_rate"], .5)
+        cost = base["cost"]["by_source"]["fixture"]
+        self.assertEqual(cost["observed_total_usd"], .02)
+        self.assertEqual(cost["missing"], 1)
+        self.assertIsNone(cost["usd_per_successful_request"])
+        usage = base["usage"]["by_source"]["fixture"]
+        self.assertEqual(usage["cache_read_token_share"]["share"], 0)
+        self.assertEqual(usage["prefix_cache_read_hit"]["observed"], 1)
+        self.assertIsNone(usage["cache_write_tokens"]["observed_total"])
+        self.assertEqual(base["rows_without_quality"], 2)
+        self.assertIsNone(base["timing_ms"]["latency_ms"]["p95"])
+        comparison = group["paired_comparison"]
+        self.assertEqual(comparison["native_only_cases"], 1)
+        self.assertFalse(comparison["complete_pair_coverage"])
+        self.assertFalse(comparison["cost_by_same_source"]["fixture"]["full_cohort_comparable"])
+
+    def test_coverage_keeps_zero_cost_and_counts_failed_spend(self):
+        [group] = run(
+            raw(cost={"source": "fixture", "usd": .02}),
+            raw(case_id="c2", status="failure", cost={"source": "fixture", "usd": .01}),
+            raw(case_id="c3", status="cancelled", cost={"source": "fixture", "usd": 0}),
+        )
+        native = group["arms"]["native_baseline"]
+        self.assertEqual(native["cost"]["by_source"]["fixture"]["usd_per_successful_request"], .03)
+        self.assertEqual(native["status"], {"success": 1, "failure": 1, "cancelled": 1})
+        self.assertIsNone(group["arms"]["sidecar"]["request_success_rate"])
+        self.assertIsNone(group["paired_comparison"]["request_success_rate_delta"])
+
+    def test_routes_track_actual_service_not_prediction(self):
+        route = {"provider": "p", "model": "m", "backend": "a"}
+        [group] = run(
+            raw("sidecar", selected_route=route, served_route={**route, "backend": "b"},
+                fallback=True),
+            raw("sidecar", "c2", selected_route=route,
+                served_route={"provider": "p", "model": "m"}, fallback=False),
+            raw("sidecar", "c3", selected_route=route, response_cache_hit=True),
+        )
+        side = group["arms"]["sidecar"]
+        self.assertEqual(side["missing_served_route"], 1)
+        self.assertEqual(side["selected_vs_served_match"], {
+            "observed": 1, "missing": 2, "true": 0, "rate": 0.0
+        })
+        self.assertEqual(side["fallback"]["true"], 1)
+        self.assertEqual(side["response_cache_hit"]["true"], 1)
+        self.assertEqual({r["backend"] for r in side["served_routes"]}, {"b", None})
+
+    def test_evidence_gateways_and_experiment_never_pooled(self):
+        records = run(
+            raw(),
+            raw("sidecar", evidence="actual_provider"),
+            raw("sidecar", gateway="other"),
+            raw("sidecar", experiment_id="second"),
+        )
+        self.assertEqual(len(records), 4)
+        self.assertTrue(all(g["paired_comparison"]["matched_cases"] == 0 for g in records))
+
+    def test_only_same_cost_source_and_same_quality_metric_compare(self):
+        [group] = run(
+            raw(evidence="actual_provider", cost={"source": "invoice", "usd": .02},
+                quality=[{"metric": "human-v1", "score": 1}]),
+            raw("sidecar", evidence="actual_provider", cost={"source": "gateway_estimate", "usd": .01},
+                quality=[{"metric": "judge-v2", "score": 0}]),
+        )
+        comp = group["paired_comparison"]
+        self.assertEqual(comp["cost_by_same_source"], {})
+        self.assertEqual(comp["quality_by_same_metric"]["human-v1"]["paired_judgments"], 0)
+        self.assertIsNone(comp["quality_by_same_metric"]["judge-v2"]["mean_delta"])
+
+    def test_validate_rejects_inconsistent_or_unsafe_metrics(self):
+        invalid = [
+            {"schema": "v0"},
+            {"evidence": "labeled"}, {"arm": "bad"}, {"status": "unknown"},
+            {"latency_ms": -1}, {"latency_ms": float("nan")},
+            {"latency_ms": False}, {"latency_ms": 1.2, "ttft_ms": 2},
+            {"cost": {"source": "invoice", "usd": 0}},
+            {"cost": {"source": "fixture", "usd": "0.2"}},
+            {"usage": {"source": "fixture", "input_tokens": 100, "cache_read_tokens": 90,
+                       "cache_write_tokens": 20}},
+            {"usage": {"source": "fixture", "input_tokens": True}},
+            {"quality": [{"metric": "x", "score": 1.01}]},
+            {"quality": [{"metric": "x", "score": 0}, {"metric": "x", "score": 1}]},
+            {"fallback": 0},
+        ]
+        for fields in invalid:
+            with self.subTest(fields=fields):
+                with self.assertRaises(ValueError):
+                    subject.validate(raw(**fields))
+
+    def test_duplicate_and_empty_experiment_rejected(self):
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            run(raw(), raw(request_id="new"))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            run(raw(), raw(case_id="c2", request_id="native_baseline-c1"))
+        with self.assertRaisesRegex(ValueError, "no gateway observations"):
+            subject.report([])
+
+    def test_nearest_rank_latency_and_success_latency(self):
+        obs = [raw(case_id=str(i), latency_ms=i, status="failure" if i == 20 else "success")
+               for i in range(1, 21)]
+        [group] = run(*obs)
+        base = group["arms"]["native_baseline"]
+        self.assertEqual(base["timing_ms"]["latency_ms"]["p95"], 19)
+        self.assertEqual(base["timing_ms"]["latency_ms"]["p50"], 10.5)
+        self.assertEqual(base["successful_timing_ms"]["latency_ms"]["observed"], 19)
+
+    def test_cli_stdin_output_and_no_raw_content(self):
+        rows = [raw(prompt="sensitive test payload"), raw("sidecar")]
+        stream = io.StringIO("\n".join(json.dumps(r) for r in rows))
+        out = io.StringIO()
+        with patch.object(sys, "stdin", stream), redirect_stdout(out):
+            self.assertEqual(subject.main(["-"]), 0)
+        self.assertNotIn("sensitive test payload", out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["schema"], "llmrouter-gateway-report-v1")
+
+    def test_invalid_json_cli_does_not_echo_raw(self):
+        stream = io.StringIO('#comment\n{"secrets":"do not echo"')
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(sys, "stdin", stream), redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(subject.main(["-"]), 2)
+        self.assertIn("line 2", err.getvalue())
+        self.assertNotIn("do not echo", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
