@@ -308,6 +308,8 @@ def parse_feedback_line(obj: Mapping[str, Any], *,
     """One JSONL line -> zero or more samples. Pairwise rows expand to two."""
     _check_checkpoint_format(checkpoint_format)
     portable = checkpoint_format == PORTABLE_CHECKPOINT_FORMAT
+    if portable and not isinstance(obj, Mapping):
+        raise ValueError("portable feedback row must be a JSON object")
     messages = obj.get("messages")
     if messages:
         if portable:
@@ -364,8 +366,13 @@ def parse_feedback_line(obj: Mapping[str, Any], *,
     model = obj.get("model")
     if not model:
         raise ValueError("feedback row needs 'model' or (model_a/model_b/winner)")
-    return [FeedbackSample(x, str(model), _outcome(obj.get("outcome", 1)),
-                           checkpoint_format)]
+    raw_outcome = obj.get("outcome", 1)
+    if portable and isinstance(raw_outcome, float) and not math.isfinite(raw_outcome):
+        # The JSON parser accepts nonstandard NaN/Infinity and can overflow
+        # valid numeric literals (e.g. 1e309). Reject before legacy clamping
+        # erases the evidence and creates a fabricated training label.
+        raise ValueError("portable feedback outcome must be finite")
+    return [FeedbackSample(x, str(model), _outcome(raw_outcome), checkpoint_format)]
 
 
 def load_feedback(path: str, *,
@@ -385,6 +392,8 @@ def load_feedback(path: str, *,
         if not line or line.startswith("#"):
             continue
         obj = json.loads(line)
+        if checkpoint_format == PORTABLE_CHECKPOINT_FORMAT and not isinstance(obj, dict):
+            raise ValueError(f"line {lineno}: portable feedback row must be a JSON object")
         # Trace files carry decision/usage events too; `event` discriminates.
         # Plain feedback JSONL (the original format) has no `event` key and
         # flows through unchanged.

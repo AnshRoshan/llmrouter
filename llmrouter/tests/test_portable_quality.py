@@ -119,3 +119,47 @@ def test_portable_checkpoint_rejects_bad_shrinkage():
     bad["shrinkage_k"] = 0
     with pytest.raises(ValueError, match="shrinkage_k"):
         QualityModel.from_dict(bad)
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity", "1e309", "-1e309"])
+def test_portable_cli_rejects_nonfinite_raw_labels(tmp_path, capsys, literal):
+    dataset = tmp_path / "feedback.jsonl"
+    output = tmp_path / "trained.json"
+    dataset.write_text('{"text":"valid","model":"a","outcome":1}\n'
+                       + '{"text":"invalid","model":"a","outcome":' + literal + '}\n',
+                       encoding="utf-8")
+    assert main(["train", "--data", str(dataset), "--out", str(output), "--portable"]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: line 2: portable feedback outcome must be finite\n"
+    assert captured.out == ""
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("row", ["null", "[]", "17", "true", '\"string\"'])
+def test_portable_cli_requires_object_rows(tmp_path, capsys, row):
+    dataset = tmp_path / "feedback.jsonl"
+    output = tmp_path / "trained.json"
+    dataset.write_text('{"text":"valid","model":"a","outcome":1}\n' + row + '\n',
+                       encoding="utf-8")
+    assert main(["train", "--data", str(dataset), "--out", str(output), "--portable"]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "error: line 2: portable feedback row must be a JSON object\n"
+    assert captured.out == ""
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("value, expected", [(-.5, 0), (0, 0), (.25, .25), (2, 1),
+                                              (True, 1), (False, 0), ("good", 1),
+                                              ("tie", .5), ("wrong", 0), ("1", 1)])
+def test_portable_retains_finite_and_alias_label_semantics(value, expected):
+    row = {"text": "ok", "model": "a", "outcome": value}
+    assert parse_feedback_line(row)[0].outcome == expected
+    assert parse_feedback_line(row, checkpoint_format=PORTABLE_CHECKPOINT_FORMAT)[0].outcome == expected
+
+
+@pytest.mark.parametrize("value, legacy", [(float("nan"), 0), (float("inf"), 1), (float("-inf"), 0)])
+def test_legacy_nonfinite_label_semantics_remain_unchanged(value, legacy):
+    row = {"text": "ok", "model": "a", "outcome": value}
+    assert parse_feedback_line(row)[0].outcome == legacy
+    with pytest.raises(ValueError, match="portable feedback outcome must be finite"):
+        parse_feedback_line(row, checkpoint_format=PORTABLE_CHECKPOINT_FORMAT)

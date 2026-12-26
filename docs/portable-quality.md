@@ -43,10 +43,13 @@ Training rejects mismatched feature-format tags; old or manually untagged
 `FeedbackSample` objects default to v1. If constructing samples directly,
 extract with the requested version and accurately tag their provenance;
 merely tagging previously computed features does not convert them. Portable
-samples contain 17 bounded features and outcomes in [0, 1]; portable
+samples contain 17 bounded features and outcomes in [0, 1]. Portable JSONL
+feedback rows must be objects and nonfinite numeric outcomes (including
+numeric overflow) are rejected before the historical label coercion; finite
+labels and supported textual aliases retain their semantics. Portable
 checkpoints contain finite numeric biases/weights, nonnegative safe-integer
 sample counts, and positive finite `shrinkage_k` (integral numeric coefficients
-must fit the safe-integer range). No strings are coerced to numbers in v2.
+must fit the safe-integer range). No checkpoint strings are coerced to numbers in v2.
 
 As before, pointwise and pairwise feedback labels are offline input, not
 proof of actual gateway delivery or real provider quality. The optional v2
