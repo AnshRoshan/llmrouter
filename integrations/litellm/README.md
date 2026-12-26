@@ -355,6 +355,96 @@ Run with `python -B -m unittest discover -s integrations/litellm/tests -p test_o
 Streaming, multi-attempt attribution, other provider cache semantics, and a
 real downstream transport require separate integration and verification.
 
+## Dedicated private authoritative affinity v2 (separate opt-in)
+
+The separate opt-in service is not the
+stateless `with_outcomes_v2()` mode, nor v1 sticky routing. It uses a private
+single-service process and its process-local bounded coordinator under a
+trusted operator canonical identity namespace. Only enable for an
+authenticated host that can independently verify explicit session ownership
+and the actual delivered result; no multi-writer/shared state claim.
+
+Start the private service using `--authoritative-affinity-v2
+--identity-scheme canonical-v2 --identity-namespace <trusted> --token <secret>`
+with literal loopback binding, and see the [private wire contract](../../docs/authoritative-affinity-http.md).
+It does not accept legacy or stateless outcome paths, state file reuse, or
+caller-controlled identity configuration.
+
+Use the same fresh SDK host setup, explicit safe no-redirect/no-proxy session,
+redirect-free trusted OpenAI-compatible endpoints and model/provider mapping
+described for stateless v2. The sidecar client must have a bearer token and
+a literal loopback endpoint. Negotiate the distinct mode:
+
+```python
+affinity_sidecar = await SidecarClient(
+    "http://127.0.0.1:8787/decide", token=operator_sidecar_token,
+).with_affinity_v2()
+# Build your LiteLLMBridge with affinity_sidecar and the same explicit
+# trusted_redirect_free_endpoints=True, openai_usage_compatible=True only
+# if the configured fleet actually supports those usage semantics.
+pending = bridge.begin_affinity_v2(
+    model=virtual,
+    scope=scope,  # verified explicit owned session is mandatory
+    messages=messages,
+    max_tokens=128,
+)
+result = await pending.acompletion()
+await pending.retry_attempt_receipt()
+# ONLY after observing delivery of this exact verified SDK response:
+await pending.finalize_delivery("succeeded")
+receipt = pending.affinity_final_receipt
+```
+
+The authenticated application derives the opaque tenant-scoped session HMAC
+from its stable independent namespace key and verified session identity.
+Only `session_ref` (64 hex characters), never raw tenant/session IDs,
+client-supplied scope, canonical digests, or session state, goes to the
+server, which derives canonical routing identity itself. An absent session
+or mismatched service mode is denied rather than routed differently.
+Keep tenant/domain-specific sidecar configuration and token private; the
+capability proves the service mode, not an independent tenant authentication.
+
+Every successful plan and receipt must prove **all** of
+`canonical_identity_v2`, `authoritative_affinity_v2`, `allowed_pairs_v1`
+on the same response, with no stateless outcome capability. The paths are
+`/decide/v2/affinity`, `/feedback/v2/affinity`, and
+`/feedback/v2/affinity/final`. The plan still supplies only a recommendation;
+`affinity_reused_session` exposes the server's prior live-session indicator,
+not a provider cache hit. The same logical deployment attribution and actual
+delivery boundary govern finalization as in stateless v2. Attempt and final
+receipts use the original immutable IDs/bodies; if acknowledgements are lost,
+retry the receipt only, not routing/SDK execution. A lost plan acknowledgement,
+session busy, identity conflict, expiry, or missing capability must fail
+closed; never silently fall back to a stateless or legacy path.
+
+The read-only `affinity_final_receipt` distinguishes authoritative final
+acceptance from mutation: `bootstrapped` and `recorded` record a logical
+turn, while `learning_applied` only means a usable actual cache observation
+was incorporated. `stale_generation`, `expired_session`,
+`session_changed`, `route_mismatch`, `not_succeeded` or
+`ambiguous_winner` are accepted no-mutation final receipts. A
+`replayed` receipt confirms idempotent acceptance of the same result;
+it does not assert the first delivery updated learning. Failure or cancellation
+never reports a served winner. If the sidecar process stops, its pending
+replay protections and session state are lost; no durable guarantee.
+
+Keep mixed/unknown provider cache counters absent; only opt in to the
+verified normalized OpenAI included-cache/no-separate-write semantics covered by
+the earlier v2 section. Identity hashes cannot guarantee provider cache
+portability, actual quality, physical region, or any cost savings. This
+integration is controlled non-stream text chat only; no tool, multimodal,
+retry, fallback or automatic migration claim.
+
+The end-to-end test `python -B -m unittest discover -s integrations/litellm/tests -p test_affinity_live.py -v`
+uses the actual configured Python affinity CLI and the pinned SDK with local
+mock HTTP providers. It checks first-delivered bootstrap, repeated same-session
+cache observations, lost final acknowledgement and exact replay, the next
+pinned candidate's actual weighted cache observation, and no mutation from
+host non-delivery, alternate served pair, changed canonical controls, late
+finalization, or cancellation. The fixture counts are synthetic, not measured
+provider caching, external quality, or spend. The server's own cross-runtime
+CLI suite covers the corresponding private HTTP contract in Python and Node.
+
 ## Integration boundaries and follow-ups
 
 * The general SDK `Router(plugins=[...])` hook is supported. LiteLLM Proxy YAML

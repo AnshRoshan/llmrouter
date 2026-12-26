@@ -30,6 +30,19 @@ MAX_ID_CHARS = 256
 SUPPORTED_LITELLM_VERSION = "1.115.1"
 Pair = tuple[str, str]  # (llmrouter model_id, backend_id)
 OUTCOME_CAPABILITIES = frozenset(("allowed_pairs_v1", "outcomes_v2", "outcomes_final_v2"))
+AFFINITY_CAPABILITIES = frozenset(("allowed_pairs_v1", "canonical_identity_v2", "authoritative_affinity_v2"))
+_AFFINITY_PLAN_PATH = "/decide/v2/affinity"
+_AFFINITY_ATTEMPT_PATH = "/feedback/v2/affinity"
+_AFFINITY_FINAL_PATH = "/feedback/v2/affinity/final"
+_AFFINITY_RECORD_STATUSES = frozenset(("bootstrapped", "recorded"))
+_AFFINITY_FINAL_STATUSES = _AFFINITY_RECORD_STATUSES | frozenset((
+    "replayed", "stale_generation", "not_succeeded", "ambiguous_winner",
+    "session_changed", "expired_session", "route_mismatch",
+))
+_AFFINITY_LEARNING_STATUSES = frozenset((
+    "applied", "missing_usage", "missing_cache_misses", "no_cache_observation",
+))
+_STATELESS_CAPS = OUTCOME_CAPABILITIES - {"allowed_pairs_v1"}
 _OUTCOME_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}", re.ASCII)
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 
@@ -38,6 +51,7 @@ _MAX_SAFE_INTEGER = (1 << 53) - 1
 class _Plan:
     pair: Pair
     decision_id: str
+    reused_session: bool = False
 
 
 def _json_body(payload: Mapping[str, Any]) -> bytes:
@@ -158,6 +172,11 @@ class SidecarClient:
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False)
     _exact_pairs_verified: bool = field(default=False, init=False, repr=False)
     _outcomes_verified: bool = field(default=False, init=False, repr=False)
+    _affinity_verified: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def _uses_outcomes(self) -> bool:
+        return self._outcomes_verified or self._affinity_verified
 
     def __post_init__(self) -> None:
         try:
@@ -189,6 +208,8 @@ class SidecarClient:
 
     async def decide(self, payload: Mapping[str, Any]) -> Pair:
         """POST exactly once with a wall-clock deadline; return only pair IDs."""
+        if self._affinity_verified:
+            raise RoutingDenied("dedicated affinity mode does not support legacy decisions")
         body = _json_body(payload)
         result = await self._request_json("POST", self.endpoint, body)
         if (result.get("error") is not None or
@@ -206,6 +227,8 @@ class SidecarClient:
         and the selected pair is checked locally. Re-negotiate on deployment
         changes.
         """
+        if self._affinity_verified:
+            raise RoutingDenied("create a different client for legacy routing")
         health_url = self.endpoint.removesuffix("/decide") + "/healthz"
         result = await self._request_json("GET", health_url)
         capabilities = result.get("capabilities")
@@ -220,6 +243,8 @@ class SidecarClient:
 
     async def with_outcomes_v2(self) -> "SidecarClient":
         """Explicit stateless v2 negotiation; never fall back to legacy v1."""
+        if self._affinity_verified:
+            raise RoutingDenied("create a different client for stateless routing")
         if self.token is None:
             raise ValueError("outcomes v2 requires an authenticated sidecar")
         health = await self._request_json("GET", self._url("/healthz"))
@@ -232,6 +257,32 @@ class SidecarClient:
         verified = replace(self)
         object.__setattr__(verified, "_exact_pairs_verified", True)
         object.__setattr__(verified, "_outcomes_verified", True)
+        return verified
+
+    async def with_affinity_v2(self) -> "SidecarClient":
+        """Negotiate the dedicated private authoritative affinity v2 service.
+
+        This is neither legacy sticky routing nor stateless outcome v2. The
+        configured operator identity and process-local coordinator belong to
+        the private sidecar; never select a namespace through a request.
+        """
+        if self._outcomes_verified:
+            raise RoutingDenied("create a different client for affinity routing")
+        if self.token is None:
+            raise ValueError("affinity v2 requires an authenticated sidecar")
+        if urlsplit(self.endpoint).hostname not in ("127.0.0.1", "::1"):
+            raise ValueError("dedicated affinity v2 requires a local loopback sidecar")
+        health = await self._request_json("GET", self._url("/healthz"))
+        caps = health.get("capabilities")
+        if (health.get("ok") is not True or health.get("error") is not None
+                or not isinstance(caps, list)
+                or not all(isinstance(c, str) for c in caps)
+                or not AFFINITY_CAPABILITIES.issubset(caps)
+                or not _STATELESS_CAPS.isdisjoint(caps)):
+            raise RoutingUnavailable("sidecar does not advertise dedicated affinity v2")
+        verified = replace(self)
+        object.__setattr__(verified, "_exact_pairs_verified", True)
+        object.__setattr__(verified, "_affinity_verified", True)
         return verified
 
     def _url(self, path: str) -> str:
@@ -250,6 +301,22 @@ class SidecarClient:
             raise RoutingUnavailable("invalid v2 sidecar decision")
         return _Plan((result["model_id"], result["backend_id"]), decision_id)
 
+    async def _plan_affinity(self, payload: Mapping[str, Any]) -> _Plan:
+        if not self._affinity_verified:
+            raise RoutingDenied("affinity v2 not negotiated")
+        result = await self._request_json("POST", self._url(_AFFINITY_PLAN_PATH), _json_body(payload))
+        decision_id = result.get("decision_id")
+        if (result.get("error") is not None or result.get("request_id") != payload["request_id"]
+                or not isinstance(decision_id, str) or not _OUTCOME_ID.fullmatch(decision_id)
+                or not _identifier(result.get("model_id")) or not _identifier(result.get("backend_id"))
+                or result.get("session_learning") is not True
+                or result.get("learning_applied") is not False
+                or type(result.get("reused_session")) is not bool
+                or {"sticky_key", "session_key", "learning_ref", "session_ref"} & result.keys()):
+            raise RoutingUnavailable("invalid affinity v2 sidecar decision")
+        return _Plan((result["model_id"], result["backend_id"]), decision_id,
+                     reused_session=result["reused_session"])
+
     async def _receipt_v2(self, path: str, body: bytes) -> None:
         """Retry explicitly via the same immutable body, never re-execute."""
         if not self._outcomes_verified or path not in ("/feedback/v2", "/feedback/v2/final"):
@@ -259,6 +326,39 @@ class SidecarClient:
                 or type(result["replayed"]) is not bool
                 or result["learning_applied"] is not False):
             raise RoutingUnavailable("invalid v2 outcome receipt")
+
+    async def _receipt_affinity(self, path: str, body: bytes) -> dict[str, Any]:
+        if not self._affinity_verified or path not in (_AFFINITY_ATTEMPT_PATH, _AFFINITY_FINAL_PATH):
+            raise RoutingDenied("affinity v2 not negotiated")
+        result = await self._request_json("POST", self._url(path), body)
+        if path == _AFFINITY_ATTEMPT_PATH:
+            if (set(result) != {"replayed", "learning_applied"}
+                    or type(result["replayed"]) is not bool
+                    or result["learning_applied"] is not False):
+                raise RoutingUnavailable("invalid affinity v2 attempt receipt")
+            return result
+        if (set(result) != {"replayed", "status", "turn_recorded", "session_created",
+                            "learning_status", "learning_applied"}
+                or any(type(result[k]) is not bool for k in (
+                    "replayed", "turn_recorded", "session_created", "learning_applied"))
+                or type(result["status"]) is not str
+                or result["status"] not in _AFFINITY_FINAL_STATUSES
+                or type(result["learning_status"]) is not str):
+            raise RoutingUnavailable("invalid affinity v2 final receipt")
+        status = result["status"]
+        learning = result["learning_status"]
+        recorded = status in _AFFINITY_RECORD_STATUSES
+        succeeded = json.loads(body)["outcome"] == "succeeded"
+        if (result["replayed"] != (status == "replayed")
+                or result["turn_recorded"] != recorded
+                or result["session_created"] != (status == "bootstrapped")
+                or (recorded and learning not in _AFFINITY_LEARNING_STATUSES)
+                or (not recorded and learning != "not_applied")
+                or result["learning_applied"] != (learning == "applied")
+                or (not succeeded and status not in ("not_succeeded", "stale_generation", "replayed"))
+                or (succeeded and status == "not_succeeded")):
+            raise RoutingUnavailable("inconsistent affinity v2 final receipt")
+        return result
 
     async def _request_json(
         self, method: str, url: str, body: bytes | None = None
@@ -293,8 +393,11 @@ class SidecarClient:
                             "X-LLMRouter-Capabilities", "",
                         ).split(",")
                     }
-                    required = OUTCOME_CAPABILITIES if self._outcomes_verified else {"allowed_pairs_v1"}
-                    if not required.issubset(capabilities):
+                    required = (AFFINITY_CAPABILITIES if self._affinity_verified
+                                else OUTCOME_CAPABILITIES if self._outcomes_verified
+                                else {"allowed_pairs_v1"})
+                    if (not required.issubset(capabilities)
+                            or (self._affinity_verified and not _STATELESS_CAPS.isdisjoint(capabilities))):
                         # /healthz and /decide can reach different replicas.
                         # Never assume an older replica applied unknown fields.
                         raise RoutingUnavailable("sidecar response lacks negotiated capability proof")
@@ -312,7 +415,7 @@ class SidecarClient:
                 output[key] = value
             return output
 
-        if self._outcomes_verified:
+        if self._uses_outcomes:
             def finite_number(value: str) -> float:
                 number = float(value)
                 if not math.isfinite(number):
@@ -376,6 +479,7 @@ class _Call:
     request_id: str
     active: bool = True
     outcome_mode: bool = False
+    affinity_mode: bool = False
     plan_started: bool = False
     plan: _Plan | None = None
 
@@ -426,14 +530,22 @@ class _DecidePlugin:
         payload = {
             "messages": [{"role": "system" if role == "developer" and not call.outcome_mode else role,
                           "content": content} for role, content in call.messages],
-            "session_id": call.session_id, "client_id": call.client_id,
-            "request_id": call.request_id, "constraints": constraints,
         }
+        if call.affinity_mode:
+            # The host already derived this HMAC from its authenticated,
+            # verified explicit tenant/session. The server derives canonical
+            # digests from the private prompt in its own namespace.
+            payload["session_ref"] = call.session_id
+        else:
+            payload["session_id"] = call.session_id
+            payload["client_id"] = call.client_id
+        payload.update(request_id=call.request_id, constraints=constraints)
         if call.outcome_mode:
             if call.plan_started:
                 raise RoutingDenied("outcomes v2 permits only one selection")
             call.plan_started = True
-            plan = await self._sidecar._plan_v2(payload)
+            plan = (await self._sidecar._plan_affinity(payload) if call.affinity_mode
+                    else await self._sidecar._plan_v2(payload))
             pair = plan.pair
         else:
             plan = None
@@ -463,7 +575,7 @@ class LiteLLMBridge:
     ):
         if type(trusted_redirect_free_endpoints) is not bool or type(openai_usage_compatible) is not bool:
             raise ValueError("v2 operator assertions must be explicit booleans")
-        if sidecar._outcomes_verified and not trusted_redirect_free_endpoints:
+        if sidecar._uses_outcomes and not trusted_redirect_free_endpoints:
             raise ValueError("v2 requires trusted redirect-free endpoints in a dedicated SDK process")
         if not _identifier(virtual_model) or "/" in virtual_model:
             raise ValueError("virtual model must be a bare explicit model group")
@@ -505,7 +617,7 @@ class LiteLLMBridge:
             configured.append(params["model"])
             if params["model"] in pair_by_model:
                 deployment_pairs[deployment_id] = pair_by_model[params["model"]]
-            if sidecar._outcomes_verified and (
+            if sidecar._uses_outcomes and (
                     not params["model"].startswith("openai/")
                     or not _provider_endpoint(params.get("api_base"))
                     or not isinstance(params.get("api_key"), str)
@@ -530,7 +642,7 @@ class LiteLLMBridge:
         if version("litellm") != SUPPORTED_LITELLM_VERSION:
             raise ValueError("unsupported LiteLLM version; see integration README")
         import litellm  # optional integration dependency
-        if sidecar._outcomes_verified:
+        if sidecar._uses_outcomes:
             # A documented startup-level SDK host setting, not a per-call
             # monkeypatch. Pre-existing cached SDK clients can bypass a newly
             # configured global session: host must configure it before any
@@ -540,7 +652,7 @@ class LiteLLMBridge:
                 raise ValueError("v2 requires a host-owned no-redirect no-proxy SDK session")
             self._v2_http_client = session
         configured_models = copy.deepcopy(list(model_list))
-        if sidecar._outcomes_verified:
+        if sidecar._uses_outcomes:
             for item in configured_models:
                 item["litellm_params"]["max_retries"] = 0
         self._router = litellm.Router(
@@ -565,6 +677,8 @@ class LiteLLMBridge:
         Streamed responses are initialized inside scope and LiteLLM fallback
         is disabled, so a subsequent attempt without scope is denied.
         """
+        if self._sidecar._affinity_verified:
+            raise RoutingDenied("use begin_affinity_v2 for dedicated affinity routing")
         if self._sidecar._outcomes_verified:
             raise RoutingDenied("use begin_v2 for negotiated outcomes v2")
         call, clean = self._prepare(model, messages, scope, max_tokens, temperature, stream)
@@ -583,6 +697,20 @@ class LiteLLMBridge:
             raise RoutingDenied("outcomes v2 not negotiated")
         call, clean = self._prepare(model, messages, scope, max_tokens, temperature, False)
         call.outcome_mode = True
+        return OutcomeCall(self, call, clean, max_tokens, temperature)
+
+    def begin_affinity_v2(
+        self, *, model: str, messages: Sequence[Mapping[str, Any]],
+        scope: AuthorizationScope, max_tokens: int, temperature: float | None = None,
+    ) -> "OutcomeCall":
+        """One-shot host call with explicit session ownership and final feedback."""
+        if not self._sidecar._affinity_verified:
+            raise RoutingDenied("affinity v2 not negotiated")
+        if not isinstance(scope, AuthorizationScope) or scope.session_id is None:
+            raise RoutingDenied("affinity v2 requires a verified explicit session")
+        call, clean = self._prepare(model, messages, scope, max_tokens, temperature, False)
+        call.outcome_mode = True
+        call.affinity_mode = True
         return OutcomeCall(self, call, clean, max_tokens, temperature)
 
     def _prepare(
@@ -709,6 +837,7 @@ class OutcomeCall:
         self._terminal: str | None = None
         self._attempt_recorded = False
         self._final_recorded = False
+        self._affinity_final_receipt: Mapping[str, Any] | None = None
         self._lock = asyncio.Lock()
 
     @property
@@ -718,6 +847,17 @@ class OutcomeCall:
     @property
     def final_recorded(self) -> bool:
         return self._final_recorded
+
+    @property
+    def affinity_reused_session(self) -> bool | None:
+        """Plan metadata, not proof of upstream execution or cache reuse."""
+        plan = self._call.plan
+        return plan.reused_session if self._call.affinity_mode and plan is not None else None
+
+    @property
+    def affinity_final_receipt(self) -> Mapping[str, Any] | None:
+        """Safe typed acknowledgement; a replay does not prove prior learning."""
+        return self._affinity_final_receipt
 
     def _base(self) -> dict[str, str]:
         if self._call.plan is None:
@@ -795,7 +935,10 @@ class OutcomeCall:
 
     async def _record_attempt(self) -> None:
         if self._attempt_bytes is not None and not self._attempt_recorded:
-            await self._bridge._sidecar._receipt_v2("/feedback/v2", self._attempt_bytes)
+            if self._call.affinity_mode:
+                await self._bridge._sidecar._receipt_affinity(_AFFINITY_ATTEMPT_PATH, self._attempt_bytes)
+            else:
+                await self._bridge._sidecar._receipt_v2("/feedback/v2", self._attempt_bytes)
             self._attempt_recorded = True
 
     async def retry_attempt_receipt(self) -> None:
@@ -837,5 +980,10 @@ class OutcomeCall:
             # success still remains a separate attempt for accounting.
             await self._record_attempt()
             if not self._final_recorded:
-                await self._bridge._sidecar._receipt_v2("/feedback/v2/final", self._final_bytes)
+                if self._call.affinity_mode:
+                    receipt = await self._bridge._sidecar._receipt_affinity(
+                        _AFFINITY_FINAL_PATH, self._final_bytes)
+                    self._affinity_final_receipt = MappingProxyType(dict(receipt))
+                else:
+                    await self._bridge._sidecar._receipt_v2("/feedback/v2/final", self._final_bytes)
                 self._final_recorded = True
