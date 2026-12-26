@@ -36,6 +36,7 @@ import {
   SegmentKind,
   WorkloadClass,
 } from "./types.js";
+import { validateAllowedPairShape } from "./types.js";
 
 export interface Weights {
   quality: number;
@@ -154,6 +155,10 @@ export class PolicyEngine {
   // ------------------------------------------------------------------ //
   decide(req: RoutingRequest, now: number = nowMonotonic(),
         atUtc: Date | null = null): Decision {
+    this.validateAllowedPairs(req);
+    if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
+      throw new Error("allowed_pairs explicitly empty; no eligible routes");
+    }
     this.decisionCount += 1;
     const reasons: string[] = [];
     const w = this.config.weights;
@@ -219,8 +224,10 @@ export class PolicyEngine {
       if (!this.passesHardConstraints(card, req, workload, totalTokens, features)) continue;
 
       for (const backend of this.backends.availableFor(card.modelId, now)) {
+        if (!req.allowsPair(card.modelId, backend.backendId)) continue;
         let hitRate = prior;
-        if (session && card.modelId === pinnedModel) {
+        if (session && card.modelId === pinnedModel
+          && (req.constraints.allowedPairs === undefined || backend.backendId === pinnedBackend)) {
           hitRate = session.hitRate(prior);
         }
         if (ruleFInvalidated) hitRate = 0.0;
@@ -328,8 +335,9 @@ export class PolicyEngine {
     let chosenBackend = best.candidate.backendId;
 
     if (session) {
-      const pinnedAvailable =
-        this.backends.availableFor(session.pinnedModel, now).length > 0;
+      const pinnedAvailable = req.constraints.allowedPairs !== undefined
+        ? scored.some((s) => s.candidate.modelId === session.pinnedModel)
+        : this.backends.availableFor(session.pinnedModel, now).length > 0;
       const wantsSwitch = chosenModel !== session.pinnedModel;
       let forced = false;
       if (wantsSwitch && !pinnedAvailable) {
@@ -338,7 +346,8 @@ export class PolicyEngine {
         session.switchedAt = now;
         reasons.push(
           `forced failover: pinned ${session.pinnedModel} has no healthy ` +
-            "backend (not a cost-driven switch)",
+            (req.constraints.allowedPairs !== undefined ? "eligible " : "")
+            + "backend (not a cost-driven switch)",
         );
       }
       if (wantsSwitch && !forced) {
@@ -358,6 +367,7 @@ export class PolicyEngine {
             chosenModel = session.pinnedModel;
             const healthyIds = this.backends
               .availableFor(chosenModel, now)
+              .filter((b) => req.allowsPair(chosenModel, b.backendId))
               .map((b) => b.backendId);
             chosenBackend =
               pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
@@ -369,6 +379,7 @@ export class PolicyEngine {
         // Same model: keep the backend sticky, overflow accepts the miss.
         const healthyIds = this.backends
           .availableFor(chosenModel, now)
+          .filter((b) => req.allowsPair(chosenModel, b.backendId))
           .map((b) => b.backendId);
         chosenBackend =
           pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
@@ -378,7 +389,8 @@ export class PolicyEngine {
 
     // ---- 6. TTL policy per breakpoint --------------------------------------
     const segmentTokens = this.segmentTokens(req, prefixTokens);
-    const sem = best.card.cache;
+    const sem = req.constraints.allowedPairs !== undefined
+      ? this.prices.require(chosenModel).cache : best.card.cache;
     const ttlBySegment = chooseTtlBySegment(sem, segmentTokens, gapS, genS);
     if (
       sem.supportsMixedTtl &&
@@ -450,10 +462,16 @@ export class PolicyEngine {
         d.modelId, d.backendId, now,
       );
       session.invalidatorsHash = req.invalidatorsFingerprint();
-    } else if (d.switched) {
-      // Re-pin after a migration so subsequent turns are sticky again.
-      session.pinnedModel = d.modelId;
-      session.pinnedBackend = d.backendId;
+    } else {
+      const strictPairChanged = req.constraints.allowedPairs !== undefined
+        && (session.pinnedModel !== d.modelId || session.pinnedBackend !== d.backendId);
+      if (d.switched || strictPairChanged) {
+        session.pinnedModel = d.modelId;
+        session.pinnedBackend = d.backendId;
+      }
+      if (strictPairChanged) {
+        session.hydrateEwma(0, 0, null);
+      }
     }
     if (usage) {
       session.recordUsage(usage.cacheReadTokens, usage.cacheWriteTokens);
@@ -463,6 +481,19 @@ export class PolicyEngine {
   }
 
   // ------------------------------------------------------------------ //
+  /** Reject unknown exact mappings before any sidecar feedback or scoring. */
+  validateAllowedPairs(req: RoutingRequest): void {
+    const pairs = req.constraints.allowedPairs;
+    validateAllowedPairShape(pairs);
+    if (pairs === undefined) return;
+    for (const pair of pairs) {
+      const spec = this.backends.spec(pair.backendId);
+      if (!this.prices.get(pair.modelId) || !spec || !spec.supports(pair.modelId)) {
+        throw new Error(`allowed_pairs contains unknown model/backend pair ${pair.modelId}@${pair.backendId}`);
+      }
+    }
+  }
+
   private allowedModels(req: RoutingRequest): Set<string> {
     let allowed: Set<string> | null = null;
     if (req.agentProfile) {

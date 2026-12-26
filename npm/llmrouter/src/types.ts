@@ -83,6 +83,11 @@ export class Message {
 // --------------------------------------------------------------------------- //
 // Request
 // --------------------------------------------------------------------------- //
+export interface AllowedPair {
+  readonly modelId: string;
+  readonly backendId: string;
+}
+
 export interface Constraints {
   maxCostUsd?: number | null;
   maxLatencyMs?: number | null;
@@ -92,6 +97,8 @@ export interface Constraints {
   /** Hard restriction on the candidate pool (the complement of
    * AgentProfile.allowedModels, for caller-supplied restrictions). */
   allowedModels?: ReadonlySet<string> | readonly string[] | null;
+  /** Omitted = legacy behavior; an explicitly empty array allows no route. */
+  allowedPairs?: readonly AllowedPair[];
 }
 
 export const DEFAULT_CONSTRAINTS: Constraints = {};
@@ -122,6 +129,7 @@ export class RoutingRequest {
     this.tags =
       tags instanceof Set ? tags : new Set<string>(tags as Iterable<string>);
     this.constraints = constraints;
+    validateAllowedPairShape(this.constraints.allowedPairs);
   }
 
   /** Number of prior user turns. 1 == first turn of a conversation. */
@@ -180,6 +188,12 @@ export class RoutingRequest {
     return `fp:${this.promptFingerprint()}:${this.clientId ?? "anon"}`;
   }
 
+  allowsPair(modelId: string, backendId: string): boolean {
+    const pairs = this.constraints.allowedPairs;
+    return pairs === undefined
+      || pairs.some((p) => p.modelId === modelId && p.backendId === backendId);
+  }
+
   /** Wire form for the HTTP decide endpoint — snake_case, mirrors Python
    *  RoutingRequest.from_payload exactly. */
   static fromPayload(obj: Record<string, any>): RoutingRequest {
@@ -199,6 +213,8 @@ export class RoutingRequest {
       residencyTags: new Set<string>((c.residency_tags ?? []).map(String)),
       requireTools: !!c.require_tools,
       allowedModels: new Set<string>((c.allowed_models ?? []).map(String)),
+      ...("allowed_pairs" in c
+        ? { allowedPairs: allowedPairsFromPayload(c.allowed_pairs) } : {}),
     };
     return new RoutingRequest(
       messages,
@@ -215,6 +231,36 @@ export class RoutingRequest {
       obj.client_id ?? null,
     );
   }
+}
+
+function validPairId(value: unknown): value is string {
+  return typeof value === "string" && [...value].length > 0 && [...value].length <= 256
+    && !/[\x00-\x1f\x7f]/.test(value)
+    && ![...value].some((ch) => ch.codePointAt(0)! >= 0xd800 && ch.codePointAt(0)! <= 0xdfff);
+}
+
+export function validateAllowedPairShape(value: unknown): asserts value is readonly AllowedPair[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value)) throw new Error("constraints.allowed_pairs must be an array");
+  for (const pair of value) {
+    if (!pair || typeof pair !== "object" || Array.isArray(pair)
+      || !validPairId(pair.modelId) || !validPairId(pair.backendId)) {
+      throw new Error("allowed_pairs must contain non-empty model/backend IDs");
+    }
+  }
+}
+
+function allowedPairsFromPayload(raw: unknown): readonly AllowedPair[] {
+  if (!Array.isArray(raw)) throw new Error("constraints.allowed_pairs must be an array");
+  const pairs = raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)
+      || Object.keys(item).length !== 2 || !("model_id" in item) || !("backend_id" in item)) {
+      throw new Error("allowed_pairs items must contain model_id and backend_id");
+    }
+    return { modelId: item.model_id, backendId: item.backend_id };
+  });
+  validateAllowedPairShape(pairs);
+  return pairs;
 }
 
 function workloadFromName(value: unknown): WorkloadClass | null {

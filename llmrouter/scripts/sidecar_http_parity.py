@@ -124,6 +124,7 @@ def checked_decision(result: tuple, *, reused: bool, rid: str | None = None):
     assert data["backend_id"] == "openai", data
     assert data["reused_session"] is reused, data
     assert headers.get("X-Request-Id") == rid, headers
+    assert "allowed_pairs_v1" in headers.get("X-LLMRouter-Capabilities", "").split(",")
     return {key: data[key] for key in ("model_id", "backend_id", "workload", "reused_session")}
 
 
@@ -133,6 +134,20 @@ def scenario(runtime: str, folder: Path) -> list:
     results: list = []
     with launch(runtime, state, trace) as base:
         assert call(base, "/healthz", token="wrong")[0] == 401
+        health = call(base, "/healthz")[1]
+        assert "allowed_pairs_v1" in health["capabilities"]
+        strict = {"allowed_pairs": [{"model_id": MODEL, "backend_id": "openai"}]}
+        status, data, pair_headers = call(base, "/decide", row("strict-pair", constraints=strict))
+        assert status == 200
+        assert pair_headers.get("X-LLMRouter-Capabilities") == "allowed_pairs_v1"
+        assert {(c["model_id"], c["backend_id"]) for c in data["candidates"]} == {(MODEL, "openai")}
+        assert call(base, "/decide", row("empty-pair", constraints={"allowed_pairs": []}))[0] == 422
+        assert call(base, "/decide", row("mismatched-model", constraints={
+            **strict, "allowed_models": ["claude-haiku-class"],
+        }))[0] == 422
+        for bad in (None, [{"model_id": MODEL, "backend_id": "anthropic"}],
+                    [{"model_id": MODEL, "backend_id": "openai"}, {"model_id": "missing", "backend_id": "openai"}]):
+            assert call(base, "/decide", row("invalid-pair", constraints={"allowed_pairs": bad}))[0] == 400
         results.append(checked_decision(call(base, "/decide?test=1", row(
             usage={"cache_read_tokens": 100}, request_id=0,
         )), reused=False, rid="0"))
@@ -146,11 +161,12 @@ def scenario(runtime: str, folder: Path) -> list:
         results.append(feedback(state, hits=.27, weight=.3))
 
         # A later miss must be folded exactly once, even through a batch.
-        status, data, _ = call(base, "/decide", {"requests": [
+        status, data, batch_headers = call(base, "/decide", {"requests": [
             row(turn=3, usage={"cache_read_tokens": 0, "cache_write_tokens": 100}),
             row("batch-new", usage={"cache_read_tokens": 999}),
         ]})
         assert status == 200 and len(data["decisions"]) == 2, (status, data)
+        assert batch_headers.get("X-LLMRouter-Capabilities") == "allowed_pairs_v1"
         assert data["decisions"][0]["reused_session"] is True
         assert data["decisions"][1]["reused_session"] is False
         results.append(feedback(state, hits=.189, weight=.51))
@@ -177,6 +193,12 @@ def scenario(runtime: str, folder: Path) -> list:
             row(request_id="unsafe\r\nX-Forged: yes"),
             row(request_id="unsafe\n"),
             {"requests": [row("uncommitted"), {"messages": "bad"}]},
+            {"requests": [row("uncommitted"), row("invalid-scalar", messages=[
+                {"role": "user", "content": "bad\ud800"},
+            ])]},
+            {"requests": [row("uncommitted"), row("unknown-pair", constraints={
+                "allowed_pairs": [{"model_id": MODEL, "backend_id": "missing"}],
+            })]},
         ]:
             status, data, _ = call(base, "/decide", bad)
             assert status == 400 and "error" in data, (runtime, status, data)

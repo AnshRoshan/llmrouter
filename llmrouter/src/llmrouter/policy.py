@@ -200,6 +200,9 @@ class PolicyEngine:
         now: float | None = None,
         at_utc: datetime | None = None,
     ) -> Decision:
+        self.validate_allowed_pairs(req)
+        if req.constraints.allowed_pairs is not None and not req.constraints.allowed_pairs:
+            raise RuntimeError("allowed_pairs explicitly empty; no eligible routes")
         now = now if now is not None else time.monotonic()
         reasons: list[str] = []
         w = self.config.weights
@@ -278,8 +281,12 @@ class PolicyEngine:
                 continue
 
             for backend in self.backends.available_for(card.model_id, now):
+                if not req.constraints.allows_pair(card.model_id, backend.backend_id):
+                    continue
                 hit_rate = prior
-                if session is not None and card.model_id == pinned_model:
+                if (session is not None and card.model_id == pinned_model
+                        and (req.constraints.allowed_pairs is None
+                             or backend.backend_id == pinned_backend)):
                     # Learned, not assumed: the provider tells us the real rate.
                     hit_rate = session.hit_rate(prior)
                 if rule_f_invalidated:
@@ -398,8 +405,10 @@ class PolicyEngine:
             # no-oscillation lock exists to stop cost-driven ping-pong; it must
             # never block a failover away from a backend that is actually down,
             # or an outage becomes a hard failure.
-            pinned_available = bool(
-                self.backends.available_for(session.pinned_model, now)
+            pinned_available = (
+                any(s.candidate.model_id == session.pinned_model for s in scored)
+                if req.constraints.allowed_pairs is not None else
+                bool(self.backends.available_for(session.pinned_model, now))
             )
             forced = False
             wants_switch = chosen_model != session.pinned_model
@@ -407,9 +416,10 @@ class PolicyEngine:
                 forced = True
                 switched = True
                 session.switched_at = now
+                qualifier = "eligible " if req.constraints.allowed_pairs is not None else ""
                 reasons.append(
                     f"forced failover: pinned {session.pinned_model} has no healthy "
-                    "backend (not a cost-driven switch)"
+                    f"{qualifier}backend (not a cost-driven switch)"
                 )
             if wants_switch and not forced:
                 cur = self.prices.get(session.pinned_model)
@@ -432,7 +442,8 @@ class PolicyEngine:
                         chosen_backend = pick_backend(
                             sticky_key,
                             [b.backend_id for b in
-                             self.backends.available_for(chosen_model, now)],
+                             self.backends.available_for(chosen_model, now)
+                             if req.constraints.allows_pair(chosen_model, b.backend_id)],
                             current=session.pinned_backend,
                         ) or session.pinned_backend
                         reasons.append(f"staying pinned: {verdict.reason}")
@@ -441,13 +452,17 @@ class PolicyEngine:
                 chosen_backend = pick_backend(
                     sticky_key,
                     [b.backend_id for b in
-                     self.backends.available_for(chosen_model, now)],
+                     self.backends.available_for(chosen_model, now)
+                     if req.constraints.allows_pair(chosen_model, b.backend_id)],
                     current=session.pinned_backend,
                 ) or chosen_backend
 
         # ---- 6. TTL policy per breakpoint ------------------------------ #
         segment_tokens = self.segment_tokens(req, prefix_tokens)
-        sem = best.card.cache
+        # Under a strict pair allowlist the final sticky selection is known
+        # eligible; generate TTL instructions for that chosen model.
+        sem = (self.prices.require(chosen_model).cache
+               if req.constraints.allowed_pairs is not None else best.card.cache)
         ttl_by_segment = economics.choose_ttl_by_segment(
             sem, segment_tokens, gap_s, gen_s
         )
@@ -502,6 +517,20 @@ class PolicyEngine:
     # ------------------------------------------------------------------ #
     # helpers
     # ------------------------------------------------------------------ #
+    def validate_allowed_pairs(self, req: RoutingRequest) -> None:
+        """Validate all specified mappings against the configured fleet.
+
+        Unknown pairs fail closed even when other entries would be routable.
+        Health is deliberately not required here; a known but unhealthy route
+        is a valid constraint and may produce no eligible candidate later.
+        """
+        if req.constraints.allowed_pairs is None:
+            return
+        for model, backend in req.constraints.allowed_pairs:
+            spec = self.backends.spec(backend)
+            if self.prices.get(model) is None or spec is None or not spec.supports(model):
+                raise ValueError(f"allowed_pairs contains unknown model/backend pair {model}@{backend}")
+
     def _allowed_models(self, req: RoutingRequest,
                         source: WorkloadSource) -> set[str]:
         allowed: set[str] | None = None
