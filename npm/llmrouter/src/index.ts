@@ -33,3 +33,6 @@ export * from "./outcomes.js";
 
 // Guarded final-served affinity learning (opt-in, not HTTP).
 export * from "./final_affinity.js";
+
+// Authoritative session bootstrap/learning coordinator (trusted SDK only).
+export * from "./affinity_outcomes.js";
