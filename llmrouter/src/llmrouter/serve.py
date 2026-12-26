@@ -31,9 +31,12 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
+
+from .adapters import Usage
 
 from . import __version__
 from .learning import QualityModel
@@ -44,8 +47,104 @@ from .types import RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
+MAX_SAFE_INTEGER = (1 << 53) - 1
+_USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens",
+                   "cache_write_tokens")
+_OPTIONAL_COUNTERS = ("cache_miss_tokens", "cache_write_1h_tokens")
 # Concurrent in-flight requests before shedding load with 503.
 MAX_CONCURRENT_REQUESTS = 64
+
+
+def _counter(value: Any, name: str) -> int:
+    """Accept the same non-negative JSON integers as JavaScript Number."""
+    if (type(value) not in (int, float) or not (0 <= value <= MAX_SAFE_INTEGER)
+            or int(value) != value):
+        raise ValueError(f"observed_usage.{name} must be a non-negative safe integer")
+    return int(value)
+
+
+def _parse_usage(raw: Any) -> Usage | None:
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("observed_usage must be a JSON object")
+    # Missing/null legacy counters have always meant zero. Never coerce strings,
+    # booleans, negative or fractional counters into false cache observations.
+    counters = {name: _counter(raw.get(name) if raw.get(name) is not None else 0, name)
+                for name in _USAGE_COUNTERS}
+    for name in _OPTIONAL_COUNTERS:
+        if raw.get(name) is not None:
+            counters[name] = _counter(raw[name], name)
+    if counters.get("cache_write_1h_tokens", 0) > counters["cache_write_tokens"]:
+        raise ValueError("observed_usage.cache_write_1h_tokens exceeds cache_write_tokens")
+    return Usage(**counters)
+
+
+def _parse_request_id(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    if type(value) in (int, float) and -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER:
+        if int(value) == value:
+            value = str(int(value))
+    if not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,256}", value):
+        raise ValueError("request_id must be a visible ASCII string of at most 256 characters or a safe integer")
+    return value
+
+
+def _parse_request(payload: Mapping[str, Any]) -> tuple[RoutingRequest, Usage | None, str | None]:
+    """Preflight every row before mutating affinity or writing trace events."""
+    if not isinstance(payload, dict):
+        raise ValueError("batch items must be JSON objects")
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("payload needs a non-empty 'messages' array")
+    for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("messages must contain JSON objects")
+        if "role" in message and not isinstance(message["role"], str):
+            raise ValueError("message.role must be a string when supplied")
+        content = message.get("content", "")
+        if not isinstance(content, (str, list)):
+            raise ValueError("message.content must be a string or array")
+        if isinstance(content, list) and any(not isinstance(block, (dict, str)) for block in content):
+            raise ValueError("message content blocks must be objects or strings")
+    for name in ("session_id", "agent_profile", "client_id", "workload"):
+        if payload.get(name) is not None and not isinstance(payload[name], str):
+            raise ValueError(f"{name} must be a string")
+    for name in ("tools", "retrieved", "tags"):
+        if payload.get(name) is not None and not isinstance(payload[name], list):
+            raise ValueError(f"{name} must be an array")
+    if any(not isinstance(tool, dict) for tool in (payload.get("tools") or [])):
+        raise ValueError("tools must contain JSON objects")
+    for name in ("retrieved", "tags"):
+        if any(not isinstance(value, str) for value in (payload.get(name) or [])):
+            raise ValueError(f"{name} must contain strings")
+    for name in ("expected_turns", "expected_gap_s", "expected_generation_s"):
+        _validate_number(payload.get(name), name)
+    constraints = payload.get("constraints")
+    if constraints is not None:
+        if not isinstance(constraints, dict):
+            raise ValueError("constraints must be a JSON object")
+        for name in ("max_cost_usd", "max_latency_ms", "budget_remaining_usd"):
+            _validate_number(constraints.get(name), f"constraints.{name}")
+        for name in ("residency_tags", "allowed_models"):
+            if constraints.get(name) is not None:
+                if not isinstance(constraints[name], list) or any(
+                    not isinstance(value, str) for value in constraints[name]
+                ):
+                    raise ValueError(f"constraints.{name} must be an array of strings")
+        if constraints.get("require_tools") is not None and not isinstance(
+                constraints["require_tools"], bool):
+            raise ValueError("constraints.require_tools must be boolean")
+    return (RoutingRequest.from_payload(payload), _parse_usage(payload.get("observed_usage")),
+            _parse_request_id(payload.get("request_id")))
+
+
+def _validate_number(value: Any, name: str) -> None:
+    if value is not None and (
+        type(value) not in (int, float) or not (0 <= value <= MAX_SAFE_INTEGER)
+    ):
+        raise ValueError(f"{name} must be a non-negative finite number")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -71,7 +170,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _authorized(self) -> bool:
         token = self.server.token
-        if token is None:
+        if not token:
             return True
         got = self.headers.get("authorization", "")
         # Constant-time comparison: a plain `==` leaks the token one
@@ -82,7 +181,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
-        if self.path == "/healthz":
+        if self.path.split("?", 1)[0] == "/healthz":
             return self._send(200, {
                 "ok": True,
                 "engine": "llmrouter",
@@ -90,14 +189,14 @@ class _Handler(BaseHTTPRequestHandler):
                 "models": len(self.server.router.prices),
                 "backends": len(self.server.router.backends),
             })
-        if self.path == "/stats":
+        if self.path.split("?", 1)[0] == "/stats":
             return self._send(200, self.server.router.stats())
-        if self.path == "/metrics":
+        if self.path.split("?", 1)[0] == "/metrics":
             # Prometheus scrape endpoint: the same stats() snapshot in text
             # exposition format, so Grafana/anything can poll it.
             return self._send(200, metrics_text(self.server.router.stats()),
                               content_type="text/plain; version=0.0.4")
-        if self.path == "/ui":
+        if self.path.split("?", 1)[0] == "/ui":
             # Live dashboard: server-rendered from stats(), meta-refresh 5s,
             # zero JS. Same bearer gate as every other route.
             return self._send(
@@ -109,7 +208,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
-        if self.path != "/decide":
+        if self.path.split("?", 1)[0] != "/decide":
             return self._send(404, {"error": "not found"})
         if not self.server.slots.acquire(blocking=False):
             return self._send(503, {"error": "sidecar saturated; retry shortly"})
@@ -140,43 +239,42 @@ class _Handler(BaseHTTPRequestHandler):
 
         return self._decide_one(payload)
 
+    def _apply(self, req: RoutingRequest, usage: Usage | None,
+               request_id: str | None) -> Mapping[str, Any]:
+        # A decision is a plan, not proof of execution. Legacy feedback is
+        # for the previous pinned turn, and is ignored for unknown sessions.
+        # Learn exactly once BEFORE computing the next decision.
+        router = self.server.router
+        if usage is not None:
+            router.note_usage(req, usage)
+        trace = router._trace
+        try:
+            if trace is not None and request_id is not None:
+                trace.annotate(request_id=request_id)
+            decision = router.decide(req)
+        finally:
+            # Annotation is scoped to this decision only, never future usage
+            # or another request if no decision was emitted. The historical
+            # sink may not implement this (custom sinks still work).
+            if trace is not None:
+                clear = getattr(trace, "clear_annotation", None)
+                if clear is not None:
+                    clear()
+        router.note_decision(req, decision)
+        return decision.to_payload()
+
     def _decide_one(self, payload: Mapping[str, Any]) -> None:
         try:
-            req = RoutingRequest.from_payload(payload)
+            req, usage, request_id = _parse_request(payload)
         except (ValueError, KeyError, TypeError, AttributeError) as exc:
             return self._send(400, {"error": str(exc)})
-        # Gateway correlation: an optional top-level request_id rides along on
-        # the trace's decision event and comes back as X-Request-Id, so
-        # gateway logs and trace rows join on one key.
-        request_id = payload.get("request_id")
-
         try:
             with self.server.lock:
-                # Feed the previous turn's provider counters in first, so THIS
-                # decision already sees the learned hit rate.
-                usage = payload.get("observed_usage")
-                if usage:
-                    from .adapters import Usage
-                    self.server.router.note_usage(
-                        req,
-                        Usage(
-                            input_tokens=int(usage.get("input_tokens", 0) or 0),
-                            output_tokens=int(usage.get("output_tokens", 0) or 0),
-                            cache_read_tokens=int(usage.get("cache_read_tokens", 0) or 0),
-                            cache_write_tokens=int(usage.get("cache_write_tokens", 0) or 0),
-                        ),
-                    )
-                trace = self.server.router._trace
-                if trace is not None and request_id:
-                    trace.annotate(request_id=str(request_id))
-                decision = self.server.router.decide(req)
-                # Pin the session for THIS turn so the next one is sticky —
-                # the caller executes; we keep the affinity memory.
-                self.server.router.note_decision(req, decision)
+                decision = self._apply(req, usage, request_id)
         except RuntimeError as exc:  # every candidate filtered out
             return self._send(422, {"error": str(exc)})
-        headers = {"X-Request-Id": str(request_id)} if request_id else None
-        return self._send(200, decision.to_payload(), extra_headers=headers)
+        headers = {"X-Request-Id": request_id} if request_id is not None else None
+        return self._send(200, decision, extra_headers=headers)
 
     def _decide_batch(self, payload: Mapping[str, Any]) -> None:
         requests = payload.get("requests")
@@ -184,26 +282,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": '"requests" must be a non-empty array'})
         if len(requests) > MAX_BATCH:
             return self._send(400, {"error": f"batch is limited to {MAX_BATCH} requests"})
-        decisions: list[Mapping[str, Any]] = []
+        try:
+            prepared = [_parse_request(item) for item in requests]
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return self._send(400, {"error": str(exc)})
         try:
             with self.server.lock:
-                for item in requests:
-                    if not isinstance(item, dict):
-                        return self._send(400, {"error": "batch items must be JSON objects"})
-                    try:
-                        req = RoutingRequest.from_payload(item)
-                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                        return self._send(400, {"error": str(exc)})
-                    request_id = item.get("request_id")
-                    trace = self.server.router._trace
-                    if trace is not None and request_id:
-                        trace.annotate(request_id=str(request_id))
-                    decision = self.server.router.decide(req)
-                    self.server.router.note_decision(req, decision)
-                    decisions.append(decision.to_payload())
+                decisions = [self._apply(*row) for row in prepared]
         except RuntimeError as exc:
-            # All-or-nothing: a batch is one scoring pass for the caller's
-            # fan-out, so a dead fleet fails the batch rather than half-filling.
+            # No partial response; accepted prefix operations may already
+            # have updated state. A batch is not a transaction.
             return self._send(422, {"error": str(exc)})
         return self._send(200, {"decisions": decisions})
 

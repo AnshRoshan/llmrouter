@@ -117,55 +117,184 @@ function liveStats(engine: PolicyEngine): Record<string, unknown> {
   };
 }
 
+interface ObservedUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  cacheMissTokens?: number;
+  cacheWrite1hTokens?: number;
+}
+
+interface Prepared {
+  request: RoutingRequest;
+  usage: ObservedUsage | null;
+  requestId: string | null;
+}
+
+function isObject(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function counter(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`observed_usage.${name} must be a non-negative safe integer`);
+  }
+  return value;
+}
+
+function parseUsage(raw: unknown): ObservedUsage | null {
+  if (raw === null || raw === undefined) return null;
+  if (!isObject(raw)) throw new Error("observed_usage must be a JSON object");
+  if (!Object.keys(raw).length) return null;
+  const usage: ObservedUsage = {
+    inputTokens: counter(raw.input_tokens ?? 0, "input_tokens"),
+    outputTokens: counter(raw.output_tokens ?? 0, "output_tokens"),
+    cacheReadTokens: counter(raw.cache_read_tokens ?? 0, "cache_read_tokens"),
+    cacheWriteTokens: counter(raw.cache_write_tokens ?? 0, "cache_write_tokens"),
+  };
+  if (raw.cache_miss_tokens != null) {
+    usage.cacheMissTokens = counter(raw.cache_miss_tokens, "cache_miss_tokens");
+  }
+  if (raw.cache_write_1h_tokens != null) {
+    usage.cacheWrite1hTokens = counter(raw.cache_write_1h_tokens, "cache_write_1h_tokens");
+    if (usage.cacheWrite1hTokens > usage.cacheWriteTokens) {
+      throw new Error("observed_usage.cache_write_1h_tokens exceeds cache_write_tokens");
+    }
+  }
+  return usage;
+}
+
+function parseRequestId(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "number" && Number.isSafeInteger(value)) value = String(value);
+  if (typeof value !== "string" || value.length > 256 || /[^!-~]/.test(value)) {
+    throw new Error("request_id must be a visible ASCII string of at most 256 characters or a safe integer");
+  }
+  return value;
+}
+
+function validateNumber(value: unknown, name: string): void {
+  if (value != null && (typeof value !== "number" || !Number.isFinite(value)
+    || value < 0 || value > Number.MAX_SAFE_INTEGER)) {
+    throw new Error(`${name} must be a non-negative finite number`);
+  }
+}
+
+/** Preflight every row before mutating affinity or writing trace events. */
+function prepare(payload: unknown): Prepared {
+  if (!isObject(payload)) throw new Error("batch items must be JSON objects");
+  if (!Array.isArray(payload.messages) || !payload.messages.length) {
+    throw new Error("payload needs a non-empty 'messages' array");
+  }
+  for (const message of payload.messages) {
+    if (!isObject(message)) throw new Error("messages must contain JSON objects");
+    if ("role" in message && typeof message.role !== "string") {
+      throw new Error("message.role must be a string when supplied");
+    }
+    const content = "content" in message ? message.content : "";
+    if (typeof content !== "string" && !Array.isArray(content)) {
+      throw new Error("message.content must be a string or array");
+    }
+    if (Array.isArray(content) && content.some((block) => !isObject(block) && typeof block !== "string")) {
+      throw new Error("message content blocks must be objects or strings");
+    }
+  }
+  for (const name of ["session_id", "agent_profile", "client_id", "workload"]) {
+    if (payload[name] != null && typeof payload[name] !== "string") {
+      throw new Error(`${name} must be a string`);
+    }
+  }
+  for (const name of ["tools", "retrieved", "tags"]) {
+    if (payload[name] != null && !Array.isArray(payload[name])) {
+      throw new Error(`${name} must be an array`);
+    }
+  }
+  if ((payload.tools ?? []).some((tool: unknown) => !isObject(tool))) {
+    throw new Error("tools must contain JSON objects");
+  }
+  for (const name of ["retrieved", "tags"]) {
+    if ((payload[name] ?? []).some((value: unknown) => typeof value !== "string")) {
+      throw new Error(`${name} must contain strings`);
+    }
+  }
+  for (const name of ["expected_turns", "expected_gap_s", "expected_generation_s"]) {
+    validateNumber(payload[name], name);
+  }
+  const constraints = payload.constraints;
+  if (constraints != null) {
+    if (!isObject(constraints)) throw new Error("constraints must be a JSON object");
+    for (const name of ["max_cost_usd", "max_latency_ms", "budget_remaining_usd"]) {
+      validateNumber(constraints[name], `constraints.${name}`);
+    }
+    for (const name of ["residency_tags", "allowed_models"]) {
+      const value = constraints[name];
+      if (value != null && (!Array.isArray(value)
+          || value.some((entry: unknown) => typeof entry !== "string"))) {
+        throw new Error(`constraints.${name} must be an array of strings`);
+      }
+    }
+    if (constraints.require_tools != null && typeof constraints.require_tools !== "boolean") {
+      throw new Error("constraints.require_tools must be boolean");
+    }
+  }
+  return {
+    request: RoutingRequest.fromPayload(payload),
+    usage: parseUsage(payload.observed_usage),
+    requestId: parseRequestId(payload.request_id),
+  };
+}
+
 function decideOne(
-  engine: PolicyEngine, payload: Record<string, any>,
-  trace: TraceSink | null = null,
+  engine: PolicyEngine, row: Prepared, trace: TraceSink | null,
+  statePath: string | null,
 ): Record<string, unknown> {
-  const decided = RoutingRequest.fromPayload(payload); // throws -> 400 upstream
-  // Gateway correlation: an optional top-level request_id rides along on the
-  // trace's decision event (same convention as the Python sidecar).
-  const requestId = payload.request_id;
-  if (trace && requestId) trace.annotate({ request_id: String(requestId) });
-  // Fold the previous turn's provider counters in FIRST, so this decision
-  // already sees the learned hit rate (same order as the Python sidecar).
-  const usage = payload.observed_usage;
+  const { request, usage, requestId } = row;
+  // Feedback refers to the previous known pinned turn, not this decision.
+  // Learn precisely once before scoring. Never apply an observation to a
+  // new session or re-apply it after a model migration.
   if (usage) {
-    const sess = engine.sessions.peek(decided.stickyKey());
+    const sess = engine.sessions.peek(request.stickyKey());
     if (sess) {
-      sess.recordUsage(
-        Number(usage.cache_read_tokens ?? 0),
-        Number(usage.cache_write_tokens ?? 0),
-      );
+      sess.recordUsage(usage.cacheReadTokens, usage.cacheMissTokens ?? usage.cacheWriteTokens);
       engine.sessions.put(sess);
       if (trace) {
         const card = engine.prices.get(sess.pinnedModel);
+        const writes1h = usage.cacheWrite1hTokens ?? 0;
         const measured = card
-          ? card.inputCost(Number(usage.input_tokens ?? 0))
-            + card.cacheReadCost(Number(usage.cache_read_tokens ?? 0))
-            + card.cacheWriteCost(Number(usage.cache_write_tokens ?? 0))
-            + card.outputCost(Number(usage.output_tokens ?? 0))
+          ? card.inputCost(usage.inputTokens)
+            + card.cacheReadCost(usage.cacheReadTokens)
+            + card.cacheWriteCost(usage.cacheWriteTokens - writes1h)
+            + card.cacheWriteCost(writes1h, "1h")
+            + card.outputCost(usage.outputTokens)
           : null;
-        trace.write("usage", usageFields(decided.stickyKey(), sess.pinnedModel, {
-          inputTokens: Number(usage.input_tokens ?? 0),
-          outputTokens: Number(usage.output_tokens ?? 0),
-          cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
-          cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
-        }, measured));
+        trace.write("usage", {
+          ...usageFields(request.stickyKey(), sess.pinnedModel, usage, measured),
+          ...(usage.cacheMissTokens !== undefined
+            ? { cache_miss_tokens: usage.cacheMissTokens } : {}),
+          ...(usage.cacheWrite1hTokens !== undefined
+            ? { cache_write_1h_tokens: usage.cacheWrite1hTokens } : {}),
+        });
       }
     }
   }
-  const decision = engine.decide(decided); // throws -> 422 upstream
-  engine.recordDecision(decided, decision, usage ? {
-    cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
-    cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
-  } : undefined);
-  if (trace) trace.write("decision", decisionFields(decided, decision));
+  const decision = engine.decide(request);
+  engine.recordDecision(request, decision);
+  if (trace) {
+    trace.write("decision", {
+      ...decisionFields(request, decision),
+      ...(requestId !== null ? { request_id: requestId } : {}),
+    });
+  }
+  // Persist successful rows on both paths, including any completed prefix of
+  // a batch that subsequently fails. Match Python autosave semantics.
+  if (statePath) saveSnapshotFile(statePath, engine);
   return decision.toPayload();
 }
 
 function decideBatch(
   engine: PolicyEngine, payload: Record<string, any>, res: ServerResponse,
-  trace: TraceSink | null = null,
+  trace: TraceSink | null, statePath: string | null,
 ): void {
   const requests = payload.requests;
   if (!Array.isArray(requests) || requests.length === 0) {
@@ -174,22 +303,19 @@ function decideBatch(
   if (requests.length > MAX_BATCH) {
     return send(res, 400, { error: `batch is limited to ${MAX_BATCH} requests` });
   }
-  const decisions: Record<string, unknown>[] = [];
+  let prepared: Prepared[];
   try {
-    for (const item of requests) {
-      if (typeof item !== "object" || item === null || Array.isArray(item)) {
-        return send(res, 400, { error: "batch items must be JSON objects" });
-      }
-      decisions.push(decideOne(engine, item, trace));
-    }
+    prepared = requests.map(prepare);
   } catch (err) {
-    // All-or-nothing: a batch is one scoring pass for the caller's fan-out,
-    // so a dead fleet fails the batch rather than half-filling.
-    const msg = err instanceof Error ? err.message : String(err);
-    const status = /no price card|workload/i.test(msg) ? 400 : 422;
-    return send(res, status, { error: msg });
+    return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
   }
-  return send(res, 200, { decisions });
+  try {
+    const decisions = prepared.map((row) => decideOne(engine, row, trace, statePath));
+    return send(res, 200, { decisions });
+  } catch (err) {
+    // No partial response; accepted prefix operations may have updated state.
+    return send(res, 422, { error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 export function createDecideServer(options: {
@@ -271,63 +397,20 @@ export function createDecideServer(options: {
       // Batch form: {"requests": [...]} -> {"decisions": [...]} — one
       // round-trip for gateways scoring a fan-out. Single-request form is
       // unchanged, so existing gateway clients keep working.
-      if (Array.isArray(payload.requests)) {
-        return decideBatch(engine, payload, res, trace);
+      if ("requests" in payload) {
+        return decideBatch(engine, payload, res, trace, sidecar.statePath);
       }
 
-      let decided: RoutingRequest;
+      let prepared: Prepared;
       try {
-        decided = RoutingRequest.fromPayload(payload);
+        prepared = prepare(payload);
       } catch (err) {
-        return send(res, 400, { error: err instanceof Error ? err.message : err });
-      }
-      // Gateway correlation: an optional top-level request_id rides along on
-      // the trace's decision event and comes back as X-Request-Id.
-      const requestId = typeof payload.request_id === "string"
-        || typeof payload.request_id === "number"
-        ? String(payload.request_id) : null;
-      // Fold the previous turn's provider counters in FIRST, so this decision
-      // already sees the learned hit rate (same order as the Python sidecar).
-      const usage = payload.observed_usage;
-      if (usage) {
-        const sess = engine.sessions.peek(decided.stickyKey());
-        if (sess) {
-          sess.recordUsage(
-            Number(usage.cache_read_tokens ?? 0),
-            Number(usage.cache_write_tokens ?? 0),
-          );
-          engine.sessions.put(sess);
-          if (trace) {
-            const card = engine.prices.get(sess.pinnedModel);
-            const measured = card
-              ? card.inputCost(Number(usage.input_tokens ?? 0))
-                + card.cacheReadCost(Number(usage.cache_read_tokens ?? 0))
-                + card.cacheWriteCost(Number(usage.cache_write_tokens ?? 0))
-                + card.outputCost(Number(usage.output_tokens ?? 0))
-              : null;
-            trace.write("usage", usageFields(
-              decided.stickyKey(), sess.pinnedModel, {
-                inputTokens: Number(usage.input_tokens ?? 0),
-                outputTokens: Number(usage.output_tokens ?? 0),
-                cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
-                cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
-              }, measured));
-          }
-        }
+        return send(res, 400, { error: err instanceof Error ? err.message : String(err) });
       }
       try {
-        if (trace && requestId) trace.annotate({ request_id: requestId });
-        const decision = engine.decide(decided);
-        engine.recordDecision(decided, decision, usage ? {
-          cacheReadTokens: Number(usage.cache_read_tokens ?? 0),
-          cacheWriteTokens: Number(usage.cache_write_tokens ?? 0),
-        } : undefined);
-        if (trace) trace.write("decision", decisionFields(decided, decision));
-        if (sidecar?.statePath) {
-          saveSnapshotFile(sidecar.statePath, sidecar.engine);
-        }
-        return send(res, 200, decision.toPayload(),
-          requestId ? { "X-Request-Id": requestId } : {});
+        const decision = decideOne(engine, prepared, trace, sidecar.statePath);
+        return send(res, 200, decision,
+          prepared.requestId !== null ? { "X-Request-Id": prepared.requestId } : {});
       } catch (err) {
         return send(res, 422, {
           error: err instanceof Error ? err.message : String(err),
@@ -400,7 +483,7 @@ export function serveMain(argv: string[]): number {
       ? Math.round(Number(get("trace-max-mb")) * 1024 * 1024) : undefined,
     traceMaxFiles: get("trace-files") ? Number(get("trace-files")) : undefined,
     traceSampleRate: get("trace-sample") ? Number(get("trace-sample")) : undefined,
-    traceRedact: get("trace-redact") !== undefined,
+    traceRedact: argv.includes("--trace-redact"),
   });
   sc.server.listen(port, host, () => {
     console.log(
