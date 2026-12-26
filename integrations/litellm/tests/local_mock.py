@@ -1,0 +1,256 @@
+"""Bounded, synthetic loopback HTTP fixture; no actual provider or pricing data.
+
+Provider/model strings in callers are only used for SDK protocol compatibility.
+Every execution endpoint is a local test server and every key is a fixture.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.error import URLError
+from urllib.request import ProxyHandler, Request, build_opener
+
+MOCK_KEY = "llmrouter-local-fixture-key"
+SIDECAR_TOKEN = "llmrouter-loopback-test-token"
+FLEET_PATH = Path(__file__).resolve().parent / "fixtures" / "local-fleet.json"
+MAX_BODY = 1024 * 1024
+MAX_CALLS = 256
+
+
+def _json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+class _ProviderHandler(BaseHTTPRequestHandler):
+    def setup(self) -> None:
+        super().setup()
+        self.connection.settimeout(5)
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+    def _json(self, status: int, value: Any) -> None:
+        raw = _json_bytes(value)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_POST(self) -> None:
+        fixture = self.server.fixture
+        if self.path != "/v1/chat/completions":
+            self._json(404, {"error": {"message": "unknown fixture route"}})
+            return
+        if self.headers.get("Authorization") != f"Bearer {MOCK_KEY}":
+            self._json(401, {"error": {"message": "fixture authorization required"}})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= MAX_BODY:
+                raise ValueError
+            data = json.loads(self.rfile.read(size))
+            model = data["model"]
+            messages = data["messages"]
+            stream = data.get("stream", False)
+            if (not isinstance(model, str) or not isinstance(messages, list)
+                    or type(stream) is not bool or not messages):
+                raise ValueError
+            if any(not isinstance(m, dict) or not isinstance(m.get("role"), str)
+                   or not isinstance(m.get("content"), str) for m in messages):
+                raise ValueError
+        except (ValueError, KeyError, TypeError, UnicodeError):
+            self._json(400, {"error": {"message": "invalid fixture chat request"}})
+            return
+
+        # Toy deterministic counters, never claimed to be tokenizer or real
+        # provider usage: split on whitespace, one backend-local cache for the
+        # exact system prefix, and no cache-write billing. Simulated read
+        # bucket is disjoint from ordinary input. Failure counters are zero.
+        total_input = sum(max(1, len(m["content"].split())) for m in messages)
+        prefix = [m["content"] for m in messages if m["role"] == "system"]
+        prefix_tokens = sum(max(1, len(s.split())) for s in prefix)
+        prefix_id = hashlib.sha256(_json_bytes(prefix)).hexdigest()
+        content = f"fixture response from {fixture.backend_id}"
+        output_tokens = len(content.split())
+        with fixture._lock:
+            if len(fixture._calls) >= MAX_CALLS:
+                self._json(429, {"error": {"message": "fixture call limit"}})
+                return
+            status = fixture._failures.popleft() if fixture._failures else 200
+            reads = (prefix_tokens if status == 200 and prefix_tokens >= 32
+                     and prefix_id in fixture._cache else 0)
+            if status == 200 and prefix_tokens >= 32:
+                fixture._cache.add(prefix_id)
+            record = {
+                "backend": fixture.backend_id, "model": model, "stream": stream,
+                "status": status,
+                "input_tokens": total_input - reads if status == 200 else 0,
+                "cache_read_tokens": reads,
+                "cache_write_tokens": 0,
+                "output_tokens": output_tokens if status == 200 else 0,
+            }
+            fixture._calls.append(record)
+            ordinal = len(fixture._calls)
+        if status != 200:
+            self._json(status, {"error": {
+                "message": "synthetic local provider unavailable",
+                "type": "server_error", "code": "fixture_unavailable",
+            }})
+            return
+        usage = {
+            "prompt_tokens": total_input, "completion_tokens": output_tokens,
+            "total_tokens": total_input + output_tokens,
+            "prompt_tokens_details": {"cached_tokens": reads},
+        }
+        response_id = f"chatcmpl-{fixture.backend_id}-{ordinal}"
+        common = {"id": response_id, "model": model, "created": 0}
+        if not stream:
+            self._json(200, {**common, "object": "chat.completion", "usage": usage,
+                              "choices": [{"index": 0, "message": {
+                                  "role": "assistant", "content": content,
+                              }, "finish_reason": "stop"}]})
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        # Use actual wire-format SSE, not LiteLLM's internal mock_response.
+        for delta, reason in [
+            ({"role": "assistant", "content": ""}, None),
+            ({"content": content[:len(content) // 2]}, None),
+            ({"content": content[len(content) // 2:]}, None),
+            ({}, "stop"),
+        ]:
+            chunk = {**common, "object": "chat.completion.chunk",
+                     "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
+            self.wfile.write(b"data: " + _json_bytes(chunk) + b"\n\n")
+            self.wfile.flush()
+        stream_options = data.get("stream_options")
+        if isinstance(stream_options, dict) and stream_options.get("include_usage") is True:
+            self.wfile.write(b"data: " + _json_bytes({
+                **common, "object": "chat.completion.chunk", "choices": [],
+                "usage": usage,
+            }) + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+class LocalProvider:
+    """Single mocked provider/backend, listening only on IPv4 loopback."""
+
+    def __init__(self, backend_id: str):
+        self.backend_id = backend_id
+        self._lock = threading.Lock()
+        self._calls: list[dict[str, Any]] = []
+        self._failures: deque[int] = deque()
+        self._cache: set[str] = set()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
+        self._server.fixture = self
+        self._server.daemon_threads = True
+        self.api_base = f"http://127.0.0.1:{self._server.server_port}/v1"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def calls(self) -> list[dict[str, Any]]:
+        """Snapshots containing model, backend, status and fixture-only counts."""
+        with self._lock:
+            return [dict(c) for c in self._calls]
+
+    def fail_next(self, status: int = 503) -> None:
+        if not 400 <= status <= 599:
+            raise ValueError("fixture failure must be a 4xx/5xx response")
+        with self._lock:
+            self._failures.append(status)
+
+    def __enter__(self) -> "LocalProvider":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2)
+
+
+class SidecarProcess:
+    """Start the actual installed core CLI on a private ephemeral port."""
+
+    def __init__(self, fleet_path: str | Path, trace_path: str | Path):
+        self.fleet_path = Path(fleet_path).resolve()
+        self.trace_path = Path(trace_path).resolve()
+        self.token = SIDECAR_TOKEN
+        self._process: subprocess.Popen[bytes] | None = None
+
+    def __enter__(self) -> "SidecarProcess":
+        # Release the reserved ephemeral port only immediately before start.
+        # The health probe checks process liveness before accepting it.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserve:
+            reserve.bind(("127.0.0.1", 0))
+            port = reserve.getsockname()[1]
+        self.endpoint = f"http://127.0.0.1:{port}/decide"
+        env = {k: os.environ[k] for k in ("PATH", "PYTHONPATH", "SYSTEMROOT", "WINDIR")
+               if k in os.environ}
+        env.update({"PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"})
+        self._process = subprocess.Popen([
+            sys.executable, "-B", "-m", "llmrouter", "serve", "--host", "127.0.0.1",
+            "--port", str(port), "--token", self.token,
+            "--fleet-config", str(self.fleet_path),
+            "--trace", str(self.trace_path), "--trace-redact",
+        ], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+        opener = build_opener(ProxyHandler({}))
+        health_url = self.endpoint.removesuffix("/decide") + "/healthz"
+        deadline = time.monotonic() + 8
+        try:
+            while time.monotonic() < deadline:
+                if self._process.poll() is not None:
+                    raise RuntimeError(f"fixture sidecar exited ({self._process.returncode})")
+                try:
+                    with opener.open(Request(health_url, headers={
+                        "Authorization": "Bearer " + self.token,
+                    }), timeout=0.25) as response:
+                        body = json.loads(response.read(MAX_BODY))
+                        if (body.get("ok") is True
+                                and "allowed_pairs_v1" in body.get("capabilities", [])):
+                            return self
+                except (URLError, TimeoutError, ValueError):
+                    pass
+                time.sleep(0.05)
+            raise RuntimeError("fixture sidecar did not become ready")
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def decision_rows(self) -> list[dict[str, Any]]:
+        """CLI sidecar trace decisions; the synthetic prompt text is redacted."""
+        if not self.trace_path.exists():
+            return []
+        rows = []
+        for line in self.trace_path.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("event") == "decision":
+                rows.append(row)
+        return rows
+
+    def __exit__(self, *_: Any) -> None:
+        if self._process is not None:
+            if self._process.poll() is None:
+                self._process.terminate()
+                try:
+                    self._process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    self._process.wait(timeout=3)
+            self._process = None

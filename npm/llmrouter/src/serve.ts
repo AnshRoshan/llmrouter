@@ -30,6 +30,7 @@ import { decisionFields, TraceSink, usageFields } from "./trace.js";
 import { DEFAULT_MAX_BYTES as DEFAULT_TRACE_MAX_BYTES } from "./trace.js";
 import { DEFAULT_MAX_FILES as DEFAULT_TRACE_MAX_FILES } from "./trace.js";
 import { metricsText, renderLiveHtml } from "./traceview.js";
+import { LiveCostEstimate } from "./telemetry.js";
 import { DeploymentClass, RoutingRequest } from "./types.js";
 import { VERSION } from "./version.js";
 
@@ -141,6 +142,18 @@ function send(res: ServerResponse, status: number, obj: unknown,
   res.end(body);
 }
 
+// Scope observations to the engine instance, not its durable routing snapshot.
+// A restored session may be used for new reports but has no priced-row history.
+const usageCostEstimates = new WeakMap<PolicyEngine, LiveCostEstimate>();
+function usageCostEstimate(engine: PolicyEngine): LiveCostEstimate {
+  let estimate = usageCostEstimates.get(engine);
+  if (!estimate) {
+    estimate = new LiveCostEstimate();
+    usageCostEstimates.set(engine, estimate);
+  }
+  return estimate;
+}
+
 /** The live telemetry snapshot in the Python stats() wire shape — one source
  * of truth for /stats, /metrics and /ui (snake_case, mirrored keys). */
 function liveStats(engine: PolicyEngine): Record<string, unknown> {
@@ -153,9 +166,11 @@ function liveStats(engine: PolicyEngine): Record<string, unknown> {
       circuit_open: h.openUntil ? 1 : 0,
     };
   }
+  const estimate = usageCostEstimate(engine).snapshot();
   return {
     decisions: engine.decisionCount,
-    estimated_cost_usd: 0, // priced usage accrues on the execution side (Python)
+    estimated_cost_usd: Number((estimate.subtotal_usd ?? 0).toFixed(6)),
+    cost_estimate: estimate,
     misroutes: 0,
     sessions: engine.sessions.stats(),
     backends,
@@ -171,6 +186,7 @@ interface ObservedUsage {
   cacheWriteTokens: number;
   cacheMissTokens?: number;
   cacheWrite1hTokens?: number;
+  billableCountersKnown: boolean;
 }
 
 interface Prepared {
@@ -218,6 +234,8 @@ function parseUsage(raw: unknown): ObservedUsage | null {
     outputTokens: counter(raw.output_tokens ?? 0, "output_tokens"),
     cacheReadTokens: counter(raw.cache_read_tokens ?? 0, "cache_read_tokens"),
     cacheWriteTokens: counter(raw.cache_write_tokens ?? 0, "cache_write_tokens"),
+    billableCountersKnown: ["input_tokens", "output_tokens", "cache_read_tokens",
+      "cache_write_tokens"].some((name) => raw[name] != null),
   };
   if (raw.cache_miss_tokens != null) {
     usage.cacheMissTokens = counter(raw.cache_miss_tokens, "cache_miss_tokens");
@@ -319,31 +337,39 @@ function decideOne(
 ): Record<string, unknown> {
   const { request, usage, requestId } = row;
   // Feedback refers to the previous known pinned turn, not this decision.
-  // Learn precisely once before scoring. Never apply an observation to a
-  // new session or re-apply it after a model migration.
+  // Learn precisely once before scoring. Unknown sessions contribute only
+  // unpriced coverage, never cache learning or price attribution.
   if (usage) {
     const sess = engine.sessions.peek(request.stickyKey());
-    if (sess) {
+    const tracker = usageCostEstimate(engine);
+    const spec = sess ? engine.backends.spec(sess.pinnedBackend) : undefined;
+    const card = sess ? engine.prices.get(sess.pinnedModel) : undefined;
+    const allowedModels = new Set(request.constraints.allowedModels ?? []);
+    const modelAllowed = sess && (allowedModels.size === 0 || allowedModels.has(sess.pinnedModel));
+    if (sess && spec && card && spec.supports(sess.pinnedModel)
+        && request.allowsPair(sess.pinnedModel, sess.pinnedBackend) && modelAllowed) {
       sess.recordUsage(usage.cacheReadTokens, usage.cacheMissTokens ?? usage.cacheWriteTokens);
       engine.sessions.put(sess);
+      // Same disjoint token/card calculation whether or not tracing is enabled.
+      // Missing billing buckets cannot be inferred from optional miss metadata.
+      const writes1h = usage.cacheWrite1hTokens ?? 0;
+      const validRates = [card.inputPerMtok, card.outputPerMtok,
+        card.cache.readMult, card.cache.writeMult5m, card.cache.writeMult1h]
+        .every((rate) => Number.isFinite(rate) && rate >= 0);
+      const price = usage.billableCountersKnown && validRates
+        ? card.inputCost(usage.inputTokens)
+          + card.cacheReadCost(usage.cacheReadTokens)
+          + card.cacheWriteCost(usage.cacheWriteTokens - writes1h)
+          + card.cacheWriteCost(writes1h, "1h")
+          + card.outputCost(usage.outputTokens)
+        : null;
+      const measured = tracker.record(price);
       if (trace) {
-        const card = engine.prices.get(sess.pinnedModel);
-        const writes1h = usage.cacheWrite1hTokens ?? 0;
-        const measured = card
-          ? card.inputCost(usage.inputTokens)
-            + card.cacheReadCost(usage.cacheReadTokens)
-            + card.cacheWriteCost(usage.cacheWriteTokens - writes1h)
-            + card.cacheWriteCost(writes1h, "1h")
-            + card.outputCost(usage.outputTokens)
-          : null;
-        trace.write("usage", {
-          ...usageFields(request.stickyKey(), sess.pinnedModel, usage, measured),
-          ...(usage.cacheMissTokens !== undefined
-            ? { cache_miss_tokens: usage.cacheMissTokens } : {}),
-          ...(usage.cacheWrite1hTokens !== undefined
-            ? { cache_write_1h_tokens: usage.cacheWrite1hTokens } : {}),
-        });
+        trace.write("usage", usageFields(request.stickyKey(), sess.pinnedModel, usage, measured));
       }
+    } else {
+      // Unknown, stale or currently ineligible pair: coverage only.
+      tracker.record(null);
     }
   }
   const decision = engine.decide(request);

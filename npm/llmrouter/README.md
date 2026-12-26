@@ -92,8 +92,11 @@ an `X-Request-Id` header. Each batch item may carry its own ID. Prior-turn
 `observed_usage` belongs to that prior execution, not the current request ID.
 Only report usage for a known serialized session when the prior selected
 pair actually served the request; v1 feedback is not retry-idempotent.
-Live sidecar cost counters are not gateway billing or a complete usage
-subtotal; use priced trace rows and the gateway's billing records.
+Live `/stats.cost_estimate` is a process-local modeled subtotal with
+priced/unpriced report coverage and a nullable amount. The cost metric
+is intentionally absent when no usable price is known; use coverage
+metrics and authoritative gateway billing rather than the legacy numeric
+placeholder.
 
 The raw trace may contain prompt text, session/client identifiers and
 free-form reasons. `--trace-redact` hashes the text field only; it is not

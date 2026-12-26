@@ -62,6 +62,8 @@ jobs:
           python llmrouter/scripts/sidecar_http_parity.py
           python llmrouter/scripts/sidecar_outcomes_http.py
           python llmrouter/scripts/sidecar_transport.py
+      - name: cross-runtime live cost coverage
+        run: python llmrouter/scripts/sidecar_cost_coverage.py
       - name: eval suite drift gate
         run: |
           cd llmrouter

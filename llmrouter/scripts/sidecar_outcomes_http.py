@@ -56,8 +56,16 @@ def scenario(runtime: str, folder: Path):
         # Seed a legacy session, then verify v2 never repins/updates it.
         status, _, headers = call(base, "/decide", row("existing"))
         assert status == 200 and cap(headers)
+        # V2 outcome receipts must not alter already-existing legacy modeled
+        # pricing coverage; an attempt receipt is not an accepted v1 report.
+        status, _, headers = call(base, "/decide", row(
+            "existing", turn=2, usage={"input_tokens": 120, "output_tokens": 12},
+        ))
+        assert status == 200 and cap(headers)
         before = state.read_bytes()
         prior_stats = call(base, "/stats")[1]
+        assert prior_stats["cost_estimate"]["available"] is True
+        assert prior_stats["cost_estimate"]["usage_rows"] == 1
         for invalid in (
             row("existing", request_id="r-1"), plan(request_id="invalid id"),
             plan(observed_usage={"cache_read_tokens": 1}), {"requests": [plan()]},
@@ -120,6 +128,8 @@ def scenario(runtime: str, folder: Path):
         assert after_stats["fingerprints"] == prior_stats["fingerprints"]
         assert after_stats["volatile_clients"] == prior_stats["volatile_clients"]
         assert after_stats["decisions"] == prior_stats["decisions"]
+        assert after_stats["cost_estimate"] == prior_stats["cost_estimate"]
+        assert after_stats["estimated_cost_usd"] == prior_stats["estimated_cost_usd"]
 
     with launch(runtime, state, trace, extra=V2) as base:
         assert call(base, "/feedback/v2", succeeded)[:2] == (404, {"error": "decision_not_found"})
