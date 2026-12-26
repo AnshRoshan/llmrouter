@@ -4,6 +4,7 @@ Welcome! LLM Router is an independent cache-aware routing engine with optional g
 
 ## Find a task
 
+- [Own a major feature](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap+label%3A%22help+wanted%22): multi-PR workstreams with defined milestones; see the [feature roadmap](ROADMAP.md#own-a-major-feature).
 - [Good first issues](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22): small, bounded starter tasks.
 - [Help wanted](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22): community contributions.
 - [Roadmap](ROADMAP.md): product stages, priorities and design proposals.
