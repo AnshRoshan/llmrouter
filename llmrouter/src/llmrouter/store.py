@@ -55,7 +55,9 @@ def _dump_sessions(store: SessionStore, mono: float) -> dict[str, Any]:
             "pinned_at_age": age(s.pinned_at),
             "switched_at_age": age(s.switched_at),
             "expires_in": age(s.expires_at) if s.expires_at else 0.0,
-            "turns_seen": s.turns_seen, "prefix_tokens": s.prefix_tokens,
+            "turns_seen": s.turns_seen,
+            "turns_seen_semantics": s.turns_seen_semantics,
+            "prefix_tokens": s.prefix_tokens,
             "observed_cache_hit_rate": s.observed_cache_hit_rate,
             "ewma_hits": s.ewma_hits, "ewma_total": s.ewma_total,
             "stranded_count": s.stranded_count,
@@ -89,6 +91,8 @@ def _load_sessions(store: SessionStore, data: MappingOrNone, now: float) -> None
             stranded_count=int(d.get("stranded_count", 0)),
             invalidators_hash=d.get("invalidators_hash"),
             last_seen=now - float(d.get("last_seen_age") or 0.0),
+            turns_seen_semantics=("recorded" if d.get("turns_seen_semantics") == "recorded"
+                                  else "legacy_lookup_baseline"),
         )
         store._sessions[key] = sess
 

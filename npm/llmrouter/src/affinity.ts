@@ -37,7 +37,10 @@ export function rendezvousRank(key: string, nodes: readonly string[]): string[] 
 export class SessionPolicy {
   switchedAt: number | null = null;
   expiresAt = 0.0;
+  /** Recorded logical turns, or legacy lookup baseline + new records. */
   turnsSeen = 0;
+  /** Old snapshots counted lookups; preserve their number and provenance. */
+  turnsSeenSemantics: "recorded" | "legacy_lookup_baseline" = "recorded";
   prefixTokens = 0;
   /** Learned, not assumed: seeded by a prior, updated from usage counters. */
   observedCacheHitRate: number | null = null;
@@ -64,6 +67,11 @@ export class SessionPolicy {
 
   get alreadySwitched(): boolean {
     return this.switchedAt !== null;
+  }
+
+  /** Advance one explicitly recorded logical turn, never a lookup. */
+  recordTurn(): void {
+    this.turnsSeen += 1;
   }
 
   /** Fold the provider's usage counters into an EWMA hit rate. */
@@ -104,7 +112,13 @@ export class SessionStore {
     public maxSessions: number = 100_000,
   ) {}
 
+  /** Compatibility alias for touch; never count a turn on lookup. */
   get(sessionKey: string, now: number = nowMonotonic()): SessionPolicy | null {
+    return this.touch(sessionKey, now);
+  }
+
+  /** Check expiry and update LRU activity, but do not count or extend TTL. */
+  touch(sessionKey: string, now: number = nowMonotonic()): SessionPolicy | null {
     const sess = this.sessions.get(sessionKey);
     if (!sess) return null;
     if (sess.expiresAt && now > sess.expiresAt) {
@@ -112,7 +126,6 @@ export class SessionStore {
       return null;
     }
     sess.lastSeen = now;
-    sess.turnsSeen += 1;
     return sess;
   }
 
@@ -137,7 +150,7 @@ export class SessionStore {
     this.sessions.delete(sessionKey);
   }
 
-  /** Read without side effects (no turn counting, no TTL sweep). */
+  /** Read without side effects (no LRU touch, no expiry sweep). */
   peek(sessionKey: string): SessionPolicy | null {
     return this.sessions.get(sessionKey) ?? null;
   }

@@ -483,9 +483,10 @@ class Router:
         """Pick a (model, backend) pair without calling anything.
 
         Safe to call in a hot path: no network, no I/O. Use it to inspect routing
-        behaviour, or to drive your own HTTP client.
+        behaviour, or to drive your own HTTP client. A lookup touches session
+        activity but does not record a logical turn.
         """
-        session = self.sessions.get(req.sticky_key())
+        session = self.sessions.touch(req.sticky_key())
         decision = self.engine_decide(req, session, at_utc=at_utc)
         self._last_decision = decision
         self._last_user_text = req.first_user_text()
@@ -1075,12 +1076,14 @@ class Router:
         ))
 
     def note_decision(self, req: RoutingRequest, decision: Decision) -> None:
-        """Pin the session for a decision the CALLER executed.
+        """Pin the session and record a turn for the caller’s decision.
 
         The decide-side counterpart of `_learn`: without it, a pure-decision
         consumer (HTTP sidecar, LiteLLM plugin) never builds session state and
-        every turn scores cold. Usage counters arrive separately via
-        `note_usage` on the following turn.
+        every turn scores cold. In v1 this records a prediction, not proof
+        of execution, and each explicit call counts once (not idempotent).
+        Usage counters arrive separately via `note_usage` on the following
+        turn and do not advance the horizon.
         """
         self._learn(decision, Usage(), req, emit_usage_trace=False)
 
@@ -1097,7 +1100,7 @@ class Router:
         the session is created but no provider counters exist yet, so tracing
         a zero-token usage row would be noise, not signal.
         """
-        session = self.sessions.get(decision.session_key)
+        session = self.sessions.touch(decision.session_key)
         if session is None:
             session = SessionPolicy(
                 session_key=decision.session_key,
@@ -1125,6 +1128,7 @@ class Router:
                 session.ewma_hits = session.ewma_total = 0.0
                 session.observed_cache_hit_rate = None
         session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
+        session.record_turn()
         self.sessions.put(session)
 
         self._decisions += 1

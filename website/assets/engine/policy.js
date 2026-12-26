@@ -255,11 +255,11 @@ export class PolicyEngine {
         // ---- 3. affinity ------------------------------------------------------
         const affinityEnabled = prefixTokens >= this.config.minPrefixTokensForAffinity;
         let prior = affinityEnabled ? affinityPrior(workload, gapS) : 0.0;
-        const session = useSession ? this.sessions.get(stickyKey, now) : null;
+        const session = useSession ? this.sessions.touch(stickyKey, now) : null;
         const pinnedModel = session?.pinnedModel ?? null;
         const pinnedBackend = session?.pinnedBackend ?? null;
-        // Estimated inclusive request horizon; legacy lookup-count semantics
-        // are not exact completed-turn accounting.
+        // Inclusive horizon: recorded turns BEFORE this request. Old snapshots
+        // retain their explicitly marked, unchanged lookup-count baseline.
         const turnsRemaining = Math.max(1, turns - (session?.turnsSeen ?? 0));
         // ---- 3b. Rule F: cache-invalidating fields ----------------------------
         const invFp = req.invalidatorsFingerprint();
@@ -461,12 +461,13 @@ export class PolicyEngine {
     /**
      * Execution-layer hook: create or re-pin the session after a call completes,
      * mirroring the Python `Router._learn`. Without it, decision-only usage
-     * never builds session state and turn 2 never sees a warm cache. Pass the
-     * provider's usage counters when you have them — that is what turns the
-     * affinity bonus from a prior into a measurement.
+     * never builds session state and turn 2 never sees a warm cache. Every
+     * explicit call records one logical turn (not idempotent); v1 sidecar
+     * records are predictions, not proof of completed upstream execution.
+     * Pass the provider's usage counters when you have them.
      */
     recordDecision(req, d, usage, now = nowMonotonic()) {
-        let session = this.sessions.get(d.stickyKey, now);
+        let session = this.sessions.touch(d.stickyKey, now);
         if (!session) {
             session = new SessionPolicy(d.stickyKey, d.workload, d.workloadSource, d.workloadConfidence, d.modelId, d.backendId, now);
             session.invalidatorsHash = req.invalidatorsFingerprint();
@@ -485,6 +486,7 @@ export class PolicyEngine {
         if (usage) {
             session.recordUsage(usage.cacheReadTokens, usage.cacheWriteTokens);
         }
+        session.recordTurn();
         this.sessions.put(session, now);
         return session;
     }
