@@ -1,11 +1,14 @@
 """Gateway logs: accurate candidate attribution, bounded projection, no stale IDs."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import urllib.request
 from dataclasses import replace
 from types import SimpleNamespace
+
+import pytest
 
 from llmrouter.adapters import Usage
 from llmrouter.router import Router
@@ -222,3 +225,63 @@ def test_explicit_unbilled_cache_misses_keep_hit_rate_honest(tmp_path):
     assert summary["cache"]["miss_tokens"] == 100
     assert summary["cache"]["write_tokens"] == 25
     assert summary["cache"]["hit_rate"] == round(110 / 210, 4)
+
+
+def test_redacted_trace_handles_malformed_unicode_without_leaking(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    sink = TraceSink(str(path), redact=True)
+    sink.annotate(request_id="bad-unicode")
+    # A lone surrogate is accepted by some JSON parsers but is not a Unicode
+    # scalar. Ensure a direct recorder consumer cannot crash on redaction.
+    sink.write("decision", {"text": "bad\ud800"})
+    sink.write("usage", {"cost_usd": 0})
+    sink.close()
+    rows = _rows(path)
+    assert rows[0]["text"] == hashlib.sha256("bad\ufffd".encode()).hexdigest()[:16]
+    assert rows[0]["request_id"] == "bad-unicode"
+    assert "request_id" not in rows[1]
+    assert "bad" not in rows[0]["text"]
+
+
+@pytest.mark.parametrize(
+    "prices,subtotal,priced,expected_text",
+    [
+        ([], None, 0, "unknown"),
+        ([None, -1, True, "0.2", float("nan"), float("inf")], None, 0, "unknown"),
+        ([0.0], 0.0, 1, "$0.000000"),
+        ([0.0, None], 0.0, 1, "$0.000000"),
+        ([.125, 0.0, None], .125, 2, "$0.125000"),
+        ([.00000001], .00000001, 1, "<$0.000001"),
+    ],
+)
+def test_trace_cost_coverage_through_cli_and_html(tmp_path, capsys,
+                                                  prices, subtotal, priced, expected_text):
+    from llmrouter.cli import main
+    path = tmp_path / "cost.jsonl"
+    events = [{"event": "decision", "model_id": "m"}]
+    events.extend({"event": "usage", "cost_usd": cost,
+                   "ts": f"2026-01-01T00:{i:02}:00Z"} for i, cost in enumerate(prices))
+    path.write_text("\n".join(json.dumps(row) for row in events) + "\n")
+
+    assert main(["trace", "summarize", str(path), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["cost_usd"] == subtotal
+    assert report["cost_coverage"] == {
+        "usage_rows": len(prices), "priced_rows": priced,
+        "unpriced_rows": len(prices) - priced,
+    }
+    assert main(["trace", "summarize", str(path)]) == 0
+    text = capsys.readouterr().out
+    assert f"modeled cost subtotal: {expected_text}" in text
+    assert f"{priced}/{len(prices)} usage rows priced" in text
+
+    output = tmp_path / "report.html"
+    assert main(["trace", "report", str(path), "--html", str(output)]) == 0
+    html = output.read_text()
+    assert f"{priced}/{len(prices)} usage rows priced" in html
+    if priced == 0:
+        assert "no priced usage rows to plot" in html
+        assert "unknown" in html
+    else:
+        assert html.count("<rect x=") == priced
+        assert "priced usage subtotal over time" in html

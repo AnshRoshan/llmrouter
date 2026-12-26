@@ -84,6 +84,15 @@ The local trace summary uses explicit misses for the hit-rate denominator,
 falling back to cache writes for legacy rows that lacked a miss counter.
 A 1-hour write count is a subset of writes, not additional tokens.
 
+The local Python trace summary's `cost_usd` is the modeled subtotal of its
+priced usage rows, not total gateway spend. It is `null` (displayed as
+"unknown") if no rows have a valid price; a priced zero is distinct. The
+`cost_coverage` object counts `usage_rows`, `priced_rows`, and
+`unpriced_rows`; any unpriced row means the subtotal is incomplete. The text
+and HTML reports show that coverage, and the chart only plots priced rows.
+This change does not change the existing live sidecar `/stats` or
+`/metrics` API; use the gateway's authoritative billing data for real cost.
+
 The local JSONL trace and `llmrouter trace` inspector remain available for
 router debugging/training. That legacy trace can contain prompt text and
 free-form reasons; `--trace-redact` hashes its text field but is not a blanket

@@ -54,6 +54,19 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def _redacted_prompt(text: str) -> str:
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:
+        # JSON can contain lone UTF-16 surrogates. Direct TraceSink consumers
+        # must not propagate a hashing error into routing; normalize those to
+        # replacement characters, as Node's UTF-8 encoding does.
+        normalized = text.encode("utf-16-le", "surrogatepass").decode(
+            "utf-16-le", "replace")
+        raw = normalized.encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def _segment(path: str, i: int) -> str:
     """Segment filename: `trace.jsonl` -> `trace.1.jsonl.gz`. For paths
     without the .jsonl suffix: `app.log` -> `app.log.1.gz`."""
@@ -133,8 +146,7 @@ class TraceSink:
                 row.update(pending)
                 row.update(fields)
                 if self.redact and "text" in row:
-                    row["text"] = hashlib.sha256(
-                        str(row["text"]).encode("utf-8")).hexdigest()[:16]
+                    row["text"] = _redacted_prompt(str(row["text"]))
                 line = json.dumps(row, sort_keys=True, default=str)
                 if self._bytes >= self.max_bytes:
                     self._rotate_locked()
