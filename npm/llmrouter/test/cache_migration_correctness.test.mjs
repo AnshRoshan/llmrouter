@@ -108,3 +108,112 @@ test("forced fallback to model with no TTL tiers yields no TTL recommendation", 
   assert.equal(d.switched,true);
   assert.equal(d.ttlBySegment.size,0);
 });
+
+function weightedCards() {
+  const sem = new CacheSemantics(.1, 1.25, 2, 1024, ["5m", "1h"], true, true);
+  return [
+    new PriceCard("cur", 3, 1, sem, 300000, true, false, undefined, undefined, {chat: .01}),
+    new PriceCard("tgt", 1, 1, sem, 300000, true, false, undefined, undefined, {chat: .99}),
+  ];
+}
+
+test("mixed and 1h migration pricing agrees with independent direct cost sums", () => {
+  const [cur, tgt] = weightedCards();
+  for (const [long, cold, firstAllowed] of [[0,.0625,6], [25000,.08125,8], [50000,.1,10]]) {
+    for (let n=1; n<13; n++) {
+      const stay=n*.015, move=cold+(n-1)*.005;
+      const price={tgtWrite1hTokens:long};
+      const v=evaluateSwitch(cur,tgt,50000,n,false,null,false,price);
+      close(prefixCost(tgt,50000,n,"5m",null,long),move);
+      close(v.oneTimeCostUsd,cold-.015);
+      close(v.perTurnSavingUsd,.01);
+      assert.equal(v.shouldSwitch,n>=firstAllowed);
+      assert.equal(v.shouldSwitch,move<=stay+1e-12);
+      close(v.breakEvenTurns,breakEvenTurns(cur,tgt,50000,null,false,price));
+    }
+  }
+  close(prefixCost(tgt,50000,6),.0875);
+  close(prefixCost(tgt,50000,6,"5m",null,50000),.125);
+});
+
+test("pair factors, cold stay tier, cache minimum and invalid parameters", () => {
+  const [cur,tgt]=weightedCards();
+  const v=evaluateSwitch(cur,tgt,50000,100,false,null,false,{curCostFactor:.5,tgtCostFactor:2});
+  assert.equal(v.shouldSwitch,false);
+  assert.equal(v.breakEvenTurns,Infinity);
+  for(let n=1;n<10;n++) {
+    const keep=.15*(2+(n-1)*.1)*.5, move=.05*(1.25+(n-1)*.1)*1.25;
+    const verdict=evaluateSwitch(cur,tgt,50000,n,false,null,true,
+      {curWrite1hTokens:50000,curCostFactor:.5,tgtCostFactor:1.25});
+    assert.equal(verdict.shouldSwitch,move<=keep+1e-12);
+  }
+  assert.equal(evaluateSwitch(cur,tgt,50000,1,false,null,true,
+    {curCostFactor:.35,tgtWrite1hTokens:50000}).shouldSwitch,false);
+  assert.equal(evaluateSwitch(cur,tgt,50000,1,false,null,true,
+    {curCostFactor:.35,curWrite1hTokens:50000,tgtWrite1hTokens:50000}).shouldSwitch,true);
+  close(prefixCost(tgt,500,3,"5m",null,500,2),.003);
+  assert.equal(evaluateSwitch(cur,tgt,50000,100,true,null,false,{tgtCostFactor:0}).shouldSwitch,false);
+  for(const bad of [-1,50001]) {
+    assert.throws(()=>evaluateSwitch(cur,tgt,50000,6,false,null,false,{tgtWrite1hTokens:bad}));
+  }
+  for(const bad of [-1,NaN,Infinity]) {
+    assert.throws(()=>evaluateSwitch(cur,tgt,50000,6,false,null,false,{tgtCostFactor:bad}));
+  }
+});
+
+function weightedRequest(gap,turns,mixed=false,allowedPairs) {
+  const messages=[{role:"system",content:"s".repeat(mixed?100000:200000)}];
+  if(mixed) messages.push({role:"assistant",content:"a".repeat(100000)});
+  messages.push({role:"user",content:"hi"});
+  return RoutingRequest.fromPayload({messages,workload:"chat",session_id:"s",
+    expected_gap_s:gap,expected_turns:turns,
+    constraints:allowedPairs?{allowed_pairs:allowedPairs}:{}});
+}
+function weightedDecision(r,backends,failPin=false) {
+  const [cur,tgt]=weightedCards();
+  const e=new PolicyEngine(new PriceRegistry(new Map([[cur.modelId,cur],[tgt.modelId,tgt]])),
+    new BackendRegistry(backends));
+  if(failPin) e.backends.health("cur-backend").rateLimitedUntil=1000;
+  // Seed a synthetic pin with zero recorded turns, so the explicit
+  // inclusive horizon is exactly expected_turns.
+  pin(e,r,"cur","cur-backend",100);
+  return e.decide(r,101);
+}
+test("routing uses recommended target TTL in guard and ranking penalty", () => {
+  const backends=[new BackendSpec("cur-backend",{models:["cur"]}),
+    new BackendSpec("tgt-backend",{models:["tgt"]})];
+  for(const [gap,n,mixed,want,write] of [[30,6,false,"tgt",.0625],
+    [330,6,false,"cur",.1],[330,10,false,"tgt",.1],
+    [330,6,true,"cur",.08125],[330,8,true,"tgt",.08125]]) {
+    const d=weightedDecision(weightedRequest(gap,n,mixed),backends);
+    assert.equal(d.candidates[0].modelId,"tgt");
+    assert.equal(d.modelId,want);
+    assert.equal(d.stranded,want==="cur");
+    close(d.candidates[0].switchCostUsd,write);
+    assert.equal(d.ttlBySegment.get(SegmentKind.System),gap===30?"5m":"1h");
+    if(mixed) assert.equal(d.ttlBySegment.get(SegmentKind.History),"5m");
+  }
+});
+
+test("routing compares viable overflow factor and bypasses guard on forced failover", () => {
+  const r=weightedRequest(30,100);
+  let d=weightedDecision(r,[new BackendSpec("cur-backend",{models:["cur"],costFactor:.5}),
+    new BackendSpec("tgt-backend",{models:["tgt"],costFactor:2})]);
+  assert.equal(d.candidates[0].modelId,"tgt");
+  assert.equal(d.modelId,"cur");
+  close(d.candidates[0].switchCostUsd,.125);
+  const backends=[new BackendSpec("cur-backend",{models:["cur"],costFactor:2}),
+    new BackendSpec("cur-alt",{models:["cur"],costFactor:.1}),
+    new BackendSpec("tgt-backend",{models:["tgt"],costFactor:1})];
+  d=weightedDecision(r,backends,true);
+  assert.equal(d.candidates[0].modelId,"tgt");
+  assert.equal(d.modelId,"cur");
+  assert.equal(d.backendId,"cur-alt");
+  assert.equal(d.stranded,true);
+  d=weightedDecision(weightedRequest(330,1,false,[{model_id:"tgt",backend_id:"tgt-backend"}]),backends);
+  assert.equal(d.modelId,"tgt");
+  assert.equal(d.backendId,"tgt-backend");
+  assert.equal(d.switched,true);
+  assert.equal(d.stranded,false);
+  assert.equal(d.ttlBySegment.get(SegmentKind.System),"1h");
+});

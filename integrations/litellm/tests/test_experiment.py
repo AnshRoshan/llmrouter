@@ -118,6 +118,11 @@ class ReplayContract(unittest.TestCase):
         self.assertTrue(audit["native-affinity"]["native_affinity_callback_enabled"])
         self.assertFalse(audit["native-default"]["native_affinity_callback_enabled"])
         self.assertFalse(audit["sidecar"]["native_affinity_callback_enabled"])
+        self.assertEqual(audit["sidecar"]["sidecar_http"],
+                         [{"method": "GET", "status": 200}] +
+                         [{"method": "POST", "status": 200}] * 13)
+        self.assertEqual(audit["native-affinity"]["sidecar_http"], [])
+        self.assertEqual(audit["native-default"]["sidecar_http"], [])
         for policy in experiment.POLICIES:
             self.assertEqual(audit[policy]["provider_http_attempts"], 13)
             self.assertEqual(len(audit[policy]["failed_attempts"]), 1)

@@ -25,7 +25,7 @@ The output directory contains:
 - `manifest.json`: exact fixture fleet and fictional rates, selected seed,
   workload/fleet fingerprints, SDK/core versions and source revision (when Git
   is available), policy order and controls, evidence boundaries
-  and per-policy HTTP attempt audit.
+  and per-policy HTTP attempt audit, including method/status-only sidecar RPCs.
 - `observations.jsonl`: normalized request-level records for two **separate**
   matched comparisons, directly accepted by the existing scorecard.
 - `report.json`: that scorecard's output, with source-separated usage,

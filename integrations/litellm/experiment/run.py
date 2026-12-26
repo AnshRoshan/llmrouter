@@ -62,6 +62,10 @@ WORKER_DEADLINE_SECONDS = 240
 Record = dict[str, Any]
 
 
+class HarnessError(RuntimeError):
+    """Bounded diagnostics authored by the fixture, never SDK error bodies."""
+
+
 def workload(seed: int) -> list[Record]:
     """Fixed transcripts, not previous model outputs: matched prompts by design."""
     prefixes = {
@@ -104,9 +108,9 @@ def _route(backend: str, actual_model: str | None = None) -> Record:
         if backend == allowed:
             provider, model = deployment.split("/", 1)
             if actual_model is not None and actual_model != model:
-                raise RuntimeError("unexpected fixture provider model")
+                raise HarnessError("unexpected fixture provider model")
             return {"provider": provider, "model": model, "backend": allowed}
-    raise RuntimeError("unapproved fixture backend")
+    raise HarnessError("unapproved fixture backend")
 
 
 def _sdk_rates(fleet: Record, backend: str) -> Record:
@@ -124,7 +128,7 @@ def _sdk_rates(fleet: Record, backend: str) -> Record:
 
 def _usage(record: Record, response: Any) -> Record:
     if record["status"] != 200:
-        raise RuntimeError("fixture response was not successful")
+        raise HarnessError("fixture response was not successful")
     ordinary, read, write, output = (
         record[k] for k in ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
     )
@@ -133,7 +137,7 @@ def _usage(record: Record, response: Any) -> Record:
     if (observed_usage.prompt_tokens != total
             or observed_usage.completion_tokens != output
             or observed_usage.prompt_tokens_details.cached_tokens != read):
-        raise RuntimeError("SDK usage did not match actual fixture response")
+        raise HarnessError("SDK usage did not match actual fixture response")
     return {"source": "fixture", "input_tokens": ordinary,
             "cache_read_tokens": read, "cache_write_tokens": write,
             "total_input_tokens": total, "output_tokens": output}
@@ -163,17 +167,44 @@ def _env(home: Path) -> dict[str, str]:
 
 
 async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
-    from bridge import AuthorizationScope, LiteLLMBridge, Route, SidecarClient
+    import httpx
+    from bridge import AuthorizationScope, LiteLLMBridge, Route, RoutingUnavailable, SidecarClient
     from litellm import Router
     from litellm.router_utils.pre_call_checks.deployment_affinity_check import DeploymentAffinityCheck
 
     if version("litellm") != PIN:
-        raise RuntimeError("install the pinned LiteLLM integration version")
+        raise HarnessError("install the pinned LiteLLM integration version")
     if policy not in POLICIES:
         raise ValueError("unknown replay policy")
     rows = []
     outages = []
     by_session: dict[str, list[str]] = {}
+    sidecar_http: list[Record] = []
+
+    class SidecarHTTPAudit(httpx.AsyncBaseTransport):
+        # Real HTTP transport, same no-retry/no-proxy settings as the bridge.
+        # Each SidecarClient RPC opens and closes its own HTTP client. Record
+        # only method/status/cancellation type; never headers, URL or body.
+        def __init__(self):
+            self.inner = None
+
+        async def handle_async_request(self, request):
+            self.inner = httpx.AsyncHTTPTransport(retries=0, trust_env=False)
+            record = {"method": request.method, "status": None}
+            sidecar_http.append(record)
+            try:
+                response = await self.inner.handle_async_request(request)
+            except BaseException as exc:
+                record["exception"] = type(exc).__name__
+                raise
+            record["status"] = response.status_code
+            return response
+
+        async def aclose(self):
+            if self.inner is not None:
+                await self.inner.aclose()
+                self.inner = None
+
     with ExitStack() as stack:
         providers = {
             backend: stack.enter_context(LocalProvider(backend))
@@ -191,9 +222,14 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
         routes = [Route(*route) for route in ROUTES]
         available = frozenset(r.pair for r in routes)
         if policy == "sidecar":
-            sidecar = stack.enter_context(SidecarProcess(FLEET_PATH, directory / "trace.jsonl"))
-            client = await SidecarClient(sidecar.endpoint, sidecar.token,
-                                         deadline_s=2).with_exact_pairs()
+            try:
+                sidecar = stack.enter_context(SidecarProcess(FLEET_PATH, directory / "trace.jsonl"))
+            except RuntimeError as exc:
+                # The reusable fixture emits its own bounded process/readiness
+                # diagnostics. The subprocess SDK/provider error body is never copied.
+                raise HarnessError(f"sidecar fixture startup failed: {type(exc).__name__}") from None
+            client = await SidecarClient(sidecar.endpoint, sidecar.token, deadline_s=2,
+                                         transport=SidecarHTTPAudit()).with_exact_pairs()
             gateway = LiteLLMBridge(virtual_model=VIRTUAL_MODEL, routes=routes,
                                     model_list=deployments, sidecar=client,
                                     namespace_key=b"synthetic-fixture-only-key-32bytes")
@@ -207,13 +243,14 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
                         and cb.enable_session_id_affinity]
             native_affinity_enabled = bool(affinity)
             if native_affinity_enabled != (policy == "native-affinity"):
-                raise RuntimeError("pinned native session-affinity setting was not applied")
+                raise HarnessError("pinned native session-affinity setting was not applied")
             if affinity and not all(cb.ttl_seconds == AFFINITY_TTL_SECONDS
                                     and cb.session_affinity_repin_on_failover for cb in affinity):
-                raise RuntimeError("pinned native session-affinity settings differ")
+                raise HarnessError("pinned native session-affinity settings differ")
 
         for index, case in enumerate(cases):
             before = {name: len(p.calls) for name, p in providers.items()}
+            before_sidecar_http = len(sidecar_http)
             if case["expect_failure"]:
                 # Both endpoints fail their next request. This is the final case
                 # so the unchosen server's queued fault cannot contaminate a later turn.
@@ -221,6 +258,7 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
                     provider.fail_next()
             response = None
             failed = False
+            error_kind = None
             session = policy + "-" + case["session_id"]
             began = time.perf_counter()
             try:
@@ -234,18 +272,34 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
                         model=VIRTUAL_MODEL, messages=case["messages"], max_tokens=MAX_TOKENS,
                         metadata={"session_id": session, "user_api_key_user_id": "fixture-tenant"},
                     ), timeout=15)
-            except Exception:
+            except Exception as exc:
                 # A success-arm exception or an unexpected attempt is a harness
-                # failure, not a fabricated observation. Never print SDK bodies.
+                # failure, not a fabricated observation. Type only, never an SDK body.
                 failed = True
+                error_kind = type(exc).__name__
+                # This adapter exposes a fixed allowlist of sanitized errors.
+                # Preserve only known messages, never arbitrary SDK text.
+                if isinstance(exc, RoutingUnavailable) and str(exc) in {
+                    "invalid sidecar decision", "sidecar unavailable or response invalid",
+                    "sidecar unavailable", "decision lacks exact-pair capability proof",
+                    "sidecar response too large",
+                }:
+                    error_kind += ": " + str(exc)
             elapsed_ms = (time.perf_counter() - began) * 1000
             attempts = [call for name, p in providers.items() for call in p.calls[before[name]:]]
             if len(attempts) != 1 or failed != case["expect_failure"]:
-                raise RuntimeError(f"{policy} {case['case_id']}: unexpected logical/HTTP attempt count or status")
+                raise HarnessError(
+                    f"{policy} {case['case_id']}: expected failure={case['expect_failure']}, "
+                    f"observed failure={failed}, HTTP attempts={len(attempts)}, "
+                    f"statuses={[a['status'] for a in attempts]}, exception={error_kind}, "
+                    f"elapsed_ms={elapsed_ms:.0f}, "
+                    f"decision_rows={len(sidecar.decision_rows()) if policy == 'sidecar' else 'n/a'}, "
+                    f"sidecar_http={sidecar_http[before_sidecar_http:]}"
+                )
             attempt = attempts[0]
             observed_route = _route(attempt["backend"], attempt["model"])
             if attempt["status"] != (503 if failed else 200):
-                raise RuntimeError("unexpected fixture HTTP status")
+                raise HarnessError("unexpected fixture HTTP status")
             outcome: Record = {
                 "case_id": case["case_id"], "session_id": case["session_id"],
                 "request_id": f"{policy}-r{index + 1:02d}",
@@ -256,16 +310,16 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
             if policy == "sidecar":
                 decisions = sidecar.decision_rows()
                 if len(decisions) != index + 1:
-                    raise RuntimeError("expected exactly one sidecar recommendation per call")
+                    raise HarnessError("expected exactly one sidecar recommendation per call")
                 decision = decisions[-1]
                 if (decision["model_id"], decision["backend_id"]) not in available:
-                    raise RuntimeError("sidecar recommendation escaped eligible routes")
+                    raise HarnessError("sidecar recommendation escaped eligible routes")
                 outcome["selected_route"] = _route(decision["backend_id"])
                 if outcome["selected_route"] != observed_route:
-                    raise RuntimeError("sidecar recommendation disagreed with actual HTTP route")
+                    raise HarnessError("sidecar recommendation disagreed with actual HTTP route")
             if not failed:
                 if response._hidden_params.get("model_id") != "fixture-" + attempt["backend"]:
-                    raise RuntimeError("SDK served deployment differed from actual HTTP endpoint")
+                    raise HarnessError("SDK served deployment differed from actual HTTP endpoint")
                 outcome["served_route"] = observed_route
                 outcome["usage"] = _usage(attempt, response)
                 by_session.setdefault(case["session_id"], []).append(attempt["backend"])
@@ -276,7 +330,11 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
             rows.append(outcome)
 
         if policy == "native-affinity" and any(len(set(routes)) != 1 for routes in by_session.values()):
-            raise RuntimeError("native affinity failed to keep an eligible session on one deployment")
+            raise HarnessError("native affinity failed to keep an eligible session on one deployment")
+        if policy == "sidecar" and sidecar_http != (
+            [{"method": "GET", "status": 200}] + [{"method": "POST", "status": 200}] * len(cases)
+        ):
+            raise HarnessError("unexpected sidecar HTTP request/status audit")
 
     return {
         "policy": policy, "observations": rows,
@@ -285,6 +343,7 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
             "backend_routes_by_session": by_session,
             "failed_attempts": outages,
             "provider_http_attempts": sum(len(p.calls) for p in providers.values()),
+            "sidecar_http": sidecar_http,
         },
     }
 
@@ -301,14 +360,26 @@ def _run_worker(policy: str, seed: int, directory: Path) -> Record:
         subprocess.run(command, env=_env(directory), cwd=ROOT, timeout=WORKER_DEADLINE_SECONDS,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, check=True)
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
-        raise RuntimeError(f"{policy} loopback worker failed or timed out; run --worker locally for diagnostics") from None
+    except subprocess.TimeoutExpired:
+        raise HarnessError(f"{policy} loopback worker exceeded {WORKER_DEADLINE_SECONDS}s") from None
+    except subprocess.CalledProcessError:
+        # The worker's own failure envelope includes only controlled invariant
+        # diagnostics or an exception class name, not arbitrary provider/SDK text.
+        detail = "no sanitized diagnostic"
+        if result.is_file() and result.stat().st_size <= 4096:
+            try:
+                failure = json.loads(result.read_text(encoding="utf-8"))
+                if isinstance(failure.get("worker_error"), str):
+                    detail = failure["worker_error"]
+            except (AttributeError, OSError, ValueError):
+                pass
+        raise HarnessError(f"{policy} loopback worker failed: {detail}") from None
     return json.loads(result.read_text(encoding="utf-8"))
 
 
 def run(seed: int, out: Path) -> Record:
     if version("litellm") != PIN:
-        raise RuntimeError("install the pinned LiteLLM integration version")
+        raise HarnessError("install the pinned LiteLLM integration version")
     try:
         source_revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, check=True,
                                          capture_output=True, text=True).stdout.strip()
@@ -394,8 +465,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.worker:
             if os.environ.get("LITELLM_OFFLINE_MODE") != "True" or os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") != "True":
-                raise RuntimeError("use the parent command; workers require offline fixture mode")
-            result = asyncio.run(_worker(args.worker, workload(args.seed), args.out.parent))
+                raise HarnessError("use the parent command; workers require offline fixture mode")
+            try:
+                result = asyncio.run(_worker(args.worker, workload(args.seed), args.out.parent))
+            except Exception as exc:
+                # Only messages composed by this harness are safe to publish.
+                # Some SDK exceptions include headers, credentials or payloads.
+                detail = str(exc) if isinstance(exc, HarnessError) else type(exc).__name__
+                args.out.write_text(json.dumps({"worker_error": detail[:1000]}), encoding="utf-8")
+                return 2
             args.out.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
             return 0
         manifest = run(args.seed, args.out)

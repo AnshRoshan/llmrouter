@@ -5,6 +5,7 @@ TOKEN = "synthetic-router-smoke-token"
 VK_FULL = "sk-bf-local-smoke-all"
 VK_LIMITED = "sk-bf-local-smoke-a-only"
 MODEL = "smoke-model"
+PROVIDER_KEYS = {"mock-a": "synthetic-provider-a-key", "mock-b": "synthetic-provider-b-key"}
 
 def read_json(handler):
     return json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
@@ -26,17 +27,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         r = read_json(self)
         kind = self.server.kind
+        self.server.received_headers.append({k.lower(): v for k, v in self.headers.items()})
         if kind == "sidecar":
             self.server.calls.append(r)
             if self.headers.get("Authorization") != "Bearer " + TOKEN:
                 return self.send({"error": "unauthorized"}, 401)
             prompt = r["messages"][-1]["content"]
             chosen = "backend-b" if prompt == "denied" else "backend-a"
-            return self.send({"backend_id": chosen, "model_id": "class-" + chosen[-1], "error": None}, headers={"X-LLMRouter-Capabilities": "allowed_pairs_v1"})
+            decision = {"backend_id": chosen, "model_id": "class-" + chosen[-1], "error": None}
+            proof = {"X-LLMRouter-Capabilities": "allowed_pairs_v1"}
+            if prompt == "missing-proof": proof = {}
+            if prompt == "mismatched-pair": decision["backend_id"] = "backend-b"
+            return self.send(decision, code=503 if prompt == "bad-status-proof" else 200, headers=proof)
         if not self.path.endswith("/chat/completions"):
             return self.send({"error": "unexpected path"}, 404)
         self.server.calls.append(r)
-        assert r["model"] == MODEL, r["model"]
+        if self.headers.get("Authorization") != "Bearer " + PROVIDER_KEYS[kind] or r.get("model") != MODEL:
+            return self.send({"error": {"message": "wrong synthetic target or credential", "type": "authentication_error"}}, 401)
         prompt = r["messages"][-1]["content"]
         if kind == "mock-a" and prompt == "fallback":
             return self.send({"error": {"message": "synthetic upstream unavailable", "type": "server_error", "code": "server_error"}}, 503)
@@ -57,7 +64,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 @contextlib.contextmanager
 def mock(kind):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    srv.kind, srv.calls = kind, []
+    srv.kind, srv.calls, srv.received_headers = kind, [], []
     t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
     try: yield srv
     finally: srv.shutdown(); srv.server_close(); t.join()
@@ -68,7 +75,7 @@ def url(srv):
 def provider(srv):
     kind = srv.kind
     return {
-        "keys": [{"name":kind+"-test-key", "id":kind+"-key", "value":"not-a-real-api-key", "models":[MODEL], "weight":1.0}],
+        "keys": [{"name":kind+"-test-key", "id":kind+"-key", "value":PROVIDER_KEYS[kind], "models":[MODEL], "weight":1.0}],
         "network_config":{"base_url":url(srv),"default_request_timeout_in_seconds":5,"max_retries":0,"allow_private_network":True},
         "custom_provider_config":{"base_provider_type":"openai","allowed_requests":{"list_models":True,"chat_completion":True,"chat_completion_stream":True}},
     }
@@ -79,7 +86,9 @@ def vk(value, name, providers):
 
 def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False):
     body = json.dumps({"model":model,"messages":[{"role":"user","content":prompt}],"stream":stream}).encode()
-    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type":"application/json","x-bf-vk":key})
+    headers = {"Content-Type": "application/json"}
+    if key is not None: headers["x-bf-vk"] = key
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers=headers)
     try:
         with urllib.request.urlopen(r, timeout=12) as resp: return resp.status, resp.read().decode()
     except urllib.error.HTTPError as e: return e.code, e.read().decode()
@@ -110,7 +119,7 @@ def smoke(binary, plugin):
                     if child.poll() is not None: raise RuntimeError("Bifrost process exited")
                     try:
                         with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=1): break
-                    except urllib.error.HTTPError: break
+                    except urllib.error.HTTPError: time.sleep(.2)
                     except (OSError,TimeoutError): time.sleep(.2)
                 else: raise RuntimeError("Bifrost startup timed out")
                 # Route, explicit bypass, streaming, unauthorized pair, and native fallback.
@@ -118,7 +127,12 @@ def smoke(binary, plugin):
                 assert status==200 and "mock-a" in text,(status,text)
                 assert len(side.calls)==1 and len(a.calls)==1 and len(b.calls)==0
                 assert side.calls[0]["constraints"]["allowed_pairs"]==[{"model_id":"class-a","backend_id":"backend-a"},{"model_id":"class-b","backend_id":"backend-b"}]
-                print("alias -> mock-a, negotiated exact pairs: PASS")
+                assert side.received_headers[0].get("authorization") == "Bearer " + TOKEN
+                assert "x-bf-vk" not in side.received_headers[0]
+                assert not any(v in json.dumps(side.received_headers[0]) for v in PROVIDER_KEYS.values())
+                assert a.received_headers[-1].get("authorization") == "Bearer " + PROVIDER_KEYS["mock-a"]
+                assert TOKEN not in json.dumps(a.received_headers[-1])
+                print("alias -> mock-a, negotiated exact pairs and isolated credentials: PASS")
                 status,text=req(port,"explicit",model="mock-b/"+MODEL)
                 assert status==200 and "mock-b" in text,(status,text)
                 assert len(side.calls)==1 and len(b.calls)==1
@@ -129,7 +143,21 @@ def smoke(binary, plugin):
                 before=len(a.calls)+len(b.calls)
                 status,text=req(port,"denied",key=VK_LIMITED)
                 assert status>=400 and len(a.calls)+len(b.calls)==before,(status,text)
-                print("denied pair, zero upstream calls: PASS")
+                assert side.calls[-1]["constraints"]["allowed_pairs"]==[{"model_id":"class-a","backend_id":"backend-a"}]
+                print("denied pair, actual virtual-key eligibility, zero upstream calls: PASS")
+                for prompt in ("missing-proof", "mismatched-pair", "bad-status-proof"):
+                    before = len(a.calls) + len(b.calls)
+                    before_side = len(side.calls)
+                    status, text = req(port, prompt)
+                    assert status >= 400 and len(a.calls) + len(b.calls) == before, (prompt, status, text)
+                    assert len(side.calls) == before_side + 1, prompt
+                print("missing proof, mismatched pair, valid proof with HTTP 503: PASS (zero upstream calls)")
+                for key in (None, "sk-bf-invalid-synthetic"):
+                    before = len(a.calls) + len(b.calls)
+                    before_side = len(side.calls)
+                    status, text = req(port, "unauthenticated", key=key)
+                    assert status >= 400 and len(a.calls) + len(b.calls) == before and len(side.calls) == before_side, (status, text)
+                print("missing and unknown virtual keys: PASS (zero sidecar/upstream calls)")
                 before_a,before_b=len(a.calls),len(b.calls)
                 status,text=req(port,"fallback")
                 assert status==200 and "mock-b" in text,(status,text)

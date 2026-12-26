@@ -11,8 +11,8 @@
 - **Action wanted**: `pip install llmrouter` / `npm install llmrouter`, open
   the playground, read the source.
 - **Proof that exists**: paired test suites and covered cross-runtime parity
-  fixtures, tested formula examples (R*=4.75 subsequent turns, 6 total
-  Sonnet-to-Haiku requests at equal read multipliers; E*=0.652), local engine demo
+  fixtures, tested formula examples (R*=4.75 subsequent turns with 5m writes
+  and unit backend factors, 6 total Sonnet-to-Haiku requests at equal read multipliers; E*=0.652), local engine demo
   with simulated session affinity. These do not establish universal parity,
   measured provider quality, latency SLAs, or a live customer savings rate.
   A 30–40% savings figure at at most 2% quality loss is a research target,
