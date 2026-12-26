@@ -93,16 +93,17 @@ enforce gateway policy. See the [wire contract](docs/sidecar-wire-contract.md).
 
 The [gateway integration epic](https://github.com/AnshRoshan/llmrouter/issues/1)
 tracks tested adapters and interoperability work. Adapters are optional; the
-two in this repository are deliberately scoped prototypes, not general gateway
+three in this repository are deliberately scoped integrations, not general gateway
 replacements.
 
 | Gateway | Integration status |
 |---|---|
 | [Bifrost](integrations/bifrost/) | Experimental pinned Go plugin. Compiled and tested against both actual sidecar runtimes and mock hook execution; full-host plugin load and Bifrost-managed streaming/fallback remain unverified. |
-| [LiteLLM](integrations/litellm/) | Pinned asynchronous SDK routing integration, tested with authenticated loopback sidecar and mocked provider calls. Preserves eligible deployments; generic Proxy YAML and non-text routes are not claimed. |
-| [Envoy / Agent Router](https://www.envoyproxy.io/) and [agentgateway](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/traffic-management/extproc/) | Evaluate each gateway's external processing bridge separately. |
-| [Kong](https://developer.konghq.com/ai-gateway/architecture/) | Assess supported AI policy and plugin extension points. |
-| [Apache APISIX](https://apisix.incubator.apache.org/ai-gateway/) | Assess gateway plugin/external runner compatibility. |
+| [LiteLLM](integrations/litellm/) | Pinned asynchronous SDK routing integration; actual configured sidecar and loopback HTTP/SSE provider smoke tests passed, including zero calls to an unauthorized backend. Generic Proxy YAML and non-text routes are not claimed. |
+| [Agentgateway](integrations/agentgateway/) | Configuration-only native HTTP callout, tested with pinned real gateway binary, authenticated sidecar and loopback providers. Static isolated eligibility pool; not generic dynamic multi-tenant policy. |
+| [Envoy / Agent Router](https://www.envoyproxy.io/) | External-processing bridge evaluated; deferred pending verified pre-route/auth ordering. |
+| [Kong](https://developer.konghq.com/ai-gateway/architecture/) | Candidate policy/plugin extensions; deferred pending supported phase and entitlement verification. |
+| [Apache APISIX](https://apisix.incubator.apache.org/ai-gateway/) | Candidate custom plugin seam; deferred until authoritative pre-balancer routing can be verified. |
 
 Adapters should be opt-in and bounded by a timeout. They must revalidate
 the recommended exact deployment against the gateway's authenticated
@@ -128,17 +129,29 @@ success is not externally judged task/session success.
 
 The v1 `observed_usage` next-request feedback remains a legacy, sequential
 mechanism. The private authenticated, opt-in v2 prototype exposes
-`/decide/v2` and `/feedback/v2` for bounded, process-local attempt attribution
-and replay detection. It is stateless with respect to v1 sessions and does not
-yet apply cache/quality learning; it is not a replacement for v1 affinity.
+`/decide/v2`, `/feedback/v2` and `/feedback/v2/final` for bounded,
+process-local attempt attribution, authoritative final-served receipts and
+replay detection. Finalization must reference a known successful attempt;
+upstream success alone is not evidence of the response actually served.
+The v2 endpoints are stateless with respect to v1 sessions and do not yet
+apply affinity or quality learning. A guarded same-pair affinity primitive
+exists for future integration; it is not enabled by the HTTP API.
 See the [wire contract](docs/sidecar-wire-contract.md) and
 [outcome-ledger design](GATEWAY-OUTCOMES.md), including capacity sizing and
-restart limits. Gateway adapters continue to use the v1 decision endpoint.
+restart limits. Gateway adapters continue to use the v1 decision endpoint;
+automated authoritative final outcome export is future work, starting with
+pinned LiteLLM SDK non-stream responses. Never infer a request winner from a
+model recommendation, an HTTP status or the last successful provider attempt.
 
 The research corpus discusses why prompt-cache economics, learned quality and
 session affinity may improve routing. Competitor results are not measurements
 of this project, and no universal savings or superiority is guaranteed. The
 bundled price cards are estimates; validate list/off-peak prices and cache
-semantics against the provider and actual invoices.
+semantics against the provider and actual invoices. Routing quotes include
+estimated ordinary input as well as eligible cache-prefix charges. The
+migration payback model uses default-tier prefix rates and an estimated
+request horizon; it is not exact selected-TTL, pair-level or whole-task cost.
+The [gateway-native routing observability guide](docs/gateway-routing-observability.md)
+explains how to distinguish modeled priced coverage from actual bills.
 
 Apache-2.0.
