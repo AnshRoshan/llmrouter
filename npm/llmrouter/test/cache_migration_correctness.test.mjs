@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   BackendRegistry, BackendSpec, CacheSemantics, PolicyEngine, PriceCard, PriceRegistry,
   RoutingRequest, SessionPolicy, WorkloadClass, WorkloadSource, SegmentKind,
@@ -216,4 +217,45 @@ test("routing compares viable overflow factor and bypasses guard on forced failo
   assert.equal(d.switched,true);
   assert.equal(d.stranded,false);
   assert.equal(d.ttlBySegment.get(SegmentKind.System),"1h");
+});
+
+
+const economicsOracle = JSON.parse(readFileSync(new URL(
+  "../../../llmrouter/tests/fixtures/cache-economics.json", import.meta.url), "utf8"));
+function oracleCard(name) {
+  const spec = economicsOracle.cards[name];
+  return new PriceCard(name, spec.input_per_mtok, 1, new CacheSemantics(
+    spec.read_mult, spec.write_mult_5m, spec.write_mult_1h, spec.minimum,
+    ["5m", "1h"], true, true), 200000, true, false, undefined, undefined,
+    {}, 800, 1, 1, spec.off_peak_input_mult ?? 1, spec.peak_windows_utc ?? []);
+}
+for (const row of economicsOracle.cases) test("integer microdollar oracle: " + row.name, () => {
+  const cur = oracleCard(row.cur), tgt = oracleCard(row.tgt);
+  const stamp = row.at_utc === null ? null : new Date(row.at_utc);
+  const price = {curWrite1hTokens: row.cur_write_1h_tokens, tgtWrite1hTokens: row.tgt_write_1h_tokens,
+    curCostFactor: row.cur_factor, tgtCostFactor: row.tgt_factor};
+  const expected = row.expected;
+  const [cr, cw, tr, tw] = expected.rates_micro_usd;
+  const fraction = expected.following_reads;
+  const rStar = fraction === "infinity" ? Infinity : fraction[0] / fraction[1];
+  const assertReadCount = (actual) => rStar === Infinity ? assert.equal(actual, Infinity) : close(actual, rStar);
+  for (const [turns, shouldSwitch] of expected.horizons) {
+    for (const [model, read, write, longTokens, factor] of [
+      [cur, cr, cw, row.cur_write_1h_tokens, row.cur_factor],
+      [tgt, tr, tw, row.tgt_write_1h_tokens, row.tgt_factor],
+    ]) {
+      // Sum the hand-derived integer charges, not the runtime's rates.
+      const total = turns <= 0 ? 0 : write + (turns - 1) * read;
+      close(prefixCost(model, row.prefix_tokens, turns, "5m", stamp, longTokens, factor), total / 1e6);
+    }
+    const verdict = evaluateSwitch(cur, tgt, row.prefix_tokens, turns, false, stamp, row.current_cold, price);
+    assertReadCount(breakEvenTurns(cur, tgt, row.prefix_tokens, stamp, row.current_cold, price));
+    assertReadCount(verdict.breakEvenTurns);
+    assert.equal(verdict.turnsRemaining, turns);
+    assert.equal(verdict.shouldSwitch, shouldSwitch, `inclusive requests: ${turns}`);
+    const extra = cr > tr ? tw - (row.current_cold ? cw : cr) : 0;
+    const saving = cr > tr ? cr - tr : 0;
+    close(verdict.oneTimeCostUsd, extra / 1e6);
+    close(verdict.perTurnSavingUsd, saving / 1e6);
+  }
 });
