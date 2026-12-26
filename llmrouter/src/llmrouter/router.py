@@ -948,16 +948,11 @@ class Router:
 
         # Close the learning loop: fold this run's measured cost and attempt
         # count back into the pair profile, so the NEXT decision is informed by
-        # how this sidekick actually performed. Cost is derived from the
-        # provider's usage counters exactly as `_learn` does — no estimate.
+        # how this sidekick actually performed. Like _learn, estimate charges
+        # from observed provider counters at the configured price card rates.
         card = self.prices.get(completion.model)
         if self.lead_model is not None and card is not None:
-            measured = (
-                card.input_cost(completion.usage.input_tokens)
-                + card.cache_read_cost(completion.usage.cache_read_tokens)
-                + card.cache_write_cost(completion.usage.cache_write_tokens)
-                + card.output_cost(completion.usage.output_tokens)
-            )
+            measured = card.usage_cost(completion.usage)
             self.pairs.record_outcome(
                 self.lead_model, completion.model,
                 cost=measured, attempts=float(self._last_attempts),

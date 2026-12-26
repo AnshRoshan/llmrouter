@@ -204,3 +204,26 @@ def test_provider_without_cache_telemetry_does_not_learn_false_misses():
     asyncio.run(router.acomplete([Message("user", "hello")], session_id="s"))
     assert router.sessions.peek("sid:s").observed_cache_hit_rate is None
     assert router.stats()["estimated_cost_usd"] == pytest.approx(.01)
+
+
+def test_delegation_uses_same_write_tier_cost_as_execution():
+    from llmrouter import Brief, TaskPhase
+    from llmrouter.adapters import Completion
+
+    card = PriceCard("sidekick", 1.0, 2.0, ANTHROPIC_CACHE)
+    router = Router(
+        prices=PriceRegistry({"sidekick": card}),
+        backends=BackendRegistry([BackendSpec("anthropic", models=("sidekick",))]),
+        lead_model="lead", sidekick_model="sidekick",
+    )
+    usage = Usage(100, 50, 2_000, 3_000, cache_write_1h_tokens=2_000)
+
+    async def complete(*args, **kwargs):
+        return Completion("ok", usage, "sidekick", "anthropic", 0)
+
+    router.acomplete = complete
+    result = asyncio.run(router.adelegate(
+        Brief(task="apply patch", phase=TaskPhase.IMPLEMENT), lead_session_id="s"))
+    pair = router.pairs.get("lead", "sidekick")
+    assert pair.measured_cost_per_task == pytest.approx(.00565)
+    assert result.tokens_used == 5_150
