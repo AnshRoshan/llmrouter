@@ -21,7 +21,7 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { QualityModel } from "./learning.js";
-import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload } from "./outcomes.js";
+import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload, finalReceiptPayload } from "./outcomes.js";
 import { PriceRegistry } from "./pricing.js";
 import { loadFleet, rejectDuplicateKeys } from "./fleet_config.js";
 import { WorkloadResolver } from "./signals.js";
@@ -37,7 +37,7 @@ import { VERSION } from "./version.js";
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
 const MAX_V2_JSON_DEPTH = 128;
-const STRICT_V2_PATHS = new Set(["/decide/v2", "/feedback/v2"]);
+const STRICT_V2_PATHS = new Set(["/decide/v2", "/feedback/v2", "/feedback/v2/final"]);
 const CAPABILITIES = ["allowed_pairs_v1"];
 const CAPABILITY_HEADER = "X-LLMRouter-Capabilities";
 const OUTCOME_SCOPE = "authenticated-gateway";
@@ -501,6 +501,32 @@ function feedbackV2(
   }
 }
 
+function feedbackFinalV2(
+  ledger: OutcomeLedger, payload: Record<string, any>, res: ServerResponse,
+  trace: TraceSink | null, capabilities: readonly string[],
+): void {
+  try {
+    const receipt = ledger.finalize(OUTCOME_SCOPE, payload);
+    if (trace && receipt.should_forward) {
+      // The winner's normalized usage is already in its attempt record. This
+      // terminal request record refers to it without counting it again.
+      trace.write("outcome_final", {
+        ...receipt.final, planned: receipt.decision.planned, learning_applied: false,
+        ...(receipt.served_attempt ? {
+          actual: receipt.served_attempt.actual,
+          served_attempt_event_id: receipt.served_attempt.event_id,
+        } : {}),
+      });
+    }
+    return send(res, 200, {
+      ...finalReceiptPayload(receipt), learning_applied: false,
+    }, { [CAPABILITY_HEADER]: capabilities.join(",") });
+  } catch (err) {
+    if (err instanceof OutcomeLedgerError) return send(res, err.status, { error: err.code });
+    return send(res, 500, { error: "outcome_error" });
+  }
+}
+
 export function createDecideServer(options: {
   host?: string;
   port?: number;
@@ -531,7 +557,7 @@ export function createDecideServer(options: {
   if (outcomeLedger && !options.token) {
     throw new Error("outcomes v2 requires an authenticated gateway token");
   }
-  const capabilities = [...CAPABILITIES, ...(outcomeLedger ? ["outcomes_v2"] : [])];
+  const capabilities = [...CAPABILITIES, ...(outcomeLedger ? ["outcomes_v2", "outcomes_final_v2"] : [])];
   const qualityModel = options.qualityModelPath
     ? QualityModel.fromJson(JSON.parse(readFileSync(options.qualityModelPath, "utf8")))
     : null;
@@ -587,7 +613,7 @@ export function createDecideServer(options: {
       return void res.end(body);
     }
     if (req.method === "POST" && (path === "/decide" ||
-      (outcomeLedger !== null && (path === "/decide/v2" || path === "/feedback/v2")))) {
+      (outcomeLedger !== null && STRICT_V2_PATHS.has(path)))) {
       let payload: Record<string, any>;
       try {
         const strictV2 = STRICT_V2_PATHS.has(path);
@@ -615,6 +641,10 @@ export function createDecideServer(options: {
       if (outcomeLedger && path === "/feedback/v2") {
         return feedbackV2(outcomeLedger, payload, res, trace, capabilities);
       }
+      if (outcomeLedger && path === "/feedback/v2/final") {
+        return feedbackFinalV2(outcomeLedger, payload, res, trace, capabilities);
+      }
+      if (path !== "/decide") return send(res, 404, { error: "not found" });
       // Batch form: {"requests": [...]} -> {"decisions": [...]} — one
       // round-trip for gateways scoring a fan-out. Single-request form is
       // unchanged, so existing gateway clients keep working.
@@ -745,7 +775,7 @@ export function serveMain(argv: string[]): number {
         `(POST /decide, GET /stats, GET /metrics, GET /ui, GET /healthz)` +
         (get("token") ? "  [auth: bearer token required]" : "") +
         (get("trace") ? `  [trace: ${get("trace")}]` : "") +
-        (outcomeLedger ? "  [outcomes v2: /decide/v2, /feedback/v2; stateless]" : ""),
+        (outcomeLedger ? "  [outcomes v2: /decide/v2, /feedback/v2, /feedback/v2/final; stateless]" : ""),
     );
   });
   const stop = () => {
