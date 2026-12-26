@@ -268,6 +268,11 @@ def main() -> None:
         js = scenario("node", folder)
         assert py == js, (py, js)
         print("HTTP PARITY: Python and Node CLI sidecars agree on recorded turns, feedback, batch, validation, restart")
+        # The broader stateful authorization/cost matrix uses the same real
+        # CLI entrypoints and independently derived expected eligible sets.
+        from sidecar_route_matrix import run as route_matrix
+        route_matrix("python", folder)
+        route_matrix("node", folder)
 
 
 if __name__ == "__main__":
