@@ -114,11 +114,16 @@ def load_cases(path: str) -> list[tuple[int, Mapping[str, Any], tuple[Message, .
             raw = f.read()
 
     cases: list[tuple[int, Mapping[str, Any], tuple[Message, ...]]] = []
-    for lineno, line in enumerate(raw.splitlines(), start=1):
+    for lineno, line in enumerate(raw.split("\n"), start=1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
-        obj = json.loads(line)
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            raise ValueError(f"line {lineno}: invalid JSON") from None
+        if not isinstance(obj, dict):
+            raise ValueError(f"line {lineno}: expected a JSON object")
         if "messages" in obj:
             # Content passes through UNCOERCED: a string stays a string and a
             # content-block array (image, tool_result) stays an array, so

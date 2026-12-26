@@ -1,6 +1,7 @@
 """The CLI: explain, calibrate, and the eval CI gate."""
 from __future__ import annotations
 
+import io
 import json
 
 import pytest
@@ -12,6 +13,26 @@ CASES = (
     '{"text": "hello there", "workload": "chat", "session_id": "s1"}\n'
     '{"text": "write a quicksort in python", "workload": "code"}\n'
 )
+
+@pytest.mark.parametrize("source", ["file", "stdin"])
+@pytest.mark.parametrize(("row", "error"), [
+    ('{"text": "fixture-marker"', "invalid JSON"),
+    ("null", "expected a JSON object"),
+    ("[]", "expected a JSON object"),
+])
+def test_eval_jsonl_reports_physical_line(source, row, error, tmp_path, monkeypatch, capsys):
+    data = CASES.splitlines()[0] + "\n# a comment\n\n" + row + "\n"
+    path = tmp_path / "cases.jsonl"
+    if source == "stdin":
+        monkeypatch.setattr("sys.stdin", io.StringIO(data))
+    else:
+        path.write_text(data, encoding="utf-8")
+
+    rc = main(["eval", "--data", "-" if source == "stdin" else str(path)])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert captured.err == f"error: line 4: {error}\n"
 
 
 @pytest.fixture()
