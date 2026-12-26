@@ -56,6 +56,7 @@ class SDKSmoke(unittest.IsolatedAsyncioTestCase):
             bridge = self.bridge(candidate)
             result = await self.call(bridge, [candidate.pair])
             self.assertEqual(result.choices[0].message.content, candidate.backend_id)
+            self.assertEqual(result._hidden_params.get("model_id"), f"fake-{candidate.backend_id}")
             self.assertEqual(self.observed[0]["constraints"]["allowed_models"],
                              [candidate.model_id])
 

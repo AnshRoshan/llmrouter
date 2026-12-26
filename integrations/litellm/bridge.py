@@ -14,7 +14,7 @@ import math
 import uuid
 from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.metadata import version
 from types import MappingProxyType
 from typing import Any
@@ -109,6 +109,7 @@ class SidecarClient:
     deadline_s: float = 0.75
     # Injected only by trusted host code (e.g. httpx.MockTransport in tests).
     transport: httpx.AsyncBaseTransport | None = field(default=None, repr=False)
+    _exact_pairs_verified: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         try:
@@ -147,13 +148,47 @@ class SidecarClient:
             raise RoutingDenied("invalid routing payload") from None
         if len(body) > MAX_REQUEST_BYTES:
             raise RoutingDenied("routing payload exceeds size limit")
+        result = await self._request_json("POST", self.endpoint, body)
+        if (result.get("error") is not None or
+            not _identifier(result.get("model_id")) or
+            not _identifier(result.get("backend_id"))):
+            raise RoutingUnavailable("invalid sidecar decision")
+        return result["model_id"], result["backend_id"]
+
+    async def with_exact_pairs(self) -> "SidecarClient":
+        """Explicitly negotiate exact eligible pairs before enabling them.
+
+        The trusted endpoint must advertise the versioned capability. This
+        check is an optimization contract, not a source of authorization; every
+        returned pair is still checked locally even if the sidecar is later
+        downgraded. Re-negotiate on deployment changes.
+        """
+        health_url = self.endpoint.removesuffix("/decide") + "/healthz"
+        result = await self._request_json("GET", health_url)
+        capabilities = result.get("capabilities")
+        if (result.get("ok") is not True or result.get("error") is not None
+                or not isinstance(capabilities, list)
+                or not all(isinstance(c, str) for c in capabilities)
+                or "allowed_pairs_v1" not in capabilities):
+            raise RoutingUnavailable("sidecar does not advertise exact-pair constraints")
+        verified = replace(self)
+        object.__setattr__(verified, "_exact_pairs_verified", True)
+        return verified
+
+    async def _request_json(
+        self, method: str, url: str, body: bytes | None = None
+    ) -> dict[str, Any]:
         try:
-            return await asyncio.wait_for(self._post(body), timeout=self.deadline_s)
+            return await asyncio.wait_for(
+                self._read_json(method, url, body), timeout=self.deadline_s,
+            )
         except (httpx.HTTPError, asyncio.TimeoutError, TimeoutError, ValueError, RecursionError):
             # A third-party error/body might contain a prompt or credentials.
-            raise RoutingUnavailable("sidecar decision unavailable") from None
+            raise RoutingUnavailable("sidecar unavailable or response invalid") from None
 
-    async def _post(self, body: bytes) -> Pair:
+    async def _read_json(
+        self, method: str, url: str, body: bytes | None,
+    ) -> dict[str, Any]:
         headers = {"Content-Type": "application/json", "Accept-Encoding": "identity"}
         if self.token is not None:
             headers["Authorization"] = "Bearer " + self.token
@@ -161,17 +196,18 @@ class SidecarClient:
             timeout=self.deadline_s, follow_redirects=False, trust_env=False,
             transport=self.transport,
         ) as client:
-            async with client.stream("POST", self.endpoint, content=body,
+            async with client.stream(method, url, content=body,
                                      headers=headers) as response:
                 if (response.status_code != 200 or
                     response.headers.get("Content-Encoding", "identity").lower()
                     != "identity"):
-                    raise RoutingUnavailable("sidecar decision unavailable")
+                    raise RoutingUnavailable("sidecar unavailable")
                 raw = bytearray()
                 async for chunk in response.aiter_raw(chunk_size=16384):
                     if len(raw) + len(chunk) > MAX_DECISION_BYTES:
-                        raise RoutingUnavailable("sidecar decision too large")
+                        raise RoutingUnavailable("sidecar response too large")
                     raw.extend(chunk)
+
         def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             output: dict[str, Any] = {}
             for key, value in pairs:
@@ -181,11 +217,9 @@ class SidecarClient:
             return output
 
         result = json.loads(raw, object_pairs_hook=unique_object)
-        if (not isinstance(result, dict) or result.get("error") is not None or
-            not _identifier(result.get("model_id")) or
-            not _identifier(result.get("backend_id"))):
-            raise RoutingUnavailable("invalid sidecar decision")
-        return result["model_id"], result["backend_id"]
+        if not isinstance(result, dict):
+            raise RoutingUnavailable("invalid sidecar response")
+        return result
 
 
 def _messages(messages: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
@@ -261,12 +295,18 @@ class _DecidePlugin:
             # An empty allowed_models field means unrestricted in v1; never
             # send it or allow the gateway to widen the pool.
             raise RoutingDenied("no authorized routing candidates")
-        # v1 accepts allowed_models, not allowed pairs. Always validate the
-        # exact model/backend pair after the decision; never widen on mismatch.
+        # Legacy v1 accepts allowed_models only. Exact-pair constraints are an
+        # opt-in optimization after capability negotiation, not an auth boundary.
+        # Always validate the selected pair below; never widen on mismatch.
         constraints: dict[str, Any] = {
             "allowed_models": sorted({pair[0] for pair in eligible}),
             "residency_tags": sorted(call.scope.residency_tags),
         }
+        if self._sidecar._exact_pairs_verified:
+            constraints["allowed_pairs"] = [
+                {"model_id": model_id, "backend_id": backend_id}
+                for model_id, backend_id in sorted(eligible)
+            ]
         for name in ("max_cost_usd", "budget_remaining_usd", "max_latency_ms"):
             value = getattr(call.scope, name)
             if value is not None:
@@ -330,10 +370,9 @@ class LiteLLMBridge:
             if not isinstance(info, Mapping):
                 raise ValueError("invalid deployment model_info")
             deployment_id = info.get("id")
-            if deployment_id is not None:
-                if not _identifier(deployment_id) or deployment_id in deployment_ids:
-                    raise ValueError("duplicate or invalid explicit deployment ID")
-                deployment_ids.add(deployment_id)
+            if not _identifier(deployment_id) or deployment_id in deployment_ids:
+                raise ValueError("each deployment requires a unique explicit model_info.id")
+            deployment_ids.add(deployment_id)
             configured.append(params["model"])
         if (len(configured) != len(set(configured))
                 or set(configured) != {r.deployment_model for r in routes}):

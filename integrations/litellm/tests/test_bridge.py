@@ -24,7 +24,8 @@ MESSAGES = [{"role": "user", "content": "synthetic input"}]
 KEY = b"test-only-namespace-key-not-secret" * 2
 VIRTUAL_MODELS = [
     {"model_name": MODEL, "litellm_params": {"model": r.deployment_model,
-                                            "api_key": "fake-provider-key"}}
+                                            "api_key": "fake-provider-key"},
+     "model_info": {"id": "fake-" + r.backend_id}}
     for r in (A, B)
 ]
 
@@ -133,6 +134,44 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
             await self.call(bridge)
         self.assertFalse(bridge._router.invocations)
 
+    async def test_opt_in_exact_pair_capability(self):
+        requests = []
+        C = Route(A.model_id, "azure", "azure/gpt-mini")
+        chosen = [C.pair]
+        async def decide(request):
+            requests.append((request.method, request.url.path))
+            self.assertEqual(request.headers.get("authorization"), "Bearer test-token")
+            if request.url.path == "/healthz":
+                return response({"ok": True, "capabilities": ["allowed_pairs_v1"]})
+            data = json.loads(request.content)
+            self.assertEqual(data["constraints"]["allowed_models"], [A.model_id])
+            self.assertEqual(data["constraints"]["allowed_pairs"], [
+                {"model_id": C.model_id, "backend_id": C.backend_id},
+            ])
+            return response({"model_id": chosen[0][0], "backend_id": chosen[0][1]})
+        original = SidecarClient("http://127.0.0.1:8787/decide", "test-token",
+                                 transport=httpx.MockTransport(decide))
+        verified = await original.with_exact_pairs()
+        self.assertFalse(original._exact_pairs_verified)
+        bridge = self.bridge(
+            routes=[A, C], sidecar=verified,
+            model_list=[VIRTUAL_MODELS[0], {
+                "model_name": MODEL, "litellm_params": {
+                    "model": C.deployment_model, "api_key": "fake-key",
+                }, "model_info": {"id": "fake-azure"},
+            }],
+        )
+        scope = AuthorizationScope("tenant", frozenset([C.pair]))
+        self.assertEqual(await self.call(bridge, scope), C.deployment_model)
+        # Downgraded/misbehaving endpoint must not bypass local pair check.
+        chosen[0] = A.pair
+        with self.assertRaises(RoutingDenied):
+            await self.call(bridge, scope)
+        self.assertEqual(requests, [
+            ("GET", "/healthz"), ("POST", "/decide"), ("POST", "/decide"),
+        ])
+        self.assertEqual(bridge._router.invocations, [C.deployment_model])
+
     async def test_empty_gateway_intersection_does_not_call_sidecar(self):
         bridge = self.bridge()
         bridge._router.pool = [B.deployment_model]
@@ -159,6 +198,15 @@ class BridgeTest(unittest.IsolatedAsyncioTestCase):
             self.bridge(routes=[A, Route(A.model_id, "other", A.deployment_model)])
         with self.assertRaises(ValueError):
             self.bridge(namespace_key=b"tiny")
+        with self.assertRaises(ValueError):
+            self.bridge(model_list=[
+                {**VIRTUAL_MODELS[0], "model_info": {}}, VIRTUAL_MODELS[1],
+            ])
+        with self.assertRaises(ValueError):
+            self.bridge(model_list=[
+                VIRTUAL_MODELS[0],
+                {**VIRTUAL_MODELS[1], "model_info": VIRTUAL_MODELS[0]["model_info"]},
+            ])
         with self.assertRaises(ValueError):
             self.bridge(model_list=[{
                 "model_name": MODEL, "litellm_params": {
@@ -254,6 +302,21 @@ class SidecarTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RoutingUnavailable):
                 await client.decide({"hello": "world"})
             self.assertEqual(calls, ["http://127.0.0.1:8787/decide"])
+
+    async def test_unadvertised_capability_is_not_enabled(self):
+        for payload in (
+            {"ok": True},
+            {"ok": True, "capabilities": "allowed_pairs_v1"},
+            {"ok": False, "capabilities": ["allowed_pairs_v1"]},
+        ):
+            async def health(request):
+                self.assertEqual(request.url.path, "/healthz")
+                return response(payload)
+            original = SidecarClient("http://127.0.0.1/decide",
+                                     transport=httpx.MockTransport(health))
+            with self.assertRaises(RoutingUnavailable):
+                await original.with_exact_pairs()
+            self.assertFalse(original._exact_pairs_verified)
 
     def test_secure_endpoint_defaults(self):
         for url in ("http://example.invalid/decide", "http://localhost/decide",

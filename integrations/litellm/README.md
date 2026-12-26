@@ -41,7 +41,13 @@ for sidecar operation.
 Use an operator-owned, one-to-one mapping from llmrouter's (model, backend)
 pair to LiteLLM's provider model string. Each deployment belongs to just the
 virtual model group; repeated provider/model strings, which could hide multiple
-deployments with different endpoints or credentials, are rejected. No wildcard,
+deployments with different endpoints or credentials, are rejected. Supply each
+deployment's unique, stable, explicit `model_info.id`. It must not be derived
+from rotating credentials or a mutable endpoint, so native deployment identity
+and associated health/accounting keys can remain stable through credential
+rotation. This plugin narrows provider/model strings (the documented LiteLLM
+hook), not arbitrary deployment IDs: keep exactly one configured deployment
+per such string and rebuild the bridge when changing the fleet. No wildcard,
 auto-router, or arbitrary request-supplied destination is allowed.
 
 The bundled sidecar uses representative model classes, not live provider model
@@ -66,11 +72,11 @@ model_list = [
     {"model_name": virtual, "litellm_params": {
         "model": routes[0].deployment_model,
         "api_key": os.environ["OPENAI_API_KEY"],
-    }},
+    }, "model_info": {"id": "llmrouter-mini-openai"}},
     {"model_name": virtual, "litellm_params": {
         "model": routes[1].deployment_model,
         "api_key": os.environ["ANTHROPIC_API_KEY"],
-    }},
+    }, "model_info": {"id": "llmrouter-sonnet-anthropic"}},
 ]
 
 bridge = LiteLLMBridge(
@@ -134,7 +140,8 @@ by this initial integration; do not silently reroute such requests.
 3. The plugin intersects the actual LiteLLM candidate list with the authorized
    pair mapping, and sends a nonempty model allowlist to `/decide`. v1 cannot
    express backend allowlists, so a model returned with an ineligible backend
-   is rejected. Neither route candidates nor fallback models are ever widened.
+   is rejected. An opt-in exact-pair extension is described below. Neither
+   route candidates nor fallback models are ever widened.
 4. The operator-owned sidecar endpoint receives a bounded payload (chat text,
    opaque correlation/session/client keys, routing constraints). No provider
    API keys, caller authorization headers, raw user/session identifiers, or
@@ -157,6 +164,29 @@ either service, their storage and metrics. LiteLLM's own callbacks, provider
 response/errors, and any gateway logs remain the host's responsibility.
 The bridge does not reserve cost, authenticate users, or replace rate limits.
 
+## Opt-in exact-pair eligibility extension
+
+The legacy default works with existing v1 sidecars. If the deployed sidecar
+implements the additive `allowed_pairs_v1` capability, enable it explicitly
+during asynchronous application setup:
+
+```python
+verified_sidecar = await SidecarClient(
+    "http://127.0.0.1:8787/decide", token=os.environ["LLMROUTER_SIDECAR_TOKEN"],
+).with_exact_pairs()
+# Pass verified_sidecar as the bridge's sidecar parameter.
+```
+
+This makes a bounded, authenticated GET to the same origin's `/healthz`. If the
+sidecar does not advertise the capability, negotiation fails and the original
+client is unchanged. The negotiated client sends non-empty
+`constraints.allowed_pairs` alongside the legacy model list on each decision.
+Re-negotiate whenever the sidecar deployment changes; this avoids claiming
+that older versions implement an unknown field. Exact-pair capability is
+only a routing optimization: the adapter always independently validates the
+selected pair, including after a downgrade, so no authorization depends on
+the sidecar's claims.
+
 ## Integration boundaries and follow-ups
 
 * The general SDK `Router(plugins=[...])` hook is supported. LiteLLM Proxy YAML
@@ -175,7 +205,7 @@ The bridge does not reserve cost, authenticate users, or replace rate limits.
   contract. Streaming/failed/cancelled attempts need separate accounting.
 * Because v1 only accepts model allowlists and cannot distinguish deployment
   identity beyond pair IDs, an unavailable/mismatched backend can cause a
-  safe false negative (denied route). A future protocol may express the
-  authoritative eligible pair set directly.
+  safe false negative (denied route) when the exact-pair extension is not
+  enabled or is unavailable.
 * Operations using richer request features need corresponding routing metadata,
   authorized eligibility, and actual SDK verification before enabling them.
