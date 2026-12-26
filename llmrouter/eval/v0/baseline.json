@@ -4,8 +4,8 @@
   "cases": 37,
   "decision_p50_ms": 0.113,
   "decision_p95_ms": 0.135,
-  "est_cost_frontier_baseline_usd": 0.345924,
-  "est_cost_usd": 0.328873,
+  "est_cost_frontier_baseline_usd": 0.34978,
+  "est_cost_usd": 0.332657,
   "misroutes": [],
   "per_workload": {
     "agent": {
@@ -74,7 +74,7 @@
     "gpt-frontier-class": 32,
     "gpt-mini-class": 5
   },
-  "savings_vs_frontier_pct": 4.93,
+  "savings_vs_frontier_pct": 4.9,
   "schema": "llmrouter-eval-v1",
   "stickiness": {
     "asserted_turns": 6,

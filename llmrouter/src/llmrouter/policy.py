@@ -19,7 +19,7 @@ import json
 import time
 from datetime import datetime
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from . import economics
 from .affinity import SessionPolicy, affinity_prior, pick_backend, rendezvous_pick
@@ -33,6 +33,7 @@ if False:  # pragma: no cover
 from .types import (
     Candidate,
     Decision,
+    Message,
     RoutingRequest,
     SegmentKind,
     WorkloadClass,
@@ -43,13 +44,40 @@ DEFAULT_EST_PREFIX_TOKENS = 4000
 
 
 def _tool_chars(tool: Mapping[str, Any]) -> int:
-    """Tool-schema length, serialized exactly as the fingerprint does.
+    """Count compact JSON text; non-ASCII text counts code points."""
+    return len(json.dumps(tool, separators=(",", ":"), ensure_ascii=False))
 
-    Must match the JS engine's `JSON.stringify(tool)` byte-for-byte so both
-    runtimes estimate the same token counts and make the same decisions —
-    the cross-runtime parity suite asserts this.
+
+def _estimate_text(message: Message) -> str:
+    """Text used by the char/token heuristic, not modality token accounting.
+
+    Include text and tool-result content; skip image and other non-text
+    blocks rather than pricing their string representation as model input.
+    Structured tool output is estimated from compact JSON. The gateway's
+    actual usage remains authoritative for modality-specific token costs.
     """
-    return len(json.dumps(tool, separators=(",", ":")))
+    content = message.content
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, Mapping):
+            kind = block.get("type")
+            if kind == "text":
+                value = block.get("text")
+            elif kind == "tool_result":
+                value = block.get("content")
+            else:
+                continue
+        else:
+            value = block
+        if value is None:
+            parts.append("")
+        elif isinstance(value, str):
+            parts.append(value)
+        else:
+            parts.append(json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str))
+    return "\n".join(parts)
 
 
 @dataclass(frozen=True)
@@ -142,13 +170,23 @@ class PolicyEngine:
     # feature estimation
     # ------------------------------------------------------------------ #
     def estimate_prefix_tokens(self, req: RoutingRequest) -> int:
-        """Estimate the cacheable prefix: system + tools + prior history."""
-        chars = 0
-        for m in req.messages:
-            if m.role == "system":
-                chars += len(m.text)
-            elif m.role != "user" or not req.is_first_turn:
-                chars += len(m.text)
+        """Estimate reusable system, tools and history, not the new input.
+
+        Exclude the latest non-system message and any consecutive user/tool
+        inputs preceding it (e.g. a batch of tool results). They are part of
+        the full prompt but have not yet been sent as this turn's input.
+        """
+        boundary = len(req.messages)
+        input_roles = ("user", "tool", "function")
+        for i in range(len(req.messages) - 1, -1, -1):
+            if req.messages[i].role != "system":
+                boundary = i
+                if req.messages[i].role in input_roles:
+                    while boundary and req.messages[boundary - 1].role in input_roles:
+                        boundary -= 1
+                break
+        chars = sum(len(_estimate_text(m)) for i, m in enumerate(req.messages)
+                    if m.role == "system" or i < boundary)
         for t in req.tools:
             chars += _tool_chars(t)
         for r in req.retrieved:
@@ -163,7 +201,7 @@ class PolicyEngine:
         yet), but the provider's context window does not — the pre-call window
         check must count everything.
         """
-        chars = sum(len(m.text) for m in req.messages)
+        chars = sum(len(_estimate_text(m)) for m in req.messages)
         chars += sum(_tool_chars(t) for t in req.tools)
         chars += sum(len(r) for r in req.retrieved)
         est = int(chars * self.config.est_tokens_per_char)
@@ -173,16 +211,21 @@ class PolicyEngine:
 
     def estimate_turn_cost(self, card: PriceCard, prefix_tokens: int,
                            hit_rate: float, output_tokens: int = 500,
-                           at_utc: datetime | None = None) -> float:
-        """Expected $ for one turn, modelling the cache honestly.
+                           at_utc: datetime | None = None, *,
+                           total_tokens: int | None = None) -> float:
+        """Expected (not billed) cost of the full prompt and output.
 
-        Scaled by `card.task_cost_multiplier`: sticker price per token is only
-        part of the real cost. A model that needs fewer tokens per task and
-        generates less rework is cheaper per TASK even at a higher $/token — which
-        is exactly what Cognition measured for Fusion sidekicks.
+        Only the eligible reusable prefix may receive a cache-read discount.
+        Fresh input and prefix misses are modeled at ordinary input rates;
+        actual cache-write charges need provider usage/TTL evidence. The
+        optional full prompt size defaults to prefix size for old direct
+        callers. Scaled by the configured task-cost multiplier.
         """
-        cached = int(prefix_tokens * hit_rate)
-        uncached = prefix_tokens - cached
+        total = max(0, prefix_tokens if total_tokens is None else total_tokens)
+        eligible = min(max(0, prefix_tokens), total)
+        cached = (int(eligible * min(1.0, max(0.0, hit_rate)))
+                  if card.cache.can_cache(eligible) else 0)
+        uncached = total - cached
         sticker = (
             card.cache_read_cost(cached, at_utc)
             + card.input_cost(uncached, at_utc)
@@ -287,8 +330,9 @@ class PolicyEngine:
             for backend in self.backends.available_for(card.model_id, now):
                 if not req.constraints.allows_pair(card.model_id, backend.backend_id):
                     continue
-                hit_rate = prior
-                if (session is not None and card.model_id == pinned_model
+                cache_eligible = affinity_enabled and card.cache.can_cache(prefix_tokens)
+                hit_rate = prior if cache_eligible else 0.0
+                if (cache_eligible and session is not None and card.model_id == pinned_model
                         and (req.constraints.allowed_pairs is None
                              or backend.backend_id == pinned_backend)):
                     # Learned, not assumed: the provider tells us the real rate.
@@ -296,14 +340,16 @@ class PolicyEngine:
                 if rule_f_invalidated:
                     hit_rate = 0.0
 
-                turn_cost = self.estimate_turn_cost(card, prefix_tokens, hit_rate, at_utc=at_utc)
+                turn_cost = self.estimate_turn_cost(
+                    card, prefix_tokens, hit_rate, at_utc=at_utc,
+                    total_tokens=total_tokens)
                 cost = turn_cost * backend.cost_factor * self._pair_multiplier(card)
 
                 latency = self._latency(card, backend)
 
                 # Affinity bonus only for the pair we are already warm on.
                 is_warm = (
-                    session is not None
+                    cache_eligible and session is not None
                     and card.model_id == pinned_model
                     and backend.backend_id == pinned_backend
                 )
@@ -315,7 +361,7 @@ class PolicyEngine:
                 # Under Rule F invalidation everyone pays a write anyway, so the
                 # relative term would double-count.
                 switch_cost = 0.0
-                if (session is not None and not is_warm and affinity_enabled
+                if (session is not None and not is_warm and cache_eligible
                         and not rule_f_invalidated):
                     switch_cost = self._switch_cost(
                         session, card, prefix_tokens, workload
@@ -602,7 +648,7 @@ class PolicyEngine:
         def toks(s: str) -> int:
             return int(len(s) * self.config.est_tokens_per_char)
 
-        sys_t = toks(req.system_text())
+        sys_t = toks("\n".join(_estimate_text(m) for m in req.messages if m.role == "system"))
         tools_t = sum(int(_tool_chars(t) * self.config.est_tokens_per_char)
                       for t in req.tools)
         retr_t = sum(toks(r) for r in req.retrieved)

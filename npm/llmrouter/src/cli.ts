@@ -685,10 +685,21 @@ function sortedJson(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${sortedJson(v)}`).join(",")}}`;
 }
 
-function round(x: number, digits: number): number {
-  const f = 10 ** digits;
-  return Math.round(x * f) / f;
+/** Match Python round on binary input without prematurely rounding x*10^d.
+ * toFixed handles near-half values from the original double. For a true tie,
+ * x*2^(d+1) is an odd integer; select the even decimal neighbor. Report
+ * magnitudes/precisions use safe integer arithmetic in this tie branch. */
+export function roundEvalMetric(x: number, digits: number): number {
+  const binary = x * (2 ** (digits + 1));
+  const twiceScaled = binary * (5 ** digits);
+  if (Number.isSafeInteger(binary) && Math.abs(binary % 2) === 1 &&
+      Number.isSafeInteger(twiceScaled)) {
+    const lower = Math.floor(twiceScaled / 2);
+    return (lower % 2 === 0 ? lower : lower + 1) / (10 ** digits);
+  }
+  return Number(x.toFixed(digits));
 }
+const round = roundEvalMetric;
 
 export function runCli(argv: string[]): number {
   const [command, ...rest] = argv;

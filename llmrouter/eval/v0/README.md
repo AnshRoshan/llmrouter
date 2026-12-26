@@ -100,3 +100,36 @@ the prior-only suite; the learned suite's value is the pick-flip verification.
 
 `quality-checkpoint.json` is reproducible: `python eval/v0/make_checkpoint.py`
 (fixed seed, fixed data, stdlib SGD) regenerates it byte-for-byte.
+
+
+## Cost-estimator correction (issue #31)
+
+The prior report cost modeled the reusable prefix plus estimated output, but
+omitted newly supplied ordinary input (even the entire user prompt on a
+systemless first turn). It also applied cache-read discounts below a model's
+declared cache minimum. The corrected estimator charges all estimated text
+input, discounts only the eligible prior prefix, and does not treat raw image
+or other non-text block representations as ordinary text. Actual modality
+usage and cache-write charges still require provider counters; these figures
+are **modeled, not invoices**.
+
+The following recalculation is from the same cases, checkpoint and weights.
+All 49 per-case selected model/backend/workload triples were compared and
+are identical; routing mix, expected tiers, quality, stickiness and robustness
+are unchanged. No labels or gate thresholds are changed.
+
+| Metric | Previous flawed estimate | Corrected estimate |
+|---|---:|---:|
+| Base chosen cost | $0.328873 | $0.332657 |
+| Base frontier reference cost | $0.345924 | $0.349780 |
+| Base estimated savings vs reference | 4.93% | 4.90% |
+| Learned chosen and reference cost (each) | $0.036563 | $0.036645 |
+| First six declared-workload anchor cost (chosen/reference) | $0.060310 | $0.060510 |
+
+The lower base savings ratio is an arithmetic correction of *both* numerator
+and reference denominator, not a change in selected routes or measured quality.
+The gate retains the same comparison logic against the corrected cost-based
+reference. The Node reporter rounds from the original binary number (with
+even ties), so a one-micro-dollar near-half does not become a spurious extra
+half during scaling. These synthetic contract metrics are not provider savings
+or model-quality outcomes.
