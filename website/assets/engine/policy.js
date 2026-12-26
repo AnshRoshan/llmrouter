@@ -12,7 +12,7 @@
  */
 import { nowMonotonic } from "./clock.js";
 import { affinityPrior, pickBackend, SessionPolicy, SessionStore, } from "./affinity.js";
-import { chooseTtlBySegment, evaluateSwitch, } from "./economics.js";
+import { chooseTtlBySegment, evaluateSwitch, prefixCost, } from "./economics.js";
 import { extractFeatures } from "./learning.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
 import { Decision, SegmentKind, WorkloadClass, } from "./types.js";
@@ -279,11 +279,19 @@ export class PolicyEngine {
         const scored = [];
         const overBudget = [];
         const cap = req.constraints.maxCostUsd ?? null;
+        const segments = this.segmentTokens(req, prefixTokens);
+        const ttlPlans = new Map();
+        const longTokens = new Map();
         for (const card of this.prices.all()) {
             if (!allowed.has(card.modelId))
                 continue;
             if (!this.passesHardConstraints(card, req, workload, totalTokens, features))
                 continue;
+            // Price and emit exactly the same per-model TTL recommendation.
+            const sem = card.cache;
+            const plan = new Map([...chooseTtlBySegment(sem, segments, gapS, genS).entries()].filter(([, ttl]) => sem.ttlOptions.includes(ttl)));
+            ttlPlans.set(card.modelId, plan);
+            longTokens.set(card.modelId, Math.min(prefixTokens, [...plan.entries()].reduce((sum, [k, ttl]) => sum + (ttl === "1h" ? segments.get(k) ?? 0 : 0), 0)));
             for (const backend of this.backends.availableFor(card.modelId, now)) {
                 if (!req.allowsPair(card.modelId, backend.backendId))
                     continue;
@@ -308,7 +316,7 @@ export class PolicyEngine {
                 let switchCost = 0.0;
                 if (session && !isWarm && cacheEligible && !ruleFInvalidated) {
                     if (workload !== WorkloadClass.Batch) {
-                        switchCost = card.cacheWriteCost(prefixTokens, "5m", atUtc);
+                        switchCost = prefixCost(card, prefixTokens, 1, "5m", atUtc, longTokens.get(card.modelId), backend.costFactor);
                     }
                 }
                 const quality = this.quality(card, workload, features);
@@ -395,11 +403,24 @@ export class PolicyEngine {
                     + "backend (not a cost-driven switch)");
             }
             if (wantsSwitch && !forced) {
-                const cur = this.prices.get(session.pinnedModel);
-                const tgt = best.card;
-                if (cur && tgt) {
-                    const verdict = evaluateSwitch(cur, tgt, prefixTokens, turnsRemaining, session.alreadySwitched, atUtc, ruleFInvalidated || !scored.some(s => s.candidate.modelId === session.pinnedModel
-                        && s.candidate.backendId === session.pinnedBackend));
+                // The viable stay pair may be a same-model overflow backend;
+                // compare its actual factor, not that of a stale/filtered pin.
+                const stayOptions = scored.filter(s => s.candidate.modelId === session.pinnedModel);
+                const stayId = pickBackend(stickyKey, this.backends
+                    .availableFor(session.pinnedModel, now)
+                    .filter(b => req.allowsPair(session.pinnedModel, b.backendId))
+                    .map(b => b.backendId), session.pinnedBackend);
+                const stay = stayOptions.find(s => s.backendId === stayId) ?? stayOptions[0];
+                if (!stay) {
+                    switched = true;
+                    session.switchedAt = now;
+                    reasons.push(`pinned ${session.pinnedModel} produced no viable candidate; fell back to ${chosenModel}`);
+                }
+                else {
+                    const verdict = evaluateSwitch(stay.card, best.card, prefixTokens, turnsRemaining, session.alreadySwitched, atUtc, ruleFInvalidated || stay.backendId !== session.pinnedBackend, { curWrite1hTokens: longTokens.get(stay.card.modelId),
+                        tgtWrite1hTokens: longTokens.get(best.card.modelId),
+                        curCostFactor: stay.backendCostFactor,
+                        tgtCostFactor: best.backendCostFactor });
                     if (verdict.shouldSwitch) {
                         switched = true;
                         session.switchedAt = now;
@@ -410,13 +431,7 @@ export class PolicyEngine {
                         if (stranded)
                             session.strandedCount += 1;
                         chosenModel = session.pinnedModel;
-                        const healthyIds = this.backends
-                            .availableFor(chosenModel, now)
-                            .filter((b) => req.allowsPair(chosenModel, b.backendId))
-                            .map((b) => b.backendId);
-                        chosenBackend =
-                            pickBackend(stickyKey, healthyIds, session.pinnedBackend) ??
-                                session.pinnedBackend;
+                        chosenBackend = stay.backendId;
                         reasons.push(`staying pinned: ${verdict.reason}`);
                     }
                 }
@@ -452,7 +467,7 @@ export class PolicyEngine {
         // ---- 7. TTL uses the actual selected model -------------------------
         // A sticky/fallback choice may differ from the ranked leader.
         const sem = this.prices.require(final.modelId).cache;
-        const ttlBySegment = new Map([...chooseTtlBySegment(sem, this.segmentTokens(req, prefixTokens), gapS, genS).entries()].filter(([, ttl]) => sem.ttlOptions.includes(ttl)));
+        const ttlBySegment = ttlPlans.get(final.modelId);
         if (sem.supportsMixedTtl && [...ttlBySegment.values()].includes("1h")) {
             reasons.push("mixed TTL: " + [...ttlBySegment.entries()].map(([k, v]) => k + "=" + v).join(", "));
         }

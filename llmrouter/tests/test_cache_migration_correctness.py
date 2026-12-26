@@ -124,5 +124,131 @@ class SelectedTTLTests(unittest.TestCase):
         self.assertEqual(d.ttl_by_segment, {})
 
 
+
+class WeightedMigrationTests(unittest.TestCase):
+    def setUp(self):
+        sem = CacheSemantics(ttl_options=("5m", "1h"), supports_mixed_ttl=True)
+        self.cur = PriceCard("cur", 3, 1, sem, context_window=300_000,
+                             quality_prior={"chat": .01})
+        self.tgt = PriceCard("tgt", 1, 1, sem, context_window=300_000,
+                             quality_prior={"chat": .99})
+
+    def test_weighted_guard_matches_direct_cost_sums(self):
+        cur, tgt = self.cur, self.tgt
+        for long, cold, first_allowed in ((0, .0625, 6),
+                                          (25_000, .08125, 8),
+                                          (50_000, .1, 10)):
+            for n in range(1, 13):
+                stay = n * .015
+                move = cold + (n - 1) * .005
+                v = evaluate_switch(cur, tgt, 50_000, n, tgt_write_1h_tokens=long)
+                self.assertAlmostEqual(prefix_cost(tgt, 50_000, n,
+                                                    write_1h_tokens=long), move)
+                self.assertAlmostEqual(v.one_time_cost_usd, cold - .015)
+                self.assertAlmostEqual(v.per_turn_saving_usd, .01)
+                self.assertEqual(v.should_switch, n >= first_allowed)
+                self.assertEqual(v.should_switch, move <= stay + 1e-12)
+                self.assertAlmostEqual(v.break_even_turns, break_even_turns(
+                    cur, tgt, 50_000, tgt_write_1h_tokens=long))
+        self.assertAlmostEqual(prefix_cost(tgt, 50_000, 6), .0875)
+        self.assertAlmostEqual(prefix_cost(tgt, 50_000, 6, write_1h_tokens=50_000), .125)
+
+    def test_factors_cold_stay_and_below_minimum(self):
+        cur, tgt = self.cur, self.tgt
+        # Warm current pair at factor .5 ($.0075/turn) is cheaper than
+        # target at factor 2 ($.01/turn), regardless of the lower list price.
+        v = evaluate_switch(cur, tgt, 50_000, 100, cur_cost_factor=.5, tgt_cost_factor=2)
+        self.assertFalse(v.should_switch)
+        self.assertEqual(v.break_even_turns, float("inf"))
+        # Invalidated current must write its own selected tier. Compute the
+        # two first writes and recurring reads independently.
+        for n in range(1, 10):
+            keep = .15 * (2 + (n - 1) * .1) * .5
+            move = .05 * (1.25 + (n - 1) * .1) * 1.25
+            v = evaluate_switch(cur, tgt, 50_000, n, current_cold=True,
+                                cur_write_1h_tokens=50_000,
+                                cur_cost_factor=.5, tgt_cost_factor=1.25)
+            self.assertEqual(v.should_switch, move <= keep + 1e-12)
+        # On exactly the cold migration request, the selected current 1h
+        # write changes payback: $.105 vs $.100, rather than $.065625 vs $.100.
+        self.assertFalse(evaluate_switch(cur, tgt, 50_000, 1, current_cold=True,
+                                        cur_cost_factor=.35,
+                                        tgt_write_1h_tokens=50_000).should_switch)
+        self.assertTrue(evaluate_switch(cur, tgt, 50_000, 1, current_cold=True,
+                                       cur_cost_factor=.35, cur_write_1h_tokens=50_000,
+                                       tgt_write_1h_tokens=50_000).should_switch)
+        tiny = 500
+        self.assertAlmostEqual(prefix_cost(tgt, tiny, 3,
+                                           write_1h_tokens=tiny, cost_factor=2), .003)
+        self.assertFalse(evaluate_switch(cur, tgt, 50_000, 100,
+                                         already_switched=True, tgt_cost_factor=0).should_switch)
+        for bad in (-1, 50_001):
+            with self.assertRaises(ValueError):
+                evaluate_switch(cur, tgt, 50_000, 6, tgt_write_1h_tokens=bad)
+        for bad in (-1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                evaluate_switch(cur, tgt, 50_000, 6, tgt_cost_factor=bad)
+
+    def policy_request(self, gap, turns, mixed=False, allowed_pairs=None):
+        messages = [Message("system", "s" * (100_000 if mixed else 200_000))]
+        if mixed:
+            messages.append(Message("assistant", "a" * 100_000))
+        messages.append(Message("user", "hi"))
+        return RoutingRequest(tuple(messages), workload=WorkloadClass.CHAT, session_id="s",
+                              expected_gap_s=gap, expected_turns=turns,
+                              constraints=Constraints(allowed_pairs=allowed_pairs))
+
+    def decide(self, req, backends, *, pin_id="cur-backend", fail_pin=False):
+        engine = PolicyEngine(PriceRegistry({"cur": self.cur, "tgt": self.tgt}),
+                              BackendRegistry(backends), WorkloadResolver())
+        if fail_pin:
+            engine.backends.health(pin_id).rate_limited_until = 1000
+        session = pin(req, "cur", pin_id)
+        return engine.decide(req, session=session, now=100)
+
+    def test_policy_uses_recommended_target_tier_and_candidate_penalty(self):
+        backends = [BackendSpec("cur-backend", models=("cur",)),
+                    BackendSpec("tgt-backend", models=("tgt",))]
+        for gap, turns, mixed, want, write in (
+                (30, 6, False, "tgt", .0625),
+                (330, 6, False, "cur", .1),
+                (330, 10, False, "tgt", .1),
+                (330, 6, True, "cur", .08125),
+                (330, 8, True, "tgt", .08125)):
+            d = self.decide(self.policy_request(gap, turns, mixed), backends)
+            self.assertEqual(d.candidates[0].model_id, "tgt")
+            self.assertEqual(d.model_id, want)
+            self.assertEqual(d.stranded, want == "cur")
+            self.assertAlmostEqual(d.candidates[0].switch_cost_usd, write)
+            self.assertEqual(d.ttl_by_segment[SegmentKind.SYSTEM], "5m" if gap == 30 else "1h")
+            if mixed:
+                self.assertEqual(d.ttl_by_segment[SegmentKind.HISTORY], "5m")
+
+    def test_policy_uses_viable_stay_pair_cost_and_forced_failover(self):
+        req = self.policy_request(30, 100)
+        d = self.decide(req, [BackendSpec("cur-backend", models=("cur",), cost_factor=.5),
+                              BackendSpec("tgt-backend", models=("tgt",), cost_factor=2)])
+        self.assertEqual(d.candidates[0].model_id, "tgt")
+        self.assertEqual(d.model_id, "cur")
+        self.assertAlmostEqual(d.candidates[0].switch_cost_usd, .125)
+        backends = [BackendSpec("cur-backend", models=("cur",), cost_factor=2),
+                    BackendSpec("cur-alt", models=("cur",), cost_factor=.1),
+                    BackendSpec("tgt-backend", models=("tgt",), cost_factor=1)]
+        # The viable alternate has a LOWER factor than the unavailable pin.
+        # Even with a cold prefix, switching won't amortize against it.
+        d = self.decide(req, backends, fail_pin=True)
+        self.assertEqual(d.candidates[0].model_id, "tgt")
+        self.assertEqual((d.model_id, d.backend_id), ("cur", "cur-alt"))
+        self.assertTrue(d.stranded)
+        # Strict eligible-pair constraints disallow staying at either current
+        # backend. Forced failover is not a cost-driven migration.
+        r = self.policy_request(330, 1, allowed_pairs=frozenset({("tgt", "tgt-backend")}))
+        d = self.decide(r, backends)
+        self.assertEqual((d.model_id, d.backend_id), ("tgt", "tgt-backend"))
+        self.assertTrue(d.switched)
+        self.assertFalse(d.stranded)
+        self.assertEqual(d.ttl_by_segment[SegmentKind.SYSTEM], "1h")
+
+
 if __name__ == "__main__":
     unittest.main()
