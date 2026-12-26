@@ -42,7 +42,8 @@ def call(base: str, path: str, body: Any = None, *, token: str = TOKEN):
 
 
 @contextlib.contextmanager
-def launch(runtime: str, state: Path, trace: Path, *, extra: tuple[str, ...] = ()) -> Iterator[str]:
+def launch(runtime: str, state: Path, trace: Path | None,
+           *, extra: tuple[str, ...] = ()) -> Iterator[str]:
     # Close the reservation immediately before starting the CLI; each test
     # uses a separate port, state file, and trace file.
     with socket.socket() as sock:
@@ -51,9 +52,11 @@ def launch(runtime: str, state: Path, trace: Path, *, extra: tuple[str, ...] = (
     base = f"http://127.0.0.1:{port}"
     cmd = COMMANDS[runtime] + [
         "--host", "127.0.0.1", "--port", str(port),
-        "--state", str(state), "--trace", str(trace),
-        "--token", TOKEN, "--trace-redact",
-    ] + list(extra)
+        "--state", str(state), "--token", TOKEN,
+    ]
+    if trace is not None:
+        cmd += ["--trace", str(trace), "--trace-redact"]
+    cmd += list(extra)
     with tempfile.TemporaryFile() as log:
         p = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         try:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from datetime import datetime
 from collections import deque
@@ -44,6 +45,7 @@ from .policy import PolicyEngine, RouterConfig
 from .pricing import PriceRegistry
 from .signals import AgentProfile, FingerprintRegistry, WorkloadClassifier, WorkloadResolver
 from .store import FileStateStore
+from .telemetry import LiveCostEstimate
 from .trace import TraceSink, decision_fields, usage_fields
 from .types import (
     Constraints,
@@ -153,6 +155,9 @@ class Router:
             quality_model=quality_model,
         )
         self._cost_usd = 0.0
+        # Keep availability/coverage process-local. A restored legacy counter
+        # cannot establish how many historical observations were priced.
+        self._live_cost = LiveCostEstimate()
         self._decisions = 0
         self._misroutes = 0
         self._delegations = 0
@@ -1002,14 +1007,72 @@ class Router:
         """
         session = self.sessions.peek(req.sticky_key())
         if session is None:
-            return  # no session yet: nothing to attribute the counters to
+            # Unattributable reports are diagnostic coverage only, never
+            # priced or pinned. Do not create a session from usage.
+            self._live_cost.record(None)
+            return
+        model_id, backend_id = session.pinned_model, session.pinned_backend
+        spec = self.backends.spec(backend_id)
+        card = self.prices.get(model_id)
+        allowed_models = req.constraints.allowed_models
+        if (card is None or spec is None or not spec.supports(model_id)
+                or not req.constraints.allows_pair(model_id, backend_id)
+                or (allowed_models and model_id not in allowed_models)):
+            # A stale or currently ineligible prior pair is not sufficient
+            # evidence for live pricing or cache learning in v1.
+            self._live_cost.record(None)
+            return
         session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
         self.sessions.put(session)
+        measured = self._record_usage_cost(
+            model_id, usage, known=usage.billable_counters_known is not False)
         if self._trace is not None:
-            card = self.prices.get(session.pinned_model)
-            measured = card.usage_cost(usage) if card is not None else None
             self._trace.write("usage", usage_fields(
-                req.sticky_key(), session.pinned_model, usage, measured))
+                req.sticky_key(), model_id, usage, measured))
+
+    def _record_usage_cost(self, model_id: str, usage: Usage, *, known: bool) -> float | None:
+        """Price an attributable observation using the same disjoint buckets
+        for live telemetry and trace. Missing/invalid prices stay unknown.
+        """
+        card = self.prices.get(model_id)
+        price = None
+        counts = (usage.input_tokens, usage.output_tokens,
+                  usage.cache_read_tokens, usage.cache_write_tokens)
+        tier = usage.cache_write_1h_tokens
+        if (known and card is not None
+                and all(type(count) is int and count >= 0 for count in counts)
+                and (tier is None or (type(tier) is int
+                                      and 0 <= tier <= usage.cache_write_tokens))):
+            try:
+                rates = (card.input_per_mtok, card.output_per_mtok,
+                         card.cache.read_mult, card.cache.write_mult_5m,
+                         card.cache.write_mult_1h)
+                if all(type(rate) in (int, float) and rate >= 0 and math.isfinite(rate)
+                       for rate in rates):
+                    price = card.usage_cost(usage)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        measured = self._live_cost.record(price)
+        if measured is not None and math.isfinite(self._cost_usd + measured):
+            self._cost_usd += measured
+        return measured
+
+    @staticmethod
+    def _has_provider_billing_counters(usage: Usage) -> bool:
+        if usage.billable_counters_known is not None:
+            return usage.billable_counters_known
+        if any((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens,
+                usage.cache_write_tokens)):
+            return True
+        # Provider adapters can default absent usage to Usage(). Explicit
+        # reported zeros are modeled zero; an empty/missing usage object is
+        # not proof of a free completion.
+        raw = usage.raw or {}
+        return any(raw.get(name) is not None for name in (
+            "input_tokens", "output_tokens", "cache_read_input_tokens",
+            "cache_creation_input_tokens", "prompt_tokens", "completion_tokens",
+            "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+        ))
 
     def note_decision(self, req: RoutingRequest, decision: Decision) -> None:
         """Pin the session for a decision the CALLER executed.
@@ -1064,16 +1127,14 @@ class Router:
         session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
         self.sessions.put(session)
 
-        card = self.prices.get(decision.model_id)
-        measured: float | None = None
-        if card is not None:
-            measured = card.usage_cost(usage)
-            self._cost_usd += measured
         self._decisions += 1
-        if self._trace is not None and emit_usage_trace:
-            self._trace.write("usage", usage_fields(
-                decision.session_key, decision.model_id, usage, measured,
-                latency_ms=latency_ms))
+        if emit_usage_trace:
+            measured = self._record_usage_cost(
+                decision.model_id, usage, known=self._has_provider_billing_counters(usage))
+            if self._trace is not None:
+                self._trace.write("usage", usage_fields(
+                    decision.session_key, decision.model_id, usage, measured,
+                    latency_ms=latency_ms))
         if self._state_store is not None:
             self._state_store.tick(self)
 
@@ -1160,7 +1221,10 @@ class Router:
                 }
                 for p in self.pairs.profiles.values()
             },
+            # Legacy numeric counter may include restored historical cost. It
+            # does not imply known pricing; use cost_estimate for live views.
             "estimated_cost_usd": round(self._cost_usd, 6),
+            "cost_estimate": self._live_cost.snapshot(),
             "misroutes": self._misroutes,
             "sessions": self.sessions.stats(),
             "backends": self.backends.stats(),

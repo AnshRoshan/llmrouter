@@ -44,6 +44,10 @@ class Usage:
     # provider does not expose the TTL breakdown, price writes at the card's
     # default tier (the historical behavior).
     cache_write_1h_tokens: int | None = None
+    # Report provenance for decision-side feedback. False means the report
+    # contained no explicit billable counter; cache learning may still use
+    # optional miss metadata. None preserves direct/legacy Usage callers.
+    billable_counters_known: bool | None = None
 
     @property
     def total_input_tokens(self) -> int:

@@ -103,7 +103,8 @@ def _parse_usage(raw: Any) -> Usage | None:
             counters[name] = _counter(raw[name], name)
     if counters.get("cache_write_1h_tokens", 0) > counters["cache_write_tokens"]:
         raise ValueError("observed_usage.cache_write_1h_tokens exceeds cache_write_tokens")
-    return Usage(**counters)
+    return Usage(**counters, billable_counters_known=any(
+        raw.get(name) is not None for name in _USAGE_COUNTERS))
 
 
 def _parse_request_id(value: Any) -> str | None:
@@ -349,8 +350,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _apply(self, req: RoutingRequest, usage: Usage | None,
                request_id: str | None) -> Mapping[str, Any]:
         # A decision is a plan, not proof of execution. Legacy feedback is
-        # for the previous pinned turn, and is ignored for unknown sessions.
-        # Learn exactly once BEFORE computing the next decision.
+        # for the previous pinned turn. Unknown sessions are unpriced coverage
+        # only. Learn exactly once BEFORE computing the next decision.
         router = self.server.router
         if usage is not None:
             router.note_usage(req, usage)

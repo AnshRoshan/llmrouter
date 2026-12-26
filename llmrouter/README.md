@@ -438,9 +438,11 @@ dashboard of `stats()` that refreshes every 5 seconds, zero JS — and
 **`GET /metrics`** — Prometheus text exposition (`llmrouter_decisions_total`,
 `llmrouter_cost_usd_total`, `llmrouter_cache_hit_rate`,
 `llmrouter_backend_circuit_open`, …), so Grafana or any scraper picks it up
-with a plain HTTP check. Sidecar live cost counters do not represent gateway
-billing or necessarily include previous-turn usage; use priced trace
-observations and the gateway's actual billing records. Gateway correlation: `POST /decide` accepts an
+with a plain HTTP check. `/stats.cost_estimate` is a process-local modeled
+subtotal with priced/unpriced coverage and a nullable amount. The legacy
+numeric field remains for compatibility, not as evidence of measured zero.
+The cost metric is absent until a price is available; use the coverage
+metrics and the gateway's actual billing records. Gateway correlation: `POST /decide` accepts an
 optional top-level `"request_id"` on a single request, echoed in its
 successful decision trace row (if retained after sampling) and back as an
 `X-Request-Id` header. Batch items may carry their own IDs. A sampled or failed
