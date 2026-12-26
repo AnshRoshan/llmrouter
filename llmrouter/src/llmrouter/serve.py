@@ -39,6 +39,7 @@ import threading
 import time
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from typing import Any, Mapping
 
 from .adapters import Usage
@@ -55,7 +56,7 @@ from .types import Decision, RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
-MAX_V2_JSON_DEPTH = 128
+MAX_JSON_DEPTH = 128
 STRICT_V2_PATHS = frozenset(("/decide/v2", "/feedback/v2", "/feedback/v2/final"))
 AFFINITY_PATHS = frozenset(("/decide/v2/affinity", "/feedback/v2/affinity",
                             "/feedback/v2/affinity/final"))
@@ -116,7 +117,7 @@ def _validate_unicode(value: Any, *, finite_numbers: bool = False) -> None:
         raise ValueError("payload contains invalid Unicode scalar values") from exc
 
 
-def _check_v2_depth(text: str) -> None:
+def _check_json_depth(text: str) -> None:
     """Bound container nesting before allocating the decoded JSON tree."""
     depth = 0
     quoted = escaped = False
@@ -132,7 +133,7 @@ def _check_v2_depth(text: str) -> None:
             quoted = True
         elif char in "{[":
             depth += 1
-            if depth > MAX_V2_JSON_DEPTH:
+            if depth > MAX_JSON_DEPTH:
                 raise ValueError("payload JSON nesting exceeds limit")
         elif char in "}]":
             depth -= 1
@@ -447,12 +448,15 @@ class _Handler(BaseHTTPRequestHandler):
                      (path == "/decide" and self.server.router.identity.scheme == CANONICAL_V2))
         try:
             text = raw.decode("utf-8-sig")
+            # A shared resource bound must not depend on a runtime's JSON
+            # decoder recursion behavior (which can change between versions).
+            _check_json_depth(text)
             if strict_v2:
-                _check_v2_depth(text)
                 payload = json.loads(text, object_pairs_hook=_strict_v2_object,
                                      parse_constant=_strict_v2_constant)
             else:
-                # Compatibility: do not change the legacy JSON parser.
+                # Compatibility: retain the legacy duplicate-key and numeric
+                # parsing rules, subject to the common HTTP depth limit.
                 payload = json.loads(text)
             _validate_unicode(payload, finite_numbers=strict_v2)
             if not isinstance(payload, dict):
@@ -762,6 +766,14 @@ class _Handler(BaseHTTPRequestHandler):
 class _Sidecar(ThreadingHTTPServer):
     daemon_threads = True
 
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind performs synchronous reverse DNS via
+        # socket.getfqdn() before listen(), even for a numeric loopback bind.
+        # The sidecar needs only the actual bound address; an unavailable DNS
+        # resolver must not prevent a private local listener from starting.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
     def __init__(self, router: Router, host: str, port: int,
                  token: str | None, verbose: bool,
                  max_concurrent: int = MAX_CONCURRENT_REQUESTS,
@@ -929,7 +941,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     print(f"llmrouter decide-sidecar on {where}  " + routes
           + ("  [auth: bearer token required]" if args.token else "")
           + (f"  [trace: {args.trace}]" if args.trace else "")
-          + ("  [outcomes v2: /decide/v2, /feedback/v2, /feedback/v2/final; stateless]" if outcome_ledger else ""))
+          + ("  [outcomes v2: /decide/v2, /feedback/v2, /feedback/v2/final; stateless]" if outcome_ledger else ""),
+          flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

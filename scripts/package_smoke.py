@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from email.parser import Parser
+import http.client
 import json
 import os
 from pathlib import Path
@@ -14,17 +15,24 @@ import tarfile
 import tempfile
 import time
 import zipfile
-from urllib.request import ProxyHandler, Request, build_opener
 
 TOKEN = "offline-package-smoke-token"
 
 
-def request(base: str, path: str, body: dict | None = None) -> dict:
+def request(port: int, path: str, body: dict | None = None, *, timeout: float = 3) -> dict:
     data = None if body is None else json.dumps(body).encode()
     headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
-    # The sidecar is deliberately loopback-only; do not inherit an HTTP proxy.
-    with build_opener(ProxyHandler({})).open(Request(base + path, data=data, headers=headers), timeout=3) as resp:
+    # Literal loopback only: HTTPConnection bypasses OS/environment proxy
+    # selection and does not follow redirects to another service.
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET" if data is None else "POST", path, body=data, headers=headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise OSError(f"unexpected HTTP status {resp.status}")
         return json.load(resp)
+    finally:
+        conn.close()
 
 
 def exercise_eval(command: list[str], name: str, root: Path, env: dict[str, str]) -> None:
@@ -55,7 +63,6 @@ def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    base = f"http://127.0.0.1:{port}"
     args = command + ["serve", "--host", "127.0.0.1", "--port", str(port),
                       "--token", TOKEN, "--fleet-config", str(fixture),
                       "--outcomes-v2"]
@@ -63,16 +70,27 @@ def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
         proc = subprocess.Popen(args, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + 30
+            last_probe = "not attempted"
             while True:
-                if proc.poll() is not None or time.monotonic() > deadline:
+                exit_code = proc.poll()
+                remaining = deadline - time.monotonic()
+                if exit_code is not None or remaining <= 0:
                     log.seek(0)
-                    raise RuntimeError(f"{name} installed CLI failed to start: "
+                    child_status = "still running" if exit_code is None else f"exited {exit_code}"
+                    raise RuntimeError(f"{name} installed CLI failed readiness ({child_status}; "
+                                       f"last loopback probe: {last_probe}); startup log: "
                                        + log.read(2000).decode(errors="replace"))
                 try:
-                    health = request(base, "/healthz")
+                    health = request(port, "/healthz", timeout=min(3, remaining))
                     break
-                except (OSError, TimeoutError):
-                    time.sleep(0.05)
+                except (OSError, http.client.HTTPException, ValueError) as exc:
+                    # HTTP parser errors may embed raw response fragments;
+                    # report their type only. Socket errors and our explicit
+                    # status diagnostic supply useful, bounded detail.
+                    last_probe = type(exc).__name__
+                    if not isinstance(exc, (http.client.HTTPException, ValueError)):
+                        last_probe += f": {exc}"[:240]
+                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             assert health.get("ok") is True
             assert health.get("version") == expected_version, health.get("version")
             assert health["models"] == 2 and health["backends"] == 2
@@ -81,18 +99,18 @@ def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
             payload = {"request_id": "offline-package-smoke", "workload": "chat",
                        "messages": [{"role": "user", "content": "offline fixture"}],
                        "constraints": {"allowed_pairs": [pair]}}
-            plan = request(base, "/decide/v2", payload)
+            plan = request(port, "/decide/v2", payload)
             assert (plan["model_id"], plan["backend_id"]) == (pair["model_id"], pair["backend_id"])
             attempt = {"request_id": payload["request_id"], "decision_id": plan["decision_id"],
                        "event_id": "event-1", "attempt_id": "attempt-1",
                        "actual": pair, "outcome": "succeeded"}
-            assert request(base, "/feedback/v2", attempt)["replayed"] is False
+            assert request(port, "/feedback/v2", attempt)["replayed"] is False
             final = {"request_id": payload["request_id"], "decision_id": plan["decision_id"],
                      "final_event_id": "final-1", "served_attempt_id": "attempt-1",
                      "outcome": "succeeded"}
-            receipt = request(base, "/feedback/v2/final", final)
+            receipt = request(port, "/feedback/v2/final", final)
             assert receipt == {"replayed": False, "learning_applied": False}
-            assert request(base, "/feedback/v2/final", final)["replayed"] is True
+            assert request(port, "/feedback/v2/final", final)["replayed"] is True
             print(f"{name} {expected_version}: installed CLI, explicit fleet, v2 attempt/final receipt PASS")
         finally:
             if proc.poll() is None:
@@ -186,6 +204,7 @@ def main() -> None:
     for key in ("PYTHONPATH", "PYTHONHOME", "NODE_PATH", "NODE_OPTIONS"):
         env.pop(key, None)
     env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
     npm = shutil.which("npm")
     node = shutil.which("node")
     if npm is None or node is None:

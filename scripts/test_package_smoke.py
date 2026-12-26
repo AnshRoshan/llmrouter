@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import socketserver
 import tempfile
+import threading
 import unittest
+from unittest.mock import patch
 
-from package_smoke import artifacts_from_root, installed_node_command, npm_install_command
+from package_smoke import TOKEN, artifacts_from_root, installed_node_command, npm_install_command, request
 
 
 class PackageSmokeHelpers(unittest.TestCase):
@@ -73,6 +76,53 @@ class PackageSmokeHelpers(unittest.TestCase):
             cli.touch()
             self.assertEqual(npm_install_command(str(npm), str(node), windows=True),
                              [str(node), str(cli.resolve())])
+
+
+class LoopbackProbeContracts(unittest.TestCase):
+    def with_response(self, response, check):
+        received = []
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                # Use bare TCPServer here so the probe test itself is not
+                # dependent on HTTPServer.server_bind's reverse-DNS lookup.
+                while line := self.rfile.readline(2048):
+                    received.append(line)
+                    if line == b"\r\n":
+                        break
+                self.wfile.write(response)
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Handler) as server:
+            server.timeout = 3
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                check(server.server_address[1])
+            finally:
+                thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(), "loopback probe did not complete")
+        return b"".join(received)
+
+    def test_probe_directly_contacts_numeric_loopback_despite_proxy_environment(self):
+        body = b'{"ok":true}'
+        response = (b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                    + str(len(body)).encode() + b"\r\n\r\n" + body)
+        proxy = "http://127.0.0.1:1"
+        with patch.dict(os.environ, {"HTTP_PROXY": proxy, "http_proxy": proxy,
+                                     "ALL_PROXY": proxy, "NO_PROXY": "", "no_proxy": ""}):
+            got = self.with_response(response, lambda port: self.assertEqual(request(port, "/healthz"), {"ok": True}))
+        self.assertTrue(got.startswith(b"GET /healthz HTTP/1.1\r\n"), got)
+        self.assertIn(f"authorization: bearer {TOKEN}".encode().lower(), got.lower())
+
+    def test_probe_reports_redirect_status_without_following(self):
+        response = (b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+
+        def check(port):
+            with self.assertRaisesRegex(OSError, "unexpected HTTP status 302"):
+                request(port, "/healthz")
+
+        self.with_response(response, check)
 
 
 if __name__ == "__main__":

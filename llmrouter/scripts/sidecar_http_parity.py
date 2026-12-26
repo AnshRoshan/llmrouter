@@ -261,6 +261,35 @@ def scenario(runtime: str, folder: Path) -> list:
     return results
 
 
+def json_depth_guard(runtime: str, folder: Path) -> None:
+    """Exercise a valid-shape deep body, not just schema failure on empty data."""
+    from sidecar_outcomes_http import call_raw
+
+    state = folder / f"{runtime}-depth-state.json"
+    quoted = '[{"escaped": "\\\"[]}"}]' * 150
+
+    def payload(levels: int, session: str, **extra) -> bytes:
+        # Keep the true JSON nesting independent from Python JSON serialization.
+        # The root object adds one level to the nested arrays in ignored metadata.
+        base = json.dumps(row(session, messages=[{"role": "user", "content": quoted}],
+                              **extra)).encode("utf-8")[:-1]
+        return base + b',"ignored_nested_metadata":' + b"[" * levels + b"0" + b"]" * levels + b"}"
+
+    with launch(runtime, state, None) as base:
+        status, _, _ = call_raw(base, "/decide", payload(127, "depth-boundary"))
+        assert status == 200, (runtime, status)
+        snapshot = state.read_bytes()
+        for levels, session in ((128, "depth-boundary"), (100_000, "deep-new")):
+            raw = payload(levels, session, observed_usage={"cache_read_tokens": 100, "cache_write_tokens": 50})
+            status, result, _ = call_raw(base, "/decide", raw)
+            assert status == 400 and "invalid JSON" in result["error"], (runtime, levels, status, result)
+            assert state.read_bytes() == snapshot, (runtime, levels)
+        assert call(base, "/healthz")[0] == 200
+        status, data, _ = call_raw(base, "/decide", payload(127, "deep-new"))
+        assert status == 200 and data["reused_session"] is False, (runtime, status, data)
+    print(f"HTTP JSON DEPTH {runtime}: exact 128 bound, quoted delimiters, ignored 129/100000 depths, unchanged state/recovery PASS")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="llmrouter-http-parity-") as tmp:
         folder = Path(tmp)
@@ -268,6 +297,8 @@ def main() -> None:
         js = scenario("node", folder)
         assert py == js, (py, js)
         print("HTTP PARITY: Python and Node CLI sidecars agree on recorded turns, feedback, batch, validation, restart")
+        json_depth_guard("python", folder)
+        json_depth_guard("node", folder)
         # The broader stateful authorization/cost matrix uses the same real
         # CLI entrypoints and independently derived expected eligible sets.
         from sidecar_route_matrix import run as route_matrix

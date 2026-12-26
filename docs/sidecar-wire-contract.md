@@ -16,8 +16,11 @@ are closed before worker/handler admission; a Python decision-concurrency
 limit can still return 503 after admission. The absolute receive deadline
 covers slow byte-drip clients as well as idle ones; it is not a cancellation
 deadline for CPU scoring. Timed-out sockets may close rather than return a
-JSON error. Incomplete, malformed, oversize (>10 MiB), or non-UTF-8 request
-bodies are rejected before decision/feedback state mutation. Python requires
+JSON error. Incomplete, malformed, oversize (>10 MiB), over-nested (>128
+JSON object/array levels, including ignored fields), or non-UTF-8 request
+bodies are rejected before decision/feedback state mutation. The nesting
+limit applies to all HTTP payloads before JSON decoding in both runtimes;
+brackets within quoted strings do not count. Python requires
 one explicit Content-Length header and does not accept chunked uploads; Node
 also bounds supported chunked bodies. Never treat admission/transport failure
 as authorization to execute an unvalidated model/backend pair. Tune gateway
