@@ -59,6 +59,8 @@ class SessionPolicy:
     pinned_at: float
     switched_at: float | None = None
     expires_at: float = 0.0
+    #: Recorded logical turns, or a preserved legacy lookup-count baseline
+    #: plus new recorded turns (see turns_seen_semantics).
     turns_seen: int = 0
     prefix_tokens: int = 0
     #: Learned, not assumed. Seeded by a prior, then updated from the usage
@@ -75,10 +77,17 @@ class SessionPolicy:
     #: cold until the counters say otherwise.
     invalidators_hash: str | None = None
     last_seen: float = field(default_factory=time.monotonic)
+    #: Older snapshots counted lookups, not logical turns. Never infer their
+    #: unrecorded history. Preserve the number and its provenance instead.
+    turns_seen_semantics: str = "recorded"
 
     @property
     def already_switched(self) -> bool:
         return self.switched_at is not None
+
+    def record_turn(self) -> None:
+        """Advance one explicitly recorded logical turn, not one lookup."""
+        self.turns_seen += 1
 
     def record_usage(self, cache_read_tokens: int, cache_write_tokens: int,
                      alpha: float = 0.3) -> None:
@@ -119,6 +128,15 @@ class SessionStore:
         self.max_sessions = max_sessions
 
     def get(self, session_key: str, now: float | None = None) -> SessionPolicy | None:
+        """Compatibility alias for touch; never count a turn on lookup."""
+        return self.touch(session_key, now)
+
+    def touch(self, session_key: str, now: float | None = None) -> SessionPolicy | None:
+        """Check expiry and update LRU activity, without advancing the horizon.
+
+        Only put/extend refresh expiry; reading an abandoned decision must not
+        keep a session alive indefinitely.
+        """
         now = now if now is not None else time.monotonic()
         sess = self._sessions.get(session_key)
         if sess is None:
@@ -127,7 +145,6 @@ class SessionStore:
             self._sessions.pop(session_key, None)
             return None
         sess.last_seen = now
-        sess.turns_seen += 1
         return sess
 
     def put(self, session: SessionPolicy, now: float | None = None) -> None:
@@ -145,8 +162,7 @@ class SessionStore:
         self._sessions.pop(oldest.session_key, None)
 
     def peek(self, session_key: str) -> SessionPolicy | None:
-        """Read without side effects: `get` counts a turn, which would let
-        feedback/inspection calls silently age a session."""
+        """Read without side effects (no LRU touch, no expiry sweep)."""
         return self._sessions.get(session_key)
 
     def extend(self, session_key: str, now: float | None = None) -> None:

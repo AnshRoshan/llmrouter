@@ -51,7 +51,9 @@ export function takeSnapshot(engine: PolicyEngine): Snapshot {
       pinned_at_age: age(s.pinnedAt),
       switched_at_age: age(s.switchedAt),
       expires_in: s.expiresAt ? age(s.expiresAt) : 0.0,
-      turns_seen: s.turnsSeen, prefix_tokens: s.prefixTokens,
+      turns_seen: s.turnsSeen,
+      turns_seen_semantics: s.turnsSeenSemantics,
+      prefix_tokens: s.prefixTokens,
       observed_cache_hit_rate: s.observedCacheHitRate,
       ewma_hits: hits, ewma_total: total,
       stranded_count: s.strandedCount,
@@ -103,6 +105,8 @@ export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
     sess.switchedAt = switchedAge === null ? null : now - switchedAge;
     sess.expiresAt = exp ? now - exp : 0.0;
     sess.turnsSeen = Number(d.turns_seen ?? 0);
+    sess.turnsSeenSemantics = d.turns_seen_semantics === "recorded"
+      ? "recorded" : "legacy_lookup_baseline";
     sess.prefixTokens = Number(d.prefix_tokens ?? 0);
     sess.observedCacheHitRate =
       (d.observed_cache_hit_rate as number | null | undefined) ?? null;

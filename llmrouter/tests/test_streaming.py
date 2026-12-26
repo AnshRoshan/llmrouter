@@ -118,6 +118,7 @@ def test_anthropic_stream_yields_and_learns():
     # learning loop ran: session exists with a learned hit rate
     sess = router.sessions.peek("sid:s1")
     assert sess.pinned_model == router.last_decision.model_id
+    assert sess.turns_seen == 1
     assert sess.observed_cache_hit_rate == pytest.approx(4000 / 4200)
 
 
@@ -153,9 +154,10 @@ def test_backend_failover_before_first_token():
         transport=FakeStreamingClient(ANTHROPIC_LINES, fail=("api.anthropic",)),
     )
     deltas, final = asyncio.run(_collect(router.astream(
-        [Message("user", "hello friend " * 200)], workload="chat")))
+        [Message("user", "hello friend " * 200)], workload="chat", session_id="stream-retry")))
     assert final.text == "Hello world"
     assert final.backend_id == "claude-proxy"
+    assert router.sessions.peek("sid:stream-retry").turns_seen == 1
     assert any("failed over to claude-proxy" in r
                for r in router.last_decision.reasons)
 
@@ -185,13 +187,14 @@ def test_no_retry_after_first_token():
         got = []
         with pytest.raises(Exception) as ei:
             async for chunk in router.astream(
-                    [Message("user", "hi friend " * 200)], workload="agent"):
+                    [Message("user", "hi friend " * 200)], workload="agent", session_id="stream-failed"):
                 if chunk.text:
                     got.append(chunk.text)
         assert "after the first token" in str(ei.value)
         assert got == ["Hello"]          # exactly one token delivered, once
 
     asyncio.run(run())
+    assert router.sessions.peek("sid:stream-failed") is None
 
 
 def test_astream_without_transport_fails_fast():

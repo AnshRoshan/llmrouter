@@ -367,8 +367,8 @@ class PolicyEngine:
         )
         gen_s = req.expected_generation_s or 0.0
         turns = req.expected_turns or TURNS_PRIOR.get(workload, 5)
-        # Estimated inclusive request horizon. Legacy session lookups may
-        # advance turns_seen; exact completed-turn accounting is separate.
+        # Inclusive horizon: recorded turns BEFORE this request. Old snapshots
+        # retain their explicitly marked, unchanged lookup-count baseline.
         turns_remaining = max(1, turns - (session.turns_seen if session else 0))
 
         # ---- 3. affinity ---------------------------------------------- #

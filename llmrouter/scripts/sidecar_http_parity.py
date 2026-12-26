@@ -109,8 +109,10 @@ def load_state(state: Path) -> dict[str, Any]:
     return json.loads(state.read_text())["sessions"]
 
 
-def feedback(state: Path, *, hits: float, weight: float, session: str = SESSION):
+def feedback(state: Path, *, hits: float, weight: float, turns: int, session: str = SESSION):
     item = load_state(state)[f"sid:{session}"]
+    assert item["turns_seen"] == turns, item
+    assert item["turns_seen_semantics"] == "recorded", item
     assert math.isclose(item["ewma_hits"], hits, abs_tol=1e-12), item
     assert math.isclose(item["ewma_total"], weight, abs_tol=1e-12), item
     if weight:
@@ -155,13 +157,13 @@ def scenario(runtime: str, folder: Path) -> list:
             usage={"cache_read_tokens": 100}, request_id=0,
         )), reused=False, rid="0"))
         # First-turn observed_usage is un-attributable and must be ignored.
-        results.append(feedback(state, hits=0, weight=0))
+        results.append(feedback(state, hits=0, weight=0, turns=1))
 
         results.append(checked_decision(call(base, "/decide", row(
             turn=2, usage={"cache_read_tokens": 90, "cache_write_tokens": 10},
             request_id="mixed-hit",
         )), reused=True, rid="mixed-hit"))
-        results.append(feedback(state, hits=.27, weight=.3))
+        results.append(feedback(state, hits=.27, weight=.3, turns=2))
 
         # A later miss must be folded exactly once, even through a batch.
         status, data, batch_headers = call(base, "/decide", {"requests": [
@@ -172,8 +174,8 @@ def scenario(runtime: str, folder: Path) -> list:
         assert batch_headers.get("X-LLMRouter-Capabilities") == "allowed_pairs_v1"
         assert data["decisions"][0]["reused_session"] is True
         assert data["decisions"][1]["reused_session"] is False
-        results.append(feedback(state, hits=.189, weight=.51))
-        results.append(feedback(state, hits=0, weight=0, session="batch-new"))
+        results.append(feedback(state, hits=.189, weight=.51, turns=3))
+        results.append(feedback(state, hits=0, weight=0, turns=1, session="batch-new"))
 
         # A malformed later row cannot poison preceding session affinity, even
         # if the first row would have been valid and selected a model.
@@ -214,11 +216,11 @@ def scenario(runtime: str, folder: Path) -> list:
         results.append(checked_decision(call(base, "/decide", row(
             turn=4, usage={"cache_read_tokens": 100, "cache_write_tokens": 0},
         )), reused=True))
-        results.append(feedback(state, hits=.4323, weight=.657))
+        results.append(feedback(state, hits=.4323, weight=.657, turns=4))
         results.append(checked_decision(call(base, "/decide", row(
             "batch-new", turn=2,
         )), reused=True))
-        results.append(feedback(state, hits=0, weight=0, session="batch-new"))
+        results.append(feedback(state, hits=0, weight=0, turns=2, session="batch-new"))
         # Automatic-cache misses are learning evidence, not a second billing
         # bucket. Omitted write tokens must not imply a perfect hit rate.
         results.append(checked_decision(call(base, "/decide", row(
@@ -226,7 +228,7 @@ def scenario(runtime: str, folder: Path) -> list:
                            "cache_read_tokens": 20, "cache_write_tokens": 0,
                            "cache_miss_tokens": 80},
         )), reused=True))
-        results.append(feedback(state, hits=.36261, weight=.7599))
+        results.append(feedback(state, hits=.36261, weight=.7599, turns=5))
         # Explicit cache writes with a 1h subset use separate modeled rates.
         claude = {"allowed_models": ["claude-haiku-class"]}
         status, _, _ = call(base, "/decide", row("write-tier", constraints=claude))
@@ -237,7 +239,7 @@ def scenario(runtime: str, folder: Path) -> list:
                    "cache_write_tokens": 100, "cache_write_1h_tokens": 40},
         ))
         assert status == 200
-        results.append(feedback(state, hits=.2, weight=.3, session="write-tier"))
+        results.append(feedback(state, hits=.2, weight=.3, turns=2, session="write-tier"))
 
     events = [json.loads(line) for line in trace.read_text().splitlines()]
     usage = [event for event in events if event["event"] == "usage"]
@@ -263,7 +265,7 @@ def main() -> None:
         py = scenario("python", folder)
         js = scenario("node", folder)
         assert py == js, (py, js)
-        print("HTTP PARITY: Python and Node CLI sidecars agree on feedback, batch, validation, restart")
+        print("HTTP PARITY: Python and Node CLI sidecars agree on recorded turns, feedback, batch, validation, restart")
 
 
 if __name__ == "__main__":

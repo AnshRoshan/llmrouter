@@ -41,7 +41,10 @@ export class SessionPolicy {
     lastSeenNow;
     switchedAt = null;
     expiresAt = 0.0;
+    /** Recorded logical turns, or legacy lookup baseline + new records. */
     turnsSeen = 0;
+    /** Old snapshots counted lookups; preserve their number and provenance. */
+    turnsSeenSemantics = "recorded";
     prefixTokens = 0;
     /** Learned, not assumed: seeded by a prior, updated from usage counters. */
     observedCacheHitRate = null;
@@ -65,6 +68,10 @@ export class SessionPolicy {
     }
     get alreadySwitched() {
         return this.switchedAt !== null;
+    }
+    /** Advance one explicitly recorded logical turn, never a lookup. */
+    recordTurn() {
+        this.turnsSeen += 1;
     }
     /** Fold the provider's usage counters into an EWMA hit rate. */
     recordUsage(cacheReadTokens, cacheWriteTokens, alpha = 0.3) {
@@ -102,7 +109,12 @@ export class SessionStore {
         this.idleTtlS = idleTtlS;
         this.maxSessions = maxSessions;
     }
+    /** Compatibility alias for touch; never count a turn on lookup. */
     get(sessionKey, now = nowMonotonic()) {
+        return this.touch(sessionKey, now);
+    }
+    /** Check expiry and update LRU activity, but do not count or extend TTL. */
+    touch(sessionKey, now = nowMonotonic()) {
         const sess = this.sessions.get(sessionKey);
         if (!sess)
             return null;
@@ -111,7 +123,6 @@ export class SessionStore {
             return null;
         }
         sess.lastSeen = now;
-        sess.turnsSeen += 1;
         return sess;
     }
     put(session, now = nowMonotonic()) {
@@ -134,7 +145,7 @@ export class SessionStore {
     evict(sessionKey) {
         this.sessions.delete(sessionKey);
     }
-    /** Read without side effects (no turn counting, no TTL sweep). */
+    /** Read without side effects (no LRU touch, no expiry sweep). */
     peek(sessionKey) {
         return this.sessions.get(sessionKey) ?? null;
     }
