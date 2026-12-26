@@ -94,12 +94,23 @@ interface CaseMeta {
 }
 
 export function loadCases(path: string): { lineno: number; meta: CaseMeta; messages: Message[] }[] {
-  const raw = readFileSync(path, "utf8");
+  const raw = path === "-" ? readFileSync(0, "utf8") : readFileSync(path, "utf8");
   const cases: { lineno: number; meta: CaseMeta; messages: Message[] }[] = [];
   for (const [i, line] of raw.split("\n").entries()) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
-    const obj = JSON.parse(trimmed) as CaseMeta;
+    const lineno = i + 1;
+    let row: unknown;
+    try {
+      row = JSON.parse(trimmed);
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+      throw new Error(`line ${lineno}: invalid JSON`);
+    }
+    if (typeof row !== "object" || row === null || Array.isArray(row)) {
+      throw new Error(`line ${lineno}: expected a JSON object`);
+    }
+    const obj = row as CaseMeta;
     let messages: Message[];
     if (obj.messages) {
       // Content passes through UNCOERCED: a string stays a string and a
@@ -111,11 +122,11 @@ export function loadCases(path: string): { lineno: number; meta: CaseMeta; messa
     } else {
       const text = obj.text ?? obj.prompt;
       if (text === undefined) {
-        throw new Error(`line ${i + 1}: case needs 'messages' or 'text'`);
+        throw new Error(`line ${lineno}: case needs 'messages' or 'text'`);
       }
       messages = [new Message("user", text)];
     }
-    cases.push({ lineno: i + 1, meta: obj, messages });
+    cases.push({ lineno, meta: obj, messages });
   }
   return cases;
 }

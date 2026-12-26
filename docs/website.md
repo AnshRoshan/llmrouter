@@ -17,6 +17,22 @@ shareable fragment URLs. In particular, the existing public `#demo` bookmark
 opens the Playground and `#community` opens the contribution section. Check a
 fresh address-bar load as well as in-page navigation when changing these.
 
+### Check keyboard navigation and shared links
+
+1. With the local server above running, open `/website/#demo`, then try
+   `#community` and `#mission` in fresh tabs. Expect the Playground, the
+   contribution section and the project roadmap respectively.
+2. Open `/website/#reference/evidence` and follow the Command-line tools
+   link. Check that `#reference/cli` shows the CLI chapter, moves focus to
+   its heading and highlights only that chapter. Go Back to check that
+   Evaluation & evidence is selected again. Each navigation menu should mark just
+   Reference as the current page.
+3. At `/website/#quickstart`, Tab to the Runtime selector. Use Left from
+   the first tab to wrap to the last, then Right to return. Try End and
+   Home. Repeat on the Example selector. Each keystroke should move focus,
+   selection and the visible code together within that group, leaving the
+   other group unchanged.
+
 ## Two independent browser components
 
 - **Playground:** `website/demo.js` drives the real decision engine using

@@ -64,6 +64,10 @@ See [CI](.github/workflows/test.yml) and the relevant integration README for the
 - Maintain safe fork-based CI: don't expose credentials to untrusted contributions. Maintainers review before merging, especially changes to workflow permissions, authentication, billing and learning.
 - Follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+First-time contributors may see GitHub Actions waiting for maintainer approval.
+Maintainers use the [review and merge checklist](docs/MAINTAINER_PLAYBOOK.md)
+to review the exact revision, approve safe CI runs and merge tested changes.
+
 ## Licensing
 
 This repository uses the [Apache License 2.0](LICENSE), consistent with both packages. Submit only material you have the right to contribute under it; preserve applicable copyright, attribution and third-party license notices. Section 5 of Apache 2.0 explains the default terms for intentionally submitted contributions. Identify third-party material and its license in your pull request. If licensing is unclear, open a discussion in an issue before adding it. No separate CLA is required by this contribution guide.
