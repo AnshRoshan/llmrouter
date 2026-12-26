@@ -1,20 +1,19 @@
 """Cache-aware cost algebra.
 
-Every formula here is ported from the verified research scripts
-(`verify_08_switch_cost.py`, `verify_09_ttl_policy.py`) and the tests in
-`tests/test_economics.py` assert the same numbers those scripts assert. If you
-change a formula here, change the test — the numbers are the spec.
+Mirrored in the TypeScript decision engine. Tests assert the same-number
+examples and cross-provider migration correction (issue #46).
 
 Notation used throughout:
     c, c'   base input $/token, current model / target model
     w, w'   cache-write multiplier (tier-dependent)
-    r       cache-read multiplier
+    r, r'   cache-read multiplier, current / target model
     S       tokens in the shared prefix
-    N/T     total turns, R = turns remaining after a switch
+    N/T     inclusive turns, R = following reads AFTER the migration turn
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 
 from .pricing import CacheSemantics, PriceCard
 from .types import SegmentKind
@@ -38,17 +37,31 @@ TTL_5M_S = 300.0
 # --------------------------------------------------------------------------- #
 # Session prefix cost
 # --------------------------------------------------------------------------- #
-def prefix_cost(card: PriceCard, prefix_tokens: int, turns: int, ttl: str = "5m") -> float:
-    """Cost of a shared prefix over `turns` turns, staying on one model.
+def _prefix_rates(card: PriceCard, prefix_tokens: int | None,
+                  at_utc: datetime | None = None,
+                  ttl: str = "5m") -> tuple[float, float]:
+    """Effective USD/M for a warm read and a first cold write.
 
-    Turn 1 writes at the tier's write multiplier; turns 2..N read at read_mult.
+    Without an eligible reusable prefix, both are ordinary input. None
+    denotes the legacy helper's assumption that the prefix is eligible.
+    """
+    price = card.effective_input_per_mtok(at_utc)
+    if prefix_tokens is not None and not card.cache.can_cache(prefix_tokens):
+        return price, price
+    return price * card.cache.read_mult, price * card.cache.write_mult(ttl)
+
+
+def prefix_cost(card: PriceCard, prefix_tokens: int, turns: int, ttl: str = "5m",
+                *, at_utc: datetime | None = None) -> float:
+    """Modeled prefix cost over `turns` turns; freeze rates at the stamp.
+
+    Turn 1 is cold; turns 2..N can reuse the prefix only if cache-eligible.
+    This is prefix-only arithmetic (not a whole-task or invoice estimate).
     """
     if turns <= 0:
         return 0.0
-    sem = card.cache
-    w = sem.write_mult(ttl)
-    per_tok = card.input_per_mtok / 1_000_000
-    return prefix_tokens * per_tok * (w + (turns - 1) * sem.read_mult)
+    read, write = _prefix_rates(card, prefix_tokens, at_utc, ttl)
+    return prefix_tokens / 1_000_000 * (write + (turns - 1) * read)
 
 
 def session_cost_with_switch(
@@ -57,12 +70,13 @@ def session_cost_with_switch(
     prefix_tokens: int,
     total_turns: int,
     switch_at: int,
+    *,
+    at_utc: datetime | None = None,
 ) -> float:
-    """Direct summation: `switch_at` turns on `cur`, the remainder on `tgt`.
+    """Direct summation: `switch_at` turns on cur, the remainder on tgt.
 
-    Convention: `switch_at = k` means turns 1..k run on `cur` and k+1..N on `tgt`,
-    so R = total_turns - k. The assertion below exists because the research
-    draft got exactly this wrong and overstated the saving.
+    Convention: switch_at=k means turns 1..k are on cur and k+1..N on tgt.
+    The first request on each leg is cold. Rates are frozen at at_utc.
     """
     stay = switch_at
     remaining = total_turns - switch_at
@@ -70,24 +84,30 @@ def session_cost_with_switch(
         raise ValueError(
             f"switch_at={switch_at} inconsistent with total_turns={total_turns}"
         )
-    return prefix_cost(cur, prefix_tokens, stay) + prefix_cost(tgt, prefix_tokens, remaining)
+    return (prefix_cost(cur, prefix_tokens, stay, at_utc=at_utc)
+            + prefix_cost(tgt, prefix_tokens, remaining, at_utc=at_utc))
 
 
-def break_even_turns(cur: PriceCard, tgt: PriceCard) -> float:
-    """R* — turns needed for a one-way migration to pay for itself.
+def break_even_turns(cur: PriceCard, tgt: PriceCard,
+                     prefix_tokens: int | None = None, *,
+                     at_utc: datetime | None = None,
+                     current_cold: bool = False) -> float:
+    """R*: following reads AFTER the migration request needed for payback.
 
-        R* = (c'·w' − c·r) / ((c − c')·r)
+        R* = (target_cold - current_first) / (current_read - target_read)
 
-    Prices the migration against a *read* on the old model. Returns inf when the
-    target is not cheaper per turn (migration can never pay back).
+    Each model has its own effective input price/cache multipliers; if the
+    prefix is below that model's minimum, use ordinary input for both rates.
+    Current_first is usually a read (warm), but if known invalidated it is
+    a cold write. Return inf when the target is not cheaper per recurring
+    prefix read. This is a prefix-only model, not whole-request savings.
     """
-    r = cur.cache.read_mult
-    denom = (cur.input_per_mtok - tgt.input_per_mtok) * r
-    if denom <= 0:
+    cur_read, cur_write = _prefix_rates(cur, prefix_tokens, at_utc)
+    tgt_read, tgt_write = _prefix_rates(tgt, prefix_tokens, at_utc)
+    saving = cur_read - tgt_read
+    if saving <= 0:
         return float("inf")
-    num = tgt.input_per_mtok * tgt.cache.write_mult_5m - cur.input_per_mtok * r
-    return num / denom
-
+    return (tgt_write - (cur_write if current_cold else cur_read)) / saving
 
 @dataclass(frozen=True)
 class SwitchVerdict:
@@ -105,40 +125,47 @@ def evaluate_switch(
     prefix_tokens: int,
     turns_remaining: int,
     already_switched: bool = False,
+    *,
+    at_utc: datetime | None = None,
+    current_cold: bool = False,
 ) -> SwitchVerdict:
-    """Should we migrate a live session from `cur` to `tgt`?
+    """Evaluate one-way prefix amortization in an INCLUSIVE request horizon.
 
-    Three rules, in order:
-      1. **No oscillation.** A session that has already migrated once does not
-         migrate again. Four legs of A→B→A→B on a 50k prefix costs more than
-         never routing at all.
-      2. **Amortization.** The migration must pay back inside the turns left.
-      3. Otherwise **stranded** — we wanted to save money and could not. That
-         counter is a real, surfaced metric, not a silent no-op.
+    The migration request itself is counted in turns_remaining. For a warm
+    current prefix, keeping it over N requests costs N*current_read; switching
+    costs target_write + (N-1)*target_read. With current_cold, compare the
+    current first write instead. R* denotes following reads, not N. Rates are
+    frozen at the decision timestamp; future rates, non-prefix tokens and
+    quality/latency differences are not modeled in this guard.
     """
     if already_switched:
         return SwitchVerdict(False, 0.0, turns_remaining, 0.0, 0.0,
                              "no-oscillation lock: session already migrated once")
 
-    r_star = break_even_turns(cur, tgt)
-    if r_star == float("inf"):
-        return SwitchVerdict(False, r_star, turns_remaining, 0.0, 0.0,
-                             "target is not cheaper per turn")
+    cur_read, cur_write = _prefix_rates(cur, prefix_tokens, at_utc)
+    tgt_read, tgt_write = _prefix_rates(tgt, prefix_tokens, at_utc)
+    saving = cur_read - tgt_read
+    if saving <= 0:
+        return SwitchVerdict(False, float("inf"), turns_remaining, 0.0, 0.0,
+                             "target is not cheaper per warm prefix turn")
 
-    per_tok = cur.input_per_mtok / 1_000_000
-    one_time = prefix_tokens * (
-        tgt.input_per_mtok / 1_000_000 * tgt.cache.write_mult_5m
-        - cur.input_per_mtok / 1_000_000 * cur.cache.read_mult
-    )
-    per_turn = (cur.input_per_mtok - tgt.input_per_mtok) * cur.cache.read_mult / 1_000_000
-    per_turn *= prefix_tokens
+    overhead = tgt_write - (cur_write if current_cold else cur_read)
+    r_star = overhead / saving
+    scale = prefix_tokens / 1_000_000
+    one_time = scale * overhead
+    per_turn = scale * saving
 
-    if turns_remaining >= r_star:
+    following = max(0, turns_remaining - 1)
+    recovered = following * saving
+    # Compare the direct monetary difference, allowing only floating-point
+    # roundoff at exact payback (e.g. .3-.25), not a whole-turn approximation.
+    pays_back = recovered >= overhead or abs(recovered - overhead) <= (
+        1e-12 * max(abs(recovered), abs(overhead)))
+    if turns_remaining > 0 and pays_back:
         return SwitchVerdict(True, r_star, turns_remaining, one_time, per_turn,
-                             f"amortizes in {r_star:.2f} turns, {turns_remaining} left")
+                             f"amortizes in {r_star:.2f} following turns, {following} left after migration")
     return SwitchVerdict(False, r_star, turns_remaining, one_time, per_turn,
-                         f"stranded: needs {r_star:.2f} turns, only {turns_remaining} left")
-
+                         f"stranded: needs {r_star:.2f} following turns, only {following} left after migration")
 
 # --------------------------------------------------------------------------- #
 # TTL tier policy

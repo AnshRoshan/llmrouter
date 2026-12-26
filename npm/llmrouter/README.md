@@ -49,7 +49,11 @@ execute/failover/learn loop.
   `switch_cost` term (the cache you throw away by leaving) and an
   `affinity_bonus` (a prior updated from observed cache usage when available).
 - **Session stickiness** via rendezvous hashing with a no-oscillation lock:
-  a migration must pay back in `R* = (c'·w' − c·r) / ((c − c')·r)` turns.
+  a migration's modeled cache-prefix cost must pay back in
+  `R* = (c'·w' − c·r) / (c·r − c'·r')` following reads after the migration
+  request. Use each model's cached price (ordinary input below its minimum),
+  and count the migration request in the estimated inclusive horizon. This
+  is prefix-only modeled arithmetic, not a provider invoice or task saving.
 - **TTL per prompt segment**: where mixed tiers are supported, longer TTL for
   stable segments and shorter TTL for history can be recommended.
 - **Rule F**: tool-schema or image drift inside a session scores every

@@ -75,9 +75,11 @@ tokens. Cache behaviour differs *per model family*, not just per model.
 
 > ⚠️ **CORRECTED in `08-session-stickiness-and-entry-intent.md` §8.1 / §8.3.** Stated as an
 > absolute, Rule B is false: OpenAI charges **no cache-write premium** (pre-GPT-5.6), so migrating
-> onto an OpenAI-backed model costs *nothing* in cache-write terms — the verified break-even is
-> **0.8 turns**, inside a single turn. The correct rule is *"never **oscillate**; evaluate a one-way
-> migration against the `R*` amortization test in `08` §8.3."* The instinct (task boundaries, not
+> onto such a model pays ordinary input for the cold prefix, not zero. Issue #46 corrects the
+> illustrative break-even: 0.8 **following reads** when both models have a 0.1 multiplier (2
+> inclusive requests); 4 following reads for the target's 0.5 multiplier (5 inclusive requests).
+> The correct rule is *"never **oscillate**; evaluate a one-way migration against the `R*`
+> amortization test in `08` §8.3."* The instinct (task boundaries, not
 > turn boundaries) survives; the absolute does not.
 
 > **Rule C — Cache state is a first-class routing signal.**

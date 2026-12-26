@@ -46,9 +46,11 @@
    "collapse to similar performance" phrasing is LLMRouterBench's and is now attributed correctly.
 3. **`07` Rule B ("never switch model mid-session for cost reasons alone") is false as an absolute.**
    Re-verifying cache pricing on 2026-09-12 established that **OpenAI charges no cache-write premium**
-   (pre-GPT-5.6), so a migration onto an OpenAI-backed model costs nothing in write terms — break-even
-   **0.8 turns**. Rule B is annotated in place; the corrected rule (never *oscillate*; use the `R*`
-   amortization test) is in `08` §8.1/§8.3.
+   (pre-GPT-5.6). Issue #46 corrects the subsequent arithmetic: a cold write still costs ordinary
+   input, and 0.8 is the number of **following** reads for the illustrative equal-0.1 case (2
+   inclusive requests). For a 0.5 target read multiplier it is 4 following reads (5 inclusive).
+   Rule B remains an amortization/no-oscillation rule, with model-specific read discounts in
+   `08` §8.3.
 4. **`07` §7.1's "OpenAI 50% cache discount" is stale.** It is right for gpt-4o / gpt-4.1 and wrong for
    GPT-5.4 / 5.5, which are at 90% — matching Anthropic. `discount_pct` must be per-model, not
    per-provider. Corrected in `08` §8.1.
