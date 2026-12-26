@@ -154,17 +154,17 @@ export class PolicyEngine {
   // the decision
   // ------------------------------------------------------------------ //
   decide(req: RoutingRequest, now: number = nowMonotonic(),
-        atUtc: Date | null = null): Decision {
+        atUtc: Date | null = null, useSession = true): Decision {
     this.validateAllowedPairs(req);
     if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
       throw new Error("allowed_pairs explicitly empty; no eligible routes");
     }
-    this.decisionCount += 1;
+    if (useSession) this.decisionCount += 1;
     const reasons: string[] = [];
     const w = this.config.weights;
 
     // ---- 1. workload class (Path A then Path B) -------------------------
-    const signal = this.resolver.resolve(req);
+    const signal = this.resolver.resolve(req, useSession);
     const workload = signal.workload;
     reasons.push(`workload=${workload} via ${signal.source}: ${signal.reason}`);
 
@@ -193,7 +193,7 @@ export class PolicyEngine {
     // ---- 3. affinity ------------------------------------------------------
     const affinityEnabled = prefixTokens >= this.config.minPrefixTokensForAffinity;
     let prior = affinityEnabled ? affinityPrior(workload, gapS) : 0.0;
-    const session = this.sessions.get(stickyKey, now);
+    const session = useSession ? this.sessions.get(stickyKey, now) : null;
     const pinnedModel = session?.pinnedModel ?? null;
     const pinnedBackend = session?.pinnedBackend ?? null;
     const turnsRemaining = Math.max(1, turns - (session?.turnsSeen ?? 0));
