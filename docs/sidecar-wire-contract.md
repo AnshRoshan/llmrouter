@@ -132,6 +132,14 @@ When enabled, both health and same-response capability header advertise
 `constraints.allowed_pairs`, 1–128 character opaque string `request_id`
 containing only ASCII letters, digits, period, underscore, colon and hyphen).
 No batch, legacy `observed_usage`, or client-controlled scope may be included.
+Both v2 endpoints require strict UTF-8 JSON: duplicate object keys anywhere in
+the raw body (including escaped spellings of the same key), nonfinite numeric
+constants, numbers that overflow to infinity, and more than 128 nested
+JSON object/array levels are rejected before a plan,
+ledger receipt or trace record is created. Malformed v2 JSON returns a generic
+400 error without input excerpts. The legacy v1 parser retains its historical
+duplicate-key behavior for compatibility; do not intentionally send ambiguous
+payloads in either version.
 The server replies with the normal plan plus a router-generated `decision_id`,
 `request_id`, and `session_learning: false`. It uses only the actually returned
 candidate pairs as the ledger's authorized set; do not execute a filtered-out
