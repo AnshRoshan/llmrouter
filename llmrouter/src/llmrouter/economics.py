@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from math import isfinite
 
 from .pricing import CacheSemantics, PriceCard
 from .types import SegmentKind
@@ -39,28 +40,49 @@ TTL_5M_S = 300.0
 # --------------------------------------------------------------------------- #
 def _prefix_rates(card: PriceCard, prefix_tokens: int | None,
                   at_utc: datetime | None = None,
-                  ttl: str = "5m") -> tuple[float, float]:
+                  ttl: str = "5m", *,
+                  write_1h_tokens: int = 0,
+                  cost_factor: float = 1.0) -> tuple[float, float]:
     """Effective USD/M for a warm read and a first cold write.
 
     Without an eligible reusable prefix, both are ordinary input. None
     denotes the legacy helper's assumption that the prefix is eligible.
     """
-    price = card.effective_input_per_mtok(at_utc)
+    if not isfinite(cost_factor) or cost_factor < 0:
+        raise ValueError("cost_factor must be finite and nonnegative")
+    if (not isinstance(write_1h_tokens, int) or write_1h_tokens < 0
+            or (write_1h_tokens and (prefix_tokens is None
+                                    or write_1h_tokens > prefix_tokens
+                                    or "1h" not in card.cache.ttl_options))):
+        raise ValueError("invalid 1h write token count for this prefix/card")
+    price = card.effective_input_per_mtok(at_utc) * cost_factor
     if prefix_tokens is not None and not card.cache.can_cache(prefix_tokens):
         return price, price
-    return price * card.cache.read_mult, price * card.cache.write_mult(ttl)
+    write_mult = card.cache.write_mult(ttl)
+    if write_1h_tokens:
+        # Model the recommended 1h segments and 5m remainder, not an
+        # actual provider's cache layout or bill.
+        fraction = write_1h_tokens / prefix_tokens
+        write_mult = ((1 - fraction) * card.cache.write_mult("5m")
+                      + fraction * card.cache.write_mult("1h"))
+    return price * card.cache.read_mult, price * write_mult
 
 
 def prefix_cost(card: PriceCard, prefix_tokens: int, turns: int, ttl: str = "5m",
-                *, at_utc: datetime | None = None) -> float:
+                *, at_utc: datetime | None = None,
+                write_1h_tokens: int = 0,
+                cost_factor: float = 1.0) -> float:
     """Modeled prefix cost over `turns` turns; freeze rates at the stamp.
 
-    Turn 1 is cold; turns 2..N can reuse the prefix only if cache-eligible.
-    This is prefix-only arithmetic (not a whole-task or invoice estimate).
+    Turn 1 is cold; turns 2..N assume warm reads only if cache-eligible.
+    With write_1h_tokens > 0, mix 1h and 5m writes; otherwise use ttl.
+    The backend cost factor scales both. This is modeled prefix arithmetic,
+    not a whole-task or invoice estimate.
     """
     if turns <= 0:
         return 0.0
-    read, write = _prefix_rates(card, prefix_tokens, at_utc, ttl)
+    read, write = _prefix_rates(card, prefix_tokens, at_utc, ttl,
+                                write_1h_tokens=write_1h_tokens, cost_factor=cost_factor)
     return prefix_tokens / 1_000_000 * (write + (turns - 1) * read)
 
 
@@ -91,19 +113,28 @@ def session_cost_with_switch(
 def break_even_turns(cur: PriceCard, tgt: PriceCard,
                      prefix_tokens: int | None = None, *,
                      at_utc: datetime | None = None,
-                     current_cold: bool = False) -> float:
+                     current_cold: bool = False,
+                     cur_write_1h_tokens: int = 0,
+                     tgt_write_1h_tokens: int = 0,
+                     cur_cost_factor: float = 1.0,
+                     tgt_cost_factor: float = 1.0) -> float:
     """R*: following reads AFTER the migration request needed for payback.
 
         R* = (target_cold - current_first) / (current_read - target_read)
 
     Each model has its own effective input price/cache multipliers; if the
     prefix is below that model's minimum, use ordinary input for both rates.
-    Current_first is usually a read (warm), but if known invalidated it is
-    a cold write. Return inf when the target is not cheaper per recurring
-    prefix read. This is a prefix-only model, not whole-request savings.
+    Pair rates use the backend cost factor, with cold writes weighted by
+    the recommended 1h token count (zero by default). Current_first is
+    usually a read (warm), but if known invalidated it is a cold write.
+    Return inf when the target is not cheaper per recurring prefix read. This is a prefix-only model, not whole-request savings.
     """
-    cur_read, cur_write = _prefix_rates(cur, prefix_tokens, at_utc)
-    tgt_read, tgt_write = _prefix_rates(tgt, prefix_tokens, at_utc)
+    cur_read, cur_write = _prefix_rates(cur, prefix_tokens, at_utc,
+                                        write_1h_tokens=cur_write_1h_tokens,
+                                        cost_factor=cur_cost_factor)
+    tgt_read, tgt_write = _prefix_rates(tgt, prefix_tokens, at_utc,
+                                        write_1h_tokens=tgt_write_1h_tokens,
+                                        cost_factor=tgt_cost_factor)
     saving = cur_read - tgt_read
     if saving <= 0:
         return float("inf")
@@ -128,6 +159,10 @@ def evaluate_switch(
     *,
     at_utc: datetime | None = None,
     current_cold: bool = False,
+    cur_write_1h_tokens: int = 0,
+    tgt_write_1h_tokens: int = 0,
+    cur_cost_factor: float = 1.0,
+    tgt_cost_factor: float = 1.0,
 ) -> SwitchVerdict:
     """Evaluate one-way prefix amortization in an INCLUSIVE request horizon.
 
@@ -135,15 +170,21 @@ def evaluate_switch(
     current prefix, keeping it over N requests costs N*current_read; switching
     costs target_write + (N-1)*target_read. With current_cold, compare the
     current first write instead. R* denotes following reads, not N. Rates are
-    frozen at the decision timestamp; future rates, non-prefix tokens and
-    quality/latency differences are not modeled in this guard.
+    frozen at the decision timestamp. Each pair's backend factor scales
+    its rates; recommended 1h tokens use that tier, the remainder 5m.
+    Following turns assume warm reads. Future rates/expiry, non-prefix
+    tokens and quality/latency/task efficiency are not modeled here.
     """
     if already_switched:
         return SwitchVerdict(False, 0.0, turns_remaining, 0.0, 0.0,
                              "no-oscillation lock: session already migrated once")
 
-    cur_read, cur_write = _prefix_rates(cur, prefix_tokens, at_utc)
-    tgt_read, tgt_write = _prefix_rates(tgt, prefix_tokens, at_utc)
+    cur_read, cur_write = _prefix_rates(cur, prefix_tokens, at_utc,
+                                        write_1h_tokens=cur_write_1h_tokens,
+                                        cost_factor=cur_cost_factor)
+    tgt_read, tgt_write = _prefix_rates(tgt, prefix_tokens, at_utc,
+                                        write_1h_tokens=tgt_write_1h_tokens,
+                                        cost_factor=tgt_cost_factor)
     saving = cur_read - tgt_read
     if saving <= 0:
         return SwitchVerdict(False, float("inf"), turns_remaining, 0.0, 0.0,

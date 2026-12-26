@@ -167,7 +167,7 @@ npm install llmrouter</pre>
 
   <div class="container">
     <dl class="rail" aria-label="Illustrative economics and savings research target">
-      <div class="rail-cell"><dt class="mono">R&#42;</dt><dd><span class="rail-num tnum">4.75</span><span class="rail-unit">follow-ups</span><span class="rail-desc">sonnet&rarr;haiku, same read multiplier; 6 total requests</span></dd></div>
+      <div class="rail-cell"><dt class="mono">R&#42;</dt><dd><span class="rail-num tnum">4.75</span><span class="rail-unit">follow-ups</span><span class="rail-desc">sonnet&rarr;haiku, 5m write, unit backend factors; 6 total requests</span></dd></div>
       <div class="rail-cell"><dt class="mono">E&#42;</dt><dd><span class="rail-num tnum">0.652</span><span class="rail-unit">p</span><span class="rail-desc">one expiry already justifies the 1-hour tier</span></dd></div>
       <div class="rail-cell"><dt class="mono">drift</dt><dd><span class="rail-num tnum">$0.75&nbsp;&gt;&nbsp;$0.62</span><span class="rail-desc">oscillating A&rarr;B&rarr;A costs more than staying put</span></dd></div>
       <div class="rail-cell"><dt class="mono">savings target</dt><dd><span class="rail-num tnum">30&ndash;40<span class="rail-unit">%</span></span><span class="rail-desc">research hypothesis, not measured llmrouter savings</span></dd></div>
@@ -415,9 +415,9 @@ TEST CARDS (QA-007): For sandbox verification use 4000000000000002 (declined), 4
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4h6l-1 6 3 3H7l3-3-1-6Z"/><path d="M12 13v7"/></svg></span><span class="pc-n mono">01</span></div>
         <h3>Cache-first stickiness</h3>
-        <p>Stay on a pair until migration pays back within the remaining requests, including the first cold request.</p>
+        <p>Stay on an eligible pair unless modeled prefix migration pays back within the remaining requests. Cold writes use recommended TTL tiers and each backend’s price factor; following turns assume warm reads.</p>
         <code class="pc-mono">R&#42; = (c'w' &minus; cr) / (cr &minus; c'r')</code>
-        <span class="pc-v">4.75 follow-ups <em>6 total, sonnet&rarr;haiku</em></span>
+        <span class="pc-v">4.75 follow-ups <em>6 total, 5m, sonnet&rarr;haiku</em></span>
       </article>
       <article class="plate policy-card reveal">
         <div class="pc-top"><span class="pc-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="5" rx="2.5"/><rect x="3" y="14" width="10" height="5" rx="2.5"/></svg></span><span class="pc-n mono">02</span></div>

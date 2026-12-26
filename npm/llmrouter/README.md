@@ -51,9 +51,12 @@ execute/failover/learn loop.
 - **Session stickiness** via rendezvous hashing with a no-oscillation lock:
   a migration's modeled cache-prefix cost must pay back in
   `R* = (c'·w' − c·r) / (c·r − c'·r')` following reads after the migration
-  request. Use each model's cached price (ordinary input below its minimum),
-  and count the migration request in the estimated inclusive horizon. This
-  is prefix-only modeled arithmetic, not a provider invoice or task saving.
+  request. Use each viable pair's effective price and backend cost factor
+  (ordinary input below its cache minimum); cold writes weight the same 1h/5m
+  segment recommendation returned for that candidate. Count the migration
+  request in the estimated inclusive horizon. Following turns assume warm
+  reads at decision-time rates, not predicted future expiry, full task cost
+  or an actual invoice.
 - **TTL per prompt segment**: where mixed tiers are supported, longer TTL for
   stable segments and shorter TTL for history can be recommended.
 - **Rule F**: tool-schema or image drift inside a session scores every

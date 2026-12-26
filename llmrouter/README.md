@@ -150,12 +150,19 @@ routing at all**. A one-way migration is evaluated against
 R* = (c'·w' − c·r) / (c·r − c'·r')     # additional reads after migration
 ```
 
-Each model uses its own effective input price and cache-read multiplier (r/r').
-With a warm eligible prefix, the numerator compares the target's cold write
-with the current read; evaluate the **inclusive** remaining request count minus
-the migration request against R*. With bundled illustrative rates, Sonnet-class
-to Haiku-class needs **4.75 following reads** (six total requests), while the
-same switch onto `gpt-mini-class` needs **2.00 following reads** (three total).
+Each pair uses its own effective input price (including that backend's
+`cost_factor`) and cache-read multiplier (r/r'). The cold-write multiplier w'
+weights the candidate's recommended 1h segment tokens and 5m remainder.
+The same TTL recommendation is returned if that candidate is selected. A
+warm eligible prefix compares the target's cold write with the current read;
+if the viable stay pair is cold, compare both first writes. Evaluate the
+**inclusive** remaining request count minus the migration request against R*.
+With illustrative model rates, unit backend factors and 5m writes,
+Sonnet-class to Haiku-class needs **4.75 following reads** (six total requests),
+while the same switch onto `gpt-mini-class` needs **2.00 following reads**
+(three total). On a synthetic 50k prefix with $3/M and $1/M input, .1 read
+multipliers and six total requests, staying warm costs $0.09; switching with
+5m writes costs $0.0875, while all-1h writes cost $0.125 and do not amortize.
 A cheaper list price or no write premium does not make migration free: a
 target's warmed rate can still exceed the current model. Below a model's
 cache minimum, ordinary input rates replace cached rates. With a time stamp,
@@ -163,11 +170,14 @@ the calculation freezes effective rates at that instant.
 
 If a migration cannot pay back the modeled prefix cost within the estimated
 horizon, the router stays pinned and increments a **`stranded`** counter.
-This estimate does not establish whole-task savings: fresh input, generated
-output, quality, later price changes and the gateway's actual execution/billing
-can differ. Legacy session counters provide an estimated rather than exact
-remaining horizon (issue #45). Forced eligible-route failover remains
-independent of the cost amortization lock.
+This is a deterministic prefix estimate, not a whole-task or invoice claim:
+following turns assume warm reads, the selected TTL is a recommendation (not
+observed provider cache layout), and future expiry, rates, fresh input,
+output, task-efficiency/rework, quality and actual billing can differ.
+The expected turn count is a forecast, not a guarantee; loaded legacy
+snapshots preserve their approximate historical turn count (see [turn
+accounting](../docs/session-turn-accounting.md)). Forced eligible-route
+failover remains independent of the cost amortization lock.
 
 ### 4. TTL chosen per prompt segment
 

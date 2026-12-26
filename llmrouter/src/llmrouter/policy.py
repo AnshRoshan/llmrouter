@@ -403,12 +403,26 @@ class PolicyEngine:
         # ---- 4. score every (model, backend) pair ---------------------- #
         scored: list[ScoredCandidate] = []
         over_budget: list[ScoredCandidate] = []
+        segments = self.segment_tokens(req, prefix_tokens)
+        ttl_plans: dict[str, dict[SegmentKind, str]] = {}
+        long_tokens: dict[str, int] = {}
         for card in self.prices.all():
             if card.model_id not in allowed:
                 continue
             if not self._passes_hard_constraints(card, req, workload,
                                                  total_tokens, features):
                 continue
+
+            # Reuse this exact recommendation for candidate migration pricing
+            # and the final selected decision.
+            sem = card.cache
+            plan = {kind: ttl for kind, ttl in economics.choose_ttl_by_segment(
+                sem, segments, gap_s, gen_s
+            ).items() if ttl in sem.ttl_options}
+            ttl_plans[card.model_id] = plan
+            long_tokens[card.model_id] = min(prefix_tokens, sum(
+                segments[kind] for kind, ttl in plan.items() if ttl == "1h"
+            ))
 
             for backend in self.backends.available_for(card.model_id, now):
                 if not req.constraints.allows_pair(card.model_id, backend.backend_id):
@@ -446,9 +460,12 @@ class PolicyEngine:
                 switch_cost = 0.0
                 if (session is not None and not is_warm and cache_eligible
                         and not rule_f_invalidated):
-                    switch_cost = self._switch_cost(
-                        session, card, prefix_tokens, workload, at_utc
-                    )
+                    if workload != WorkloadClass.BATCH:
+                        switch_cost = economics.prefix_cost(
+                            card, prefix_tokens, 1, at_utc=at_utc,
+                            write_1h_tokens=long_tokens[card.model_id],
+                            cost_factor=backend.cost_factor,
+                        )
 
                 quality = self._quality(card, workload, features)
 
@@ -555,17 +572,37 @@ class PolicyEngine:
                     f"{qualifier}backend (not a cost-driven switch)"
                 )
             if wants_switch and not forced:
-                cur = self.prices.get(session.pinned_model)
-                tgt = best.card
-                if cur is not None and tgt is not None:
+                # Resolve the actual eligible pair we would stay on, including
+                # the same-model overflow path. A discarded/stale pinned
+                # backend's price is not a viable counterfactual.
+                stay_options = [s for s in scored
+                                if s.candidate.model_id == session.pinned_model]
+                stay_id = pick_backend(
+                    sticky_key,
+                    [b.backend_id for b in self.backends.available_for(session.pinned_model, now)
+                     if req.constraints.allows_pair(session.pinned_model, b.backend_id)],
+                    current=session.pinned_backend,
+                )
+                stay = next((s for s in stay_options if s.backend.backend_id == stay_id),
+                            stay_options[0] if stay_options else None)
+                if stay is None:
+                    switched = True
+                    session.switched_at = now
+                    reasons.append(
+                        f"pinned {session.pinned_model} produced no viable candidate; "
+                        f"fell back to {chosen_model}"
+                    )
+                else:
                     verdict = economics.evaluate_switch(
-                        cur, tgt, prefix_tokens, turns_remaining,
+                        stay.card, best.card, prefix_tokens, turns_remaining,
                         already_switched=session.already_switched,
                         at_utc=at_utc,
-                        current_cold=rule_f_invalidated or not any(
-                            (s.candidate.model_id, s.candidate.backend_id)
-                            == (session.pinned_model, session.pinned_backend) for s in scored
-                        ),
+                        current_cold=(rule_f_invalidated
+                                      or stay.backend.backend_id != session.pinned_backend),
+                        cur_write_1h_tokens=long_tokens[stay.card.model_id],
+                        tgt_write_1h_tokens=long_tokens[best.card.model_id],
+                        cur_cost_factor=stay.backend.cost_factor,
+                        tgt_cost_factor=best.backend.cost_factor,
                     )
                     if verdict.should_switch:
                         switched = True
@@ -577,13 +614,7 @@ class PolicyEngine:
                             session.stranded_count += 1
                         # Stay pinned — the migration cannot pay back.
                         chosen_model = session.pinned_model
-                        chosen_backend = pick_backend(
-                            sticky_key,
-                            [b.backend_id for b in
-                             self.backends.available_for(chosen_model, now)
-                             if req.constraints.allows_pair(chosen_model, b.backend_id)],
-                            current=session.pinned_backend,
-                        ) or session.pinned_backend
+                        chosen_backend = stay.backend.backend_id
                         reasons.append(f"staying pinned: {verdict.reason}")
             else:
                 # Same model: keep the backend sticky, overflow accepts the miss.
@@ -624,11 +655,7 @@ class PolicyEngine:
         # ---- 7. TTL uses the actual selected model --------------------- #
         # A sticky or fallback choice can differ from the ranked leader.
         sem = self.prices.require(final.model_id).cache
-        ttl_by_segment = {
-            key: ttl for key, ttl in economics.choose_ttl_by_segment(
-                sem, self.segment_tokens(req, prefix_tokens), gap_s, gen_s
-            ).items() if ttl in sem.ttl_options
-        }
+        ttl_by_segment = ttl_plans[final.model_id]
         if sem.supports_mixed_ttl and any(v == "1h" for v in ttl_by_segment.values()):
             reasons.append(
                 f"mixed TTL: {', '.join(k.value + '=' + v for k, v in ttl_by_segment.items())}"
@@ -715,14 +742,6 @@ class PolicyEngine:
         queue = h.in_flight * 5.0
         cold = backend.cold_start_risk * 2000.0
         return base + queue + cold
-
-    def _switch_cost(self, session: SessionPolicy, tgt: PriceCard,
-                     prefix_tokens: int, workload: WorkloadClass,
-                     at_utc: datetime | None = None) -> float:
-        """Modeled cold-write charge on the eligible target prefix."""
-        if workload == WorkloadClass.BATCH:
-            return 0.0
-        return tgt.cache_write_cost(prefix_tokens, "5m", at_utc=at_utc)
 
     def segment_tokens(self, req: RoutingRequest,
                         prefix_tokens: int) -> dict[SegmentKind, int]:
