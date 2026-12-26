@@ -41,6 +41,7 @@ const CAPABILITY_HEADER = "X-LLMRouter-Capabilities";
 const OUTCOME_SCOPE = "authenticated-gateway";
 /** Simultaneous open connections before the server refuses new ones. */
 const MAX_CONNECTIONS = 256;
+const DEFAULT_READ_TIMEOUT_S = 15;
 
 export interface Sidecar {
   server: Server;
@@ -82,19 +83,52 @@ export function buildEngine(
 
 function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
+    req.on("aborted", () => reject(new Error("incomplete request body")));
+    req.on("error", () => reject(new Error("incomplete request body")));
+    const header = req.headers["content-length"];
+    let expected: number | null = null;
+    if (header !== undefined) {
+      if (typeof header !== "string" || !/^[0-9]{1,20}$/.test(header)) {
+        reject(new Error("invalid content-length"));
+        return;
+      }
+      expected = Number(header);
+      if (!Number.isSafeInteger(expected) || expected <= 0 || expected > MAX_BODY_BYTES) {
+        reject(new Error("body must be 10MB or less"));
+        return;
+      }
+    }
     const chunks: Buffer[] = [];
     let size = 0;
+    let tooLarge = false;
     req.on("data", (c: Buffer) => {
+      if (tooLarge) return;
       size += c.length;
       if (size > MAX_BODY_BYTES) {
-        reject(new Error("body too large"));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        // Discard the rest without buffering. The handler sends a bounded
+        // error response with Connection: close, rather than destroying the
+        // socket before the gateway receives a response.
+        reject(new Error("body must be 10MB or less"));
         return;
       }
       chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (tooLarge) return;
+      if (expected !== null && expected !== size) {
+        reject(new Error("incomplete request body"));
+        return;
+      }
+      // Match Python's strict UTF-8 decoding. Buffer.toString silently
+      // substitutes U+FFFD for invalid bytes, masking invalid input.
+      try {
+        resolve(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+      } catch {
+        reject(new Error("invalid UTF-8"));
+      }
+    });
   });
 }
 
@@ -460,8 +494,18 @@ export function createDecideServer(options: {
   traceRedact?: boolean;
   engine?: PolicyEngine;
   maxConnections?: number;
+  readTimeoutS?: number;
   outcomeLedger?: OutcomeLedger | null;
 } = {}): Sidecar {
+  const maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
+  const readTimeoutS = options.readTimeoutS ?? DEFAULT_READ_TIMEOUT_S;
+  if (!Number.isSafeInteger(maxConnections) || maxConnections < 1 || maxConnections > 65536) {
+    throw new Error("max_connections must be an integer between 1 and 65536");
+  }
+  if (!Number.isFinite(readTimeoutS) || readTimeoutS < .05 || readTimeoutS > 3600) {
+    throw new Error("read_timeout_s must be a number between 0.05 and 3600");
+  }
+  const readTimeoutMs = Math.ceil(readTimeoutS * 1000);
   const outcomeLedger = options.outcomeLedger ?? null;
   if (outcomeLedger && !options.token) {
     throw new Error("outcomes v2 requires an authenticated gateway token");
@@ -530,10 +574,12 @@ export function createDecideServer(options: {
         if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
           throw new Error("body must be a JSON object");
         }
-      } catch (err) {
-        return send(res, 400, {
-          error: `invalid JSON: ${err instanceof Error ? err.message : err}`,
-        });
+      } catch {
+        if (req.aborted || res.destroyed || res.writableEnded) return;
+        // Never echo the parser's input snippets or keep a malformed/oversize
+        // request alive on a reusable gateway connection.
+        req.resume();
+        return send(res, 400, { error: "invalid JSON or request body" }, { connection: "close" });
       }
       if (outcomeLedger && path === "/decide/v2") {
         return decideV2(engine, outcomeLedger, payload, res, trace, capabilities);
@@ -579,10 +625,17 @@ export function createDecideServer(options: {
       `refusing to bind ${host} without a token: pass token (or bind 127.0.0.1)`,
     );
   }
-  const server = createServer(handler);
-  // Resource-exhaustion guard: shed connections past the cap instead of
-  // queueing them (the gateway retries us, not waits).
-  server.maxConnections = options.maxConnections ?? MAX_CONNECTIONS;
+  const server = createServer({
+    headersTimeout: readTimeoutMs,
+    requestTimeout: readTimeoutMs,
+    // Node's default checks every 30 seconds, which would defeat a small
+    // configured request deadline. Keep checks bounded and more frequent.
+    connectionsCheckingInterval: Math.max(25, Math.min(1000, Math.ceil(readTimeoutMs / 2))),
+  }, handler);
+  // Shed excess sockets before parsing and close idle/slow readers. Node's
+  // header/request timeouts also cover clients dripping bytes below idle TTL.
+  server.maxConnections = maxConnections;
+  server.setTimeout(readTimeoutMs, (sock) => sock.destroy());
   sidecar = {
     server, engine,
     statePath: options.statePath ?? null,
@@ -629,7 +682,7 @@ export function serveMain(argv: string[]): number {
       (!fleetConfigPath || fleetConfigPath.startsWith("--")))) {
     throw new Error("--fleet-config requires one JSON file");
   }
-  const outcomeNumber = (flag: string, fallback: number): number => {
+  const numericOption = (flag: string, fallback: number): number => {
     const value = get(flag);
     if (argv.includes(`--${flag}`) && value === undefined) {
       throw new Error(`missing value for --${flag}`);
@@ -637,14 +690,16 @@ export function serveMain(argv: string[]): number {
     return Number(value ?? fallback);
   };
   const outcomeLedger = argv.includes("--outcomes-v2") ? new OutcomeLedger({
-    ttl_s: outcomeNumber("outcomes-ttl-s", 3600),
-    max_decisions: outcomeNumber("outcomes-max-decisions", 1024),
-    max_pairs: outcomeNumber("outcomes-max-pairs", 64),
-    max_attempts: outcomeNumber("outcomes-max-attempts", 16),
+    ttl_s: numericOption("outcomes-ttl-s", 3600),
+    max_decisions: numericOption("outcomes-max-decisions", 1024),
+    max_pairs: numericOption("outcomes-max-pairs", 64),
+    max_attempts: numericOption("outcomes-max-attempts", 16),
   }) : null;
   const sc = createDecideServer({
     host,
     outcomeLedger,
+    maxConnections: numericOption("max-connections", MAX_CONNECTIONS),
+    readTimeoutS: numericOption("read-timeout-s", DEFAULT_READ_TIMEOUT_S),
     token: get("token") ?? null,
     qualityModelPath: get("quality-model") ?? null,
     fleetConfigPath: fleetConfigPath ?? null,

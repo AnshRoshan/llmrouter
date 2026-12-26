@@ -31,8 +31,12 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import re
+import socket
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Mapping
 
@@ -60,6 +64,9 @@ _USAGE_COUNTERS = ("input_tokens", "output_tokens", "cache_read_tokens",
 _OPTIONAL_COUNTERS = ("cache_miss_tokens", "cache_write_1h_tokens")
 # Concurrent in-flight requests before shedding load with 503.
 MAX_CONCURRENT_REQUESTS = 64
+# Bound actual admitted sockets before the HTTP server starts worker threads.
+MAX_CONNECTIONS = 256
+DEFAULT_READ_TIMEOUT_S = 15.0
 
 
 
@@ -180,6 +187,48 @@ class _Handler(BaseHTTPRequestHandler):
     server: "_Sidecar"
 
     # ---- plumbing --------------------------------------------------------- #
+    def setup(self) -> None:
+        super().setup()
+        # A socket timeout alone is per read; a slow client can keep it alive
+        # by dripping bytes. One bounded watchdog per admitted connection
+        # enforces an absolute header+body deadline as well.
+        self._read_lock = threading.Lock()
+        self._read_done = False
+        self._read_expired = False
+        self._read_deadline = time.monotonic() + self.server.read_timeout_s
+        self._read_timer = threading.Timer(
+            self.server.read_timeout_s, self._expire_read)
+        self._read_timer.daemon = True
+        self._read_timer.start()
+
+    def _expire_read(self) -> None:
+        with self._read_lock:
+            if self._read_done:
+                return
+            self._read_expired = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _end_read(self) -> bool:
+        with self._read_lock:
+            # A delayed timer thread cannot accidentally admit an already
+            # expired payload. Do not apply state after the total deadline.
+            if not self._read_done and time.monotonic() >= self._read_deadline:
+                self._read_expired = True
+            self._read_done = True
+            self._read_timer.cancel()
+            allowed = not self._read_expired
+        # Join outside the lock so an in-flight expiration callback finishes.
+        # A canceled timer cannot outlive the connection admission permit.
+        self._read_timer.join()
+        return allowed
+
+    def finish(self) -> None:
+        self._end_read()
+        super().finish()
+
     def log_message(self, fmt: str, *args: Any) -> None:  # quiet by default
         if self.server.verbose:
             super().log_message(fmt, *args)
@@ -208,6 +257,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---- routes ----------------------------------------------------------- #
     def do_GET(self) -> None:  # noqa: N802 — BaseHTTPRequestHandler API
+        if not self._end_read():
+            return
         if not self._authorized():
             return self._send(401, {"error": "unauthorized"})
         if self.path.split("?", 1)[0] == "/healthz":
@@ -252,17 +303,31 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.slots.release()
 
     def _decide(self, path: str) -> None:
+        # Python's stdlib server does not decode chunked request bodies.
+        # Reject ambiguous/missing lengths without reading an unbounded body.
+        lengths = self.headers.get_all("content-length", [])
+        if (self.headers.get("transfer-encoding") is not None or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,20}", lengths[0].strip())):
+            return self._send(400, {"error": "body requires a single valid content-length"})
+        length = int(lengths[0])
+        if length <= 0 or length > MAX_BODY_BYTES:
+            return self._send(400, {"error": "body must be 10MB or less"})
         try:
-            length = int(self.headers.get("content-length") or 0)
-            if length <= 0 or length > MAX_BODY_BYTES:
-                return self._send(400, {"error": "body must be 10MB or less"})
-            payload = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+        except (TimeoutError, OSError):
+            # Timed-out/disconnected clients cannot cause a partial decision.
+            self.close_connection = True
+            return
+        if not self._end_read():
+            return
+        if len(raw) != length:
+            return self._send(400, {"error": "incomplete request body"})
+        try:
+            payload = json.loads(raw.decode("utf-8-sig"))
             _validate_unicode(payload)
             if not isinstance(payload, dict):
                 return self._send(400, {"error": "body must be a JSON object"})
         except (ValueError, json.JSONDecodeError, RecursionError) as exc:
-            # RecursionError: deeply-nested JSON would otherwise take down the
-            # handler thread with an unhandled 500.
             return self._send(400, {"error": f"invalid JSON: {exc}"})
 
         if path == "/decide/v2":
@@ -413,9 +478,13 @@ class _Sidecar(ThreadingHTTPServer):
     def __init__(self, router: Router, host: str, port: int,
                  token: str | None, verbose: bool,
                  max_concurrent: int = MAX_CONCURRENT_REQUESTS,
-                 outcome_ledger: OutcomeLedger | None = None) -> None:
+                 outcome_ledger: OutcomeLedger | None = None,
+                 max_connections: int = MAX_CONNECTIONS,
+                 read_timeout_s: float = DEFAULT_READ_TIMEOUT_S) -> None:
         super().__init__((host, port), _Handler)
         self.router = router
+        self.read_timeout_s = read_timeout_s
+        self.connection_slots = threading.BoundedSemaphore(max_connections)
         self.token = token
         self.verbose = verbose
         self.outcome_ledger = outcome_ledger
@@ -423,10 +492,34 @@ class _Sidecar(ThreadingHTTPServer):
         # SessionStore and BackendHealth are plain dicts — one lock keeps the
         # decide+learn critical section honest under ThreadingHTTPServer.
         self.lock = threading.Lock()
-        # Resource-exhaustion guard: ThreadingHTTPServer would otherwise spawn
-        # an unbounded thread per connection. Over the cap we answer 503 and
-        # shed load rather than queue (the gateway retries us, not waits).
+        # Separate decision concurrency from admitted socket/worker count.
+        # The former answers 503; excess connections are closed before a
+        # request is parsed, just like Node's maxConnections behavior.
         self.slots = threading.BoundedSemaphore(max_concurrent)
+
+    def process_request(self, request: socket.socket, client_address) -> None:
+        if not self.connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(self.read_timeout_s)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: socket.socket, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connection_slots.release()
+
+    def handle_error(self, request, client_address) -> None:
+        # Socket aborts and deadlines are expected under load, not reasons to
+        # echo a traceback containing request-derived values.
+        error = sys.exc_info()[1]
+        if self.verbose and not isinstance(error, (ConnectionError, TimeoutError)):
+            print(f"sidecar handler failed ({type(error).__name__})", file=sys.stderr)
 
 
 def build_router(quality_model_path: str | None = None,
@@ -470,7 +563,14 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
                   token: str | None = None, verbose: bool = False,
                   max_concurrent: int = MAX_CONCURRENT_REQUESTS,
-                  outcome_ledger: OutcomeLedger | None = None) -> _Sidecar:
+                  outcome_ledger: OutcomeLedger | None = None,
+                  max_connections: int = MAX_CONNECTIONS,
+                  read_timeout_s: float = DEFAULT_READ_TIMEOUT_S) -> _Sidecar:
+    if type(max_connections) is not int or not 1 <= max_connections <= 65536:
+        raise ValueError("max_connections must be an integer between 1 and 65536")
+    if (type(read_timeout_s) not in (int, float) or not .05 <= read_timeout_s <= 3600
+            or not math.isfinite(read_timeout_s)):
+        raise ValueError("read_timeout_s must be a number between 0.05 and 3600")
     if outcome_ledger is not None and not token:
         raise ValueError("outcomes v2 requires an authenticated gateway token")
     if host not in LOOPBACK_HOSTS and not token:
@@ -480,7 +580,8 @@ def create_server(router: Router, host: str = "127.0.0.1", port: int = 8787,
             "API (the Bifrost CVE-2026-90898 class). Bind 127.0.0.1 or pass "
             "a token."
         )
-    return _Sidecar(router, host, port, token, verbose, max_concurrent, outcome_ledger)
+    return _Sidecar(router, host, port, token, verbose, max_concurrent, outcome_ledger,
+                    max_connections, read_timeout_s)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -497,7 +598,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
         max_pairs=args.outcomes_max_pairs, max_attempts=args.outcomes_max_attempts,
     ) if getattr(args, "outcomes_v2", False) else None)
     httpd = create_server(router, args.host, args.port, args.token, args.verbose,
-                          outcome_ledger=outcome_ledger)
+                          outcome_ledger=outcome_ledger,
+                          max_connections=getattr(args, "max_connections", MAX_CONNECTIONS),
+                          read_timeout_s=getattr(args, "read_timeout_s", DEFAULT_READ_TIMEOUT_S))
     where = f"http://{args.host}:{args.port}"
     print(f"llmrouter decide-sidecar on {where}  "
           f"(POST {where}/decide, GET {where}/stats, GET {where}/metrics, "
@@ -543,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trace-redact", action="store_true",
                         dest="trace_redact",
                         help="replace prompt text with a sha256 prefix")
+    parser.add_argument("--max-connections", type=int, default=MAX_CONNECTIONS)
+    parser.add_argument("--read-timeout-s", type=float, default=DEFAULT_READ_TIMEOUT_S)
     parser.add_argument("--outcomes-v2", action="store_true",
                         help="enable authenticated stateless decision/attempt feedback v2")
     parser.add_argument("--outcomes-ttl-s", type=float, default=3600)
@@ -555,4 +660,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = ["build_router", "create_server", "cmd_serve", "MAX_BODY_BYTES",
-           "MAX_BATCH", "MAX_CONCURRENT_REQUESTS", "LOOPBACK_HOSTS"]
+           "MAX_BATCH", "MAX_CONCURRENT_REQUESTS", "MAX_CONNECTIONS",
+           "DEFAULT_READ_TIMEOUT_S", "LOOPBACK_HOSTS"]
