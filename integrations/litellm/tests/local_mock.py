@@ -49,6 +49,8 @@ class _ProviderHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         fixture = self.server.fixture
+        with fixture._lock:
+            fixture._arrivals += 1
         if self.path != "/v1/chat/completions":
             self._json(404, {"error": {"message": "unknown fixture route"}})
             return
@@ -87,7 +89,9 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             if len(fixture._calls) >= MAX_CALLS:
                 self._json(429, {"error": {"message": "fixture call limit"}})
                 return
-            status = fixture._failures.popleft() if fixture._failures else 200
+            redirect = fixture._redirects.popleft() if fixture._redirects else None
+            status = 307 if redirect is not None else (
+                fixture._failures.popleft() if fixture._failures else 200)
             reads = (prefix_tokens if status == 200 and prefix_tokens >= 32
                      and prefix_id in fixture._cache else 0)
             if status == 200 and prefix_tokens >= 32:
@@ -102,6 +106,17 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             }
             fixture._calls.append(record)
             ordinal = len(fixture._calls)
+            hold = fixture._holds.popleft() if fixture._holds else None
+        if hold is not None:
+            # Tests may cancel after the actual HTTP request arrives, before
+            # response delivery. Bound the wait even if the test aborts.
+            hold.wait(timeout=5)
+        if redirect is not None:
+            self.send_response(307)
+            self.send_header("Location", redirect)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if status != 200:
             self._json(status, {"error": {
                 "message": "synthetic local provider unavailable",
@@ -116,10 +131,13 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         response_id = f"chatcmpl-{fixture.backend_id}-{ordinal}"
         common = {"id": response_id, "model": model, "created": 0}
         if not stream:
-            self._json(200, {**common, "object": "chat.completion", "usage": usage,
-                              "choices": [{"index": 0, "message": {
-                                  "role": "assistant", "content": content,
-                              }, "finish_reason": "stop"}]})
+            try:
+                self._json(200, {**common, "object": "chat.completion", "usage": usage,
+                                  "choices": [{"index": 0, "message": {
+                                      "role": "assistant", "content": content,
+                                  }, "finish_reason": "stop"}]})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         self.send_response(200)
@@ -154,7 +172,10 @@ class LocalProvider:
         self.backend_id = backend_id
         self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
+        self._arrivals = 0
+        self._redirects: deque[str] = deque()
         self._failures: deque[int] = deque()
+        self._holds: deque[threading.Event] = deque()
         self._cache: set[str] = set()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
         self._server.fixture = self
@@ -167,6 +188,25 @@ class LocalProvider:
         """Snapshots containing model, backend, status and fixture-only counts."""
         with self._lock:
             return [dict(c) for c in self._calls]
+
+    @property
+    def arrivals(self) -> int:
+        """Counts every wire POST, including unauthorized redirects."""
+        with self._lock:
+            return self._arrivals
+
+    def redirect_next(self, target: str) -> None:
+        # Fixture-only, literal loopback target.
+        if not target.startswith("http://127.0.0.1:"):
+            raise ValueError("redirect fixture requires loopback target")
+        with self._lock:
+            self._redirects.append(target)
+
+    def hold_next(self) -> threading.Event:
+        event = threading.Event()
+        with self._lock:
+            self._holds.append(event)
+        return event
 
     def fail_next(self, status: int = 503) -> None:
         if not 400 <= status <= 599:
@@ -187,10 +227,11 @@ class LocalProvider:
 class SidecarProcess:
     """Start the actual installed core CLI on a private ephemeral port."""
 
-    def __init__(self, fleet_path: str | Path, trace_path: str | Path):
+    def __init__(self, fleet_path: str | Path, trace_path: str | Path, *, outcomes_v2: bool = False):
         self.fleet_path = Path(fleet_path).resolve()
         self.trace_path = Path(trace_path).resolve()
         self.token = SIDECAR_TOKEN
+        self.outcomes_v2 = outcomes_v2
         self._process: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> "SidecarProcess":
@@ -208,11 +249,12 @@ class SidecarProcess:
             "--port", str(port), "--token", self.token,
             "--fleet-config", str(self.fleet_path),
             "--trace", str(self.trace_path), "--trace-redact",
+            *(["--outcomes-v2"] if self.outcomes_v2 else []),
         ], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
         opener = build_opener(ProxyHandler({}))
         health_url = self.endpoint.removesuffix("/decide") + "/healthz"
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 20
         try:
             while time.monotonic() < deadline:
                 if self._process.poll() is not None:
