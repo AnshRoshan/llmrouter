@@ -2,6 +2,8 @@
 
 Welcome! LLM Router is an independent cache-aware routing engine with optional gateway integrations. You do not need paid provider access to contribute.
 
+Maintaining the project? Open the [Maintainer desk](docs/MAINTAINER_PLAYBOOK.md#maintainer-desk) for the live review, ownership, CI and security queues.
+
 ## Find a task
 
 - [Own a major feature](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aissue+is%3Aopen+label%3Aroadmap+label%3A%22help+wanted%22): multi-PR workstreams with defined milestones; see the [feature roadmap](ROADMAP.md#own-a-major-feature).

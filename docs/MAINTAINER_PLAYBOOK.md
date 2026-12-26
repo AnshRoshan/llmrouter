@@ -5,6 +5,38 @@ easy to make while protecting upstream users, gateway boundaries and release
 credentials. Contributors can use the [contributing guide](../CONTRIBUTING.md)
 to find tasks and reproduce the tests.
 
+## Maintainer desk
+
+Bookmark this section for a live overview. These native GitHub links show
+current repository state; access to security findings requires appropriate
+repository permissions.
+
+| View | Use it to |
+| --- | --- |
+| [Open pull requests](https://github.com/AnshRoshan/llmrouter/pulls?q=is%3Aopen+is%3Apr) | Review current heads, changes and CI; includes drafts. |
+| [Assigned open community issues](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aopen+is%3Aissue+assignee%3A%2A+label%3A%22priority%3A+community%22) | See contributor ownership and coordinate progress. |
+| [Unassigned major roadmap issues](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aopen+is%3Aissue+no%3Aassignee+label%3Aroadmap+label%3A%22help+wanted%22) | Find major feature workstreams needing an owner or design plan. |
+| [Unassigned starter issues](https://github.com/AnshRoshan/llmrouter/issues?q=is%3Aopen+is%3Aissue+no%3Aassignee+label%3A%22good+first+issue%22+label%3A%22help+wanted%22+label%3A%22priority%3A+community%22) | Find bounded newcomer tasks; confirm claim eligibility. |
+| [Recent Actions runs](https://github.com/AnshRoshan/llmrouter/actions) | Check queued, awaiting-approval, failed and completed workflows. |
+| [Code scanning alerts](https://github.com/AnshRoshan/llmrouter/security/code-scanning) | Review security findings in the authorized GitHub Security and quality view. |
+
+For a visual queue, set up an optional native
+[GitHub Projects board](https://docs.github.com/en/issues/planning-and-tracking-with-projects/learning-about-projects/quickstart-for-projects)
+with a Status field: **Backlog → In progress → In review → Done**.
+
+- In the project's [Auto-add workflow](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/adding-items-automatically),
+  select `AnshRoshan/llmrouter` and filter `is:open is:issue,pr` to add
+  matching new or updated issues and pull requests. Seed existing open work
+  once manually; enabling auto-add does not import existing items immediately.
+- Enable the built-in [item closed and pull request merged automations](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-built-in-automations)
+  to set Status to Done. Keep the intermediate status updates and assignments
+  aligned with actual ownership and review; moving a card does not authorize
+  a PR merge or issue closure.
+
+This is a suggested board configuration, not a claim that a project has
+already been created. Keep private vulnerability details in the restricted
+security view rather than a public project board.
+
 ## Community issue ownership
 
 The [self-claim workflow](../.github/workflows/issue-claim.yml) handles only

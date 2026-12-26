@@ -96,4 +96,6 @@ New to the project? Pick a [good first issue](https://github.com/AnshRoshan/llmr
 
 The [roadmap](ROADMAP.md) keeps three layers separate: **router** (active), **gateway integrations/distribution** (design), and **AI/API management** (design). The latter two are opportunities to build on existing tools, not promised features. Existing adapters remain usable without either future layer.
 
+Maintainers: [open the maintainer desk](docs/MAINTAINER_PLAYBOOK.md#maintainer-desk) for the live contributor and review queues.
+
 [Apache License 2.0](LICENSE) · [Release validation](.github/workflows/release-validation.yml) builds and tests the independently versioned Python and npm artifacts without publishing either.
