@@ -174,3 +174,25 @@ def test_cancelled_terminal_attempt_with_optional_fields_absent():
     assert r.event.usage is None and r.event.latency_ms is None
     assert r.event.to_payload() == event
     assert ledger.record(SCOPE, event).replayed
+
+
+def test_two_successful_hedged_attempts_have_no_authoritative_winner():
+    ledger = OutcomeLedger()
+    decision = issue(ledger)
+    first = ledger.record(SCOPE, feedback(
+        decision, event_id="primary-event", attempt_id="primary-attempt",
+        actual=decision.planned.to_payload(), outcome="succeeded",
+    ))
+    second = ledger.record(SCOPE, feedback(
+        decision, event_id="hedge-event", attempt_id="hedge-attempt",
+        outcome="succeeded",
+    ))
+    assert first.should_forward and second.should_forward
+    assert first.event.actual != second.event.actual
+    assert first.event.outcome == second.event.outcome == "succeeded"
+    # The planned pair remains a recommendation, not the served result.
+    assert first.decision == second.decision == decision
+    for receipt in (first, second):
+        assert "served" not in receipt.event.to_payload()
+        assert "winner" not in receipt.event.to_payload()
+        assert ledger.record(SCOPE, receipt.event).replayed

@@ -138,3 +138,26 @@ test("cancelled terminal attempts can omit usage and latency", () => {
   assert.deepEqual(receipt.event, event);
   assert.equal(ledger.record(scope, event).replayed, true);
 });
+
+
+test("two successful hedged attempts have no authoritative winner", () => {
+  const ledger = new OutcomeLedger(), decision = issue(ledger);
+  const first = ledger.record(scope, feedback(decision, {
+    event_id:"primary-event", attempt_id:"primary-attempt",
+    actual:decision.planned, outcome:"succeeded",
+  }));
+  const second = ledger.record(scope, feedback(decision, {
+    event_id:"hedge-event", attempt_id:"hedge-attempt", outcome:"succeeded",
+  }));
+  assert(first.should_forward && second.should_forward);
+  assert.notDeepEqual(first.event.actual, second.event.actual);
+  assert.equal(first.event.outcome, "succeeded");
+  assert.equal(second.event.outcome, "succeeded");
+  assert.deepEqual(first.decision, decision);
+  assert.deepEqual(second.decision, decision);
+  for (const receipt of [first, second]) {
+    assert.equal(Object.hasOwn(receipt.event, "served"), false);
+    assert.equal(Object.hasOwn(receipt.event, "winner"), false);
+    assert.equal(ledger.record(scope, receipt.event).replayed, true);
+  }
+});

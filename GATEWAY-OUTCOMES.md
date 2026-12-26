@@ -97,6 +97,40 @@ removed on ledger operations. An event ID is unique within a scope across
 all live decisions; attempts are unique within each decision. The same
 opaque event ID can be reused in a different scope or after expiry.
 
+### Capacity sizing: prototype, not a high-throughput store
+
+A completed request's decision and event receipts remain resident for the
+*entire* TTL because they still protect against replay. The defaults
+therefore sustain roughly **1024 / 3600 = 0.284 newly issued decisions per
+second** (about 17 per minute), before the process reaches capacity even
+when every attempt immediately reports its outcome. Do not interpret the
+default limit as 1024 simultaneous requests or as a production RPS claim.
+
+For a conservative fixed-rate workload, size
+`max_decisions >= ceil(peak_new_decisions_per_second * ttl_s) + burst_margin`.
+Prefer the maximum expected number of distinct decisions in any sliding
+TTL-length window, including retries of the decision-issuance call, and
+leave headroom. For example, at 1 newly issued decision/s with a one-hour
+TTL and a 20% margin, the target is at least 4320 decision slots; this is
+only a sizing calculation, not an endorsed memory setting or tested
+throughput target. TTL must cover slow in-flight executions plus the
+maximum feedback delivery/retransmission delay, measured from initial
+issuance. Feedback after expiry fails closed.
+
+An operator exposing this primitive through HTTP should configure all
+four bounds explicitly: Python `OutcomeLedger(ttl_s=..., max_decisions=...,
+max_pairs=..., max_attempts=...)` or equivalent Node options. Set pair
+and attempt caps from the expected permitted fallback chain and maximum
+terminal reports. Memory grows with live decisions, stored authorized
+pairs and attempt records; measure memory and load before increasing
+limits. On saturation, issuance returns `ledger_capacity` (recommended
+503), not an untracked route: the integration should reject or apply an
+explicit *non-learning* fallback policy and never pretend feedback is
+protected. Already-issued live decisions still accept reports/replays.
+Do not silently raise the limit, shorten the TTL, or evict live dedupe
+records. Use a capacity-tested durable shared ledger/outbox for sustained
+production traffic across processes.
+
 Scope is retained only as an in-memory keyed hash; the ledger is not an
 authentication or authorization service. It validates a supplied exact pair
 against an already authorized set, not against a newly declared gateway
@@ -115,7 +149,14 @@ No automatic session repinning, learned quality, backend health, or cost
 updates occur in this module. The receipt supplies actual vs planned pair
 and optional trusted learning reference, but upstream success alone does
 not prove which result the gateway delivered (hedged attempts can both
-succeed). A future integration must distinguish terminal attempt success
-from final served result, control stale/concurrent session generations,
-and apply the actual provider usage once. Expired, conflicting or rejected
-feedback must never update routing state.
+succeed). For example, the planned pair and authorized fallback may each
+report `succeeded` with distinct attempt/event IDs; both are valid
+receipts, and neither is marked as the request's winner by this ledger.
+A future integration must require an authoritative final-served selection
+bound to the decision, the winning attempt and the current session
+generation before repinning or using that result for session-affinity
+learning. Otherwise leave affinity unchanged, even for a fresh successful
+report. Separate per-attempt billing and health can eventually be applied
+from valid fresh receipts without treating every success as the delivered
+completion. Expired, conflicting or rejected feedback must never update
+routing state.
