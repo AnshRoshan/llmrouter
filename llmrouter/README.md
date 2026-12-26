@@ -25,7 +25,23 @@ The third one is where the money is. Prompt caches are **model-scoped and
 non-transferable**, so a router that switches models mid-conversation throws away
 a cache it already paid for — and can easily cost *more* than not routing at all.
 
-## Quick start
+## Decision-only quick start
+
+From the repository root, activate a virtual environment, then run:
+
+```bash
+python -m pip install -e llmrouter
+python llmrouter/examples/decision_only.py
+```
+
+The [example](examples/decision_only.py) uses `Router.pure()` to recommend an
+eligible model and backend for two turns in one session. `note_decision()`
+records the first recommendation in local session state. When
+`reused_session` is true, the next decision reused that state. A session pin
+records planning intent. Cache hits and final delivery require observations
+from the system that executes the request.
+
+## Execute a request with provider credentials
 
 ```python
 import asyncio

@@ -21,7 +21,24 @@ credentials, rate limits, failover, and billing.
 npm install llmrouter
 ```
 
-## Quick start
+## Decision-only quick start
+
+From the repository root, install and build the Node package, then run:
+
+```bash
+npm --prefix npm/llmrouter ci
+npm --prefix npm/llmrouter run build
+node npm/llmrouter/examples/decision-only.mjs
+```
+
+The [example](examples/decision-only.mjs) prints an eligible model and backend
+for each of two turns in one session. `recordDecision()` records the planning
+choice locally. `reusedSession` indicates that the next decision reused that
+state. Cache hits and final delivery require observations from the system that
+executes the request.
+
+If you have installed the published package, the same primitives are
+available from `llmrouter`:
 
 ```js
 import { Message, RoutingRequest, WorkloadClass, buildEngine } from "llmrouter";
