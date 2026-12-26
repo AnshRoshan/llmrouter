@@ -1,0 +1,65 @@
+name: Bifrost integration prototype
+
+on:
+  pull_request:
+    paths:
+      - 'integrations/bifrost/**'
+      - 'llmrouter/src/**'
+      - 'npm/llmrouter/src/**'
+      - 'npm/llmrouter/package*.json'
+      - 'npm/llmrouter/tsconfig.json'
+      - '.github/workflows/bifrost-integration.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'integrations/bifrost/**'
+      - 'llmrouter/src/**'
+      - 'npm/llmrouter/src/**'
+      - 'npm/llmrouter/package*.json'
+      - 'npm/llmrouter/tsconfig.json'
+      - '.github/workflows/bifrost-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinned-plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: integrations/bifrost
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: integrations/bifrost/go.mod
+          cache-dependency-path: integrations/bifrost/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build the Node decision sidecar
+        working-directory: npm/llmrouter
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build
+      - name: Verify pinned module downloads
+        run: |
+          go mod download
+          go mod verify
+      - name: Test hooks, mock provider boundary, and both real sidecars
+        env:
+          LLMROUTER_TEST_PYTHON: '1'
+          LLMROUTER_NODE_SERVE_JS: '../../npm/llmrouter/dist/serve.js'
+        run: |
+          go test -v -mod=readonly ./...
+          go vet -mod=readonly ./...
+          python -c 'import ast; ast.parse(open("smoke_bifrost.py").read())'
+      - name: Compile shared object (schema compatibility, not runtime deployment)
+        env:
+          CGO_ENABLED: '1'
+        run: go build -mod=readonly -buildmode=plugin -o "${RUNNER_TEMP}/llmrouter.so" .

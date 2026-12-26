@@ -1,0 +1,152 @@
+"""Local, no-provider-credential Bifrost integration smoke; expects ABI-matched host/plugin."""
+import argparse, base64, contextlib, http.server, json, os, pathlib, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
+
+TOKEN = "synthetic-router-smoke-token"
+VK_FULL = "sk-bf-local-smoke-all"
+VK_LIMITED = "sk-bf-local-smoke-a-only"
+MODEL = "smoke-model"
+
+def read_json(handler):
+    return json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+    def send(self, obj, code=200, headers=None):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {}).items(): self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        if self.server.kind == "sidecar":
+            return self.send({"ok": True, "capabilities": ["allowed_pairs_v1"]})
+        return self.send({"object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "mock"}]})
+    def do_POST(self):
+        r = read_json(self)
+        kind = self.server.kind
+        if kind == "sidecar":
+            self.server.calls.append(r)
+            if self.headers.get("Authorization") != "Bearer " + TOKEN:
+                return self.send({"error": "unauthorized"}, 401)
+            prompt = r["messages"][-1]["content"]
+            chosen = "backend-b" if prompt == "denied" else "backend-a"
+            return self.send({"backend_id": chosen, "model_id": "class-" + chosen[-1], "error": None}, headers={"X-LLMRouter-Capabilities": "allowed_pairs_v1"})
+        if not self.path.endswith("/chat/completions"):
+            return self.send({"error": "unexpected path"}, 404)
+        self.server.calls.append(r)
+        assert r["model"] == MODEL, r["model"]
+        prompt = r["messages"][-1]["content"]
+        if kind == "mock-a" and prompt == "fallback":
+            return self.send({"error": {"message": "synthetic upstream unavailable", "type": "server_error", "code": "server_error"}}, 503)
+        if r.get("stream"):
+            events = [
+                {"id":"mock","object":"chat.completion.chunk","created":1,"model":MODEL,"choices":[{"index":0,"delta":{"role":"assistant","content":kind},"finish_reason":None}]},
+                {"id":"mock","object":"chat.completion.chunk","created":1,"model":MODEL,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]},
+            ]
+            data = ("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data); self.wfile.flush()
+            return
+        return self.send({"id":"mock","object":"chat.completion","created":1,"model":MODEL,"choices":[{"index":0,"message":{"role":"assistant","content":kind},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
+
+@contextlib.contextmanager
+def mock(kind):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv.kind, srv.calls = kind, []
+    t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
+    try: yield srv
+    finally: srv.shutdown(); srv.server_close(); t.join()
+
+def url(srv):
+    return f"http://127.0.0.1:{srv.server_port}"
+
+def provider(srv):
+    kind = srv.kind
+    return {
+        "keys": [{"name":kind+"-test-key", "id":kind+"-key", "value":"not-a-real-api-key", "models":[MODEL], "weight":1.0}],
+        "network_config":{"base_url":url(srv),"default_request_timeout_in_seconds":5,"max_retries":0,"allow_private_network":True},
+        "custom_provider_config":{"base_provider_type":"openai","allowed_requests":{"list_models":True,"chat_completion":True,"chat_completion_stream":True}},
+    }
+
+def vk(value, name, providers):
+    return {"id":name,"value":value,"name":name,"is_active":True,
+            "provider_configs":[{"provider":p,"allowed_models":[MODEL],"key_ids":[p+"-key"],"weight":1.0} for p in providers]}
+
+def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False):
+    body = json.dumps({"model":model,"messages":[{"role":"user","content":prompt}],"stream":stream}).encode()
+    r = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type":"application/json","x-bf-vk":key})
+    try:
+        with urllib.request.urlopen(r, timeout=12) as resp: return resp.status, resp.read().decode()
+    except urllib.error.HTTPError as e: return e.code, e.read().decode()
+
+def smoke(binary, plugin):
+    with mock("sidecar") as side, mock("mock-a") as a, mock("mock-b") as b, tempfile.TemporaryDirectory(prefix="bifrost-smoke-") as td:
+        root=pathlib.Path(td)
+        pricing=root/"pricing.json"; pricing.write_text(json.dumps({MODEL:{"provider":"openai","base_model":MODEL,"mode":"chat","input_cost_per_token":1e-6,"output_cost_per_token":1e-6,"max_input_tokens":8192,"max_output_tokens":4096}}))
+        params=root/"params.json"; params.write_text("{}")
+        mcp=root/"mcp-library.json"; mcp.write_text("[]")
+        config={"version":2,
+          "client":{"disable_content_logging":True,"enable_logging":False,"enforce_auth_on_inference":True,"allow_direct_keys":False},
+          "config_store":{"enabled":True,"type":"sqlite","config":{"path":str(root/"config.db")}},
+          "framework":{"pricing":{"pricing_url":pricing.as_uri(),"model_parameters_url":params.as_uri(),"mcp_library_url":mcp.as_uri(),"pricing_sync_interval":86400}},
+          "providers":{"mock-a":provider(a),"mock-b":provider(b)},
+          "governance":{"auth_config":{"is_enabled":False},"virtual_keys":[vk(VK_FULL,"smoke-full",["mock-a","mock-b"]),vk(VK_LIMITED,"smoke-limited",["mock-a"])],
+             "routing_rules":[{"id":"local-fallback","name":"Mock fallback","enabled":True,"cel_expression":"provider == 'mock-a' && model == '"+MODEL+"'","targets":[{"provider":"mock-a","model":MODEL,"weight":1.0}],"fallbacks":["mock-b/"+MODEL],"scope":"global","priority":0}]},
+          "plugins":[{"name":"telemetry","enabled":False},{"name":"llmrouter","enabled":True,"path":str(plugin),"placement":"builtin","order":4,"config":{"endpoint":url(side)+"/decide","token_env":"LLMROUTER_TOKEN","identity_key_env":"LLMROUTER_ID_KEY","require_exact_pairs":True,"timeout_ms":3000,"deployments":[{"backend_id":"backend-a","model_id":"class-a","provider":"mock-a","model":MODEL},{"backend_id":"backend-b","model_id":"class-b","provider":"mock-b","model":MODEL}]}}]
+        }
+        (root/"config.json").write_text(json.dumps(config))
+        with socket.socket() as s: s.bind(("127.0.0.1",0)); port=s.getsockname()[1]
+        env={"PATH":os.environ.get("PATH","/usr/bin:/bin"),"HOME":td,"TMPDIR":td,"LLMROUTER_TOKEN":TOKEN,"LLMROUTER_ID_KEY":base64.b64encode(b"synthetic-test-only-identity-key").decode()}
+        with (root/"host.log").open("w+") as log:
+            child=subprocess.Popen([str(binary),"-host","127.0.0.1","-port",str(port),"-app-dir",td],stdout=log,stderr=subprocess.STDOUT,env=env)
+            try:
+                end=time.monotonic()+35
+                while time.monotonic()<end:
+                    if child.poll() is not None: raise RuntimeError("Bifrost process exited")
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health",timeout=1): break
+                    except urllib.error.HTTPError: break
+                    except (OSError,TimeoutError): time.sleep(.2)
+                else: raise RuntimeError("Bifrost startup timed out")
+                # Route, explicit bypass, streaming, unauthorized pair, and native fallback.
+                status,text=req(port,"normal")
+                assert status==200 and "mock-a" in text,(status,text)
+                assert len(side.calls)==1 and len(a.calls)==1 and len(b.calls)==0
+                assert side.calls[0]["constraints"]["allowed_pairs"]==[{"model_id":"class-a","backend_id":"backend-a"},{"model_id":"class-b","backend_id":"backend-b"}]
+                print("alias -> mock-a, negotiated exact pairs: PASS")
+                status,text=req(port,"explicit",model="mock-b/"+MODEL)
+                assert status==200 and "mock-b" in text,(status,text)
+                assert len(side.calls)==1 and len(b.calls)==1
+                print("explicit model bypasses sidecar: PASS")
+                status,text=req(port,"stream",stream=True)
+                assert status==200 and "mock-a" in text and "[DONE]" in text,(status,text)
+                print("native streaming: PASS")
+                before=len(a.calls)+len(b.calls)
+                status,text=req(port,"denied",key=VK_LIMITED)
+                assert status>=400 and len(a.calls)+len(b.calls)==before,(status,text)
+                print("denied pair, zero upstream calls: PASS")
+                before_a,before_b=len(a.calls),len(b.calls)
+                status,text=req(port,"fallback")
+                assert status==200 and "mock-b" in text,(status,text)
+                assert len(a.calls)>before_a and len(b.calls)>before_b
+                print("gateway-controlled fallback: PASS")
+            except BaseException:
+                log.flush();log.seek(0)
+                # This is an isolated synthetic-only harness; there are no real secrets or prompts.
+                print("Host diagnostics:",log.read()[-10000:])
+                raise
+            finally:
+                child.terminate()
+                try:child.wait(timeout=5)
+                except subprocess.TimeoutExpired: child.kill(); child.wait()
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--bifrost",required=True,type=lambda p:pathlib.Path(p).resolve())
+    p.add_argument("--plugin",required=True,type=lambda p:pathlib.Path(p).resolve())
+    args=p.parse_args();smoke(args.bifrost,args.plugin)
