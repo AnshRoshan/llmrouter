@@ -1,8 +1,10 @@
 # Gateway outcome ledger (v2 foundation)
 
-This is an **opt-in library primitive**, not an enabled HTTP endpoint. Existing
-`/decide` and legacy `observed_usage` remain unchanged. The intended future
-gateway flow is deliberately provider/gateway agnostic:
+This is an **opt-in library primitive**. The authenticated, stateless
+HTTP adapter is separately enabled with `--outcomes-v2`; see
+[the sidecar wire contract](docs/sidecar-wire-contract.md). Existing
+`/decide` and legacy `observed_usage` remain unchanged. The gateway flow is
+deliberately provider/gateway agnostic:
 
 1. Authenticate the gateway and determine a trusted, stable opaque scope for
    the tenant and authentication context. Do not accept scope from an
@@ -55,7 +57,8 @@ The npm package exports `OutcomeLedger`, `normalizeFeedbackEvent`,
 `ledger.record(scope, event)` returns the same snake_case decision/event
 fields and `replayed` / `should_forward` booleans. The Python receipt's
 `to_payload()` and Node's `feedbackReceiptPayload()` produce
-`{"replayed": false}` or `{"replayed": true}` for a future HTTP adapter.
+`{"replayed": false}` or `{"replayed": true}` for the HTTP adapter, which
+also returns `learning_applied: false` in this stateless mode.
 
 ## Authoritative final-served selection
 
@@ -100,9 +103,10 @@ accepted for per-attempt accounting and cannot change the final result.
 
 The gateway must not claim `succeeded` merely because an upstream attempt
 returned successfully: the claim is about delivery. This module validates
-correlation and eligibility, not the real-world delivery fact. No final
-HTTP route is enabled by this library, and no session, quality, health or
-billing update is performed automatically.
+correlation and eligibility, not the real-world delivery fact. The separate
+opt-in HTTP adapter exposes `POST /feedback/v2/final` with
+`outcomes_final_v2` capability. Neither library acceptance nor the stateless
+HTTP receipt performs a session, quality, health or billing update.
 
 ## Normalized terminal event
 

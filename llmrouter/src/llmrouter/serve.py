@@ -53,7 +53,7 @@ from .types import RoutingRequest
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
 MAX_V2_JSON_DEPTH = 128
-STRICT_V2_PATHS = frozenset(("/decide/v2", "/feedback/v2"))
+STRICT_V2_PATHS = frozenset(("/decide/v2", "/feedback/v2", "/feedback/v2/final"))
 CAPABILITIES = ("allowed_pairs_v1",)
 CAPABILITY_HEADER = "X-LLMRouter-Capabilities"
 # A server instance authenticates one gateway trust domain via its bearer
@@ -339,7 +339,7 @@ class _Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path != "/decide" and not (
             self.server.outcome_ledger is not None
-            and path in ("/decide/v2", "/feedback/v2")
+            and path in STRICT_V2_PATHS
         ):
             return self._send(404, {"error": "not found"})
         if not self.server.slots.acquire(blocking=False):
@@ -395,6 +395,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._decide_v2(payload)
         if path == "/feedback/v2":
             return self._feedback_v2(payload)
+        if path == "/feedback/v2/final":
+            return self._feedback_final_v2(payload)
+        if path != "/decide":
+            return self._send(404, {"error": "not found"})
 
         # Batch form: {"requests": [RoutingRequest, ...]} -> {"decisions":
         # [Decision, ...]}. One round-trip for gateways scoring a fan-out
@@ -470,6 +474,34 @@ class _Handler(BaseHTTPRequestHandler):
         except OutcomeLedgerError as exc:
             return self._send(exc.status, {"error": exc.code})
         # Never imply durable or final-served learning from a single attempt.
+        return self._send(200, {**receipt.to_payload(), "learning_applied": False},
+                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+
+    def _feedback_final_v2(self, payload: Mapping[str, Any]) -> None:
+        ledger = self.server.outcome_ledger
+        assert ledger is not None
+        try:
+            with self.server.lock:
+                receipt = ledger.finalize(_OUTCOME_SCOPE, payload)
+                trace = self.server.router._trace
+                if trace is not None and receipt.should_forward:
+                    fields = {
+                        **receipt.final.to_payload(),
+                        "planned": receipt.decision.planned.to_payload(),
+                        "learning_applied": False,
+                    }
+                    if receipt.served_attempt is not None:
+                        # Refer to the already recorded actual attempt; never
+                        # count its normalized usage/cost a second time.
+                        fields["actual"] = receipt.served_attempt.actual.to_payload()
+                        fields["served_attempt_event_id"] = receipt.served_attempt.event_id
+                    trace.write("outcome_final", fields)
+        except OutcomeLedgerError as exc:
+            return self._send(exc.status, {"error": exc.code})
+        except Exception:
+            return self._send(500, {"error": "outcome_error"})
+        # Final-served authority is recorded, but stateless v2 does not have a
+        # bound session generation. No pin, affinity, cost or health update.
         return self._send(200, {**receipt.to_payload(), "learning_applied": False},
                           extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
 
@@ -549,7 +581,7 @@ class _Sidecar(ThreadingHTTPServer):
         self.token = token
         self.verbose = verbose
         self.outcome_ledger = outcome_ledger
-        self.capabilities = CAPABILITIES + (("outcomes_v2",) if outcome_ledger is not None else ())
+        self.capabilities = CAPABILITIES + (("outcomes_v2", "outcomes_final_v2") if outcome_ledger is not None else ())
         # SessionStore and BackendHealth are plain dicts — one lock keeps the
         # decide+learn critical section honest under ThreadingHTTPServer.
         self.lock = threading.Lock()
@@ -668,7 +700,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
           f"GET {where}/ui, GET {where}/healthz)"
           + ("  [auth: bearer token required]" if args.token else "")
           + (f"  [trace: {args.trace}]" if args.trace else "")
-          + ("  [outcomes v2: /decide/v2, /feedback/v2; stateless]" if outcome_ledger else ""))
+          + ("  [outcomes v2: /decide/v2, /feedback/v2, /feedback/v2/final; stateless]" if outcome_ledger else ""))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

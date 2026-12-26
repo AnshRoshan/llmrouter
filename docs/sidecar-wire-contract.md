@@ -115,7 +115,8 @@ designed. Distributed routing and state synchronization are separate work.
 
 The v1 feedback convention is too weak for provider failover, hedges,
 out-of-order requests, late completion and retries. The initial v2 HTTP
-prototype validates per-attempt outcomes through the bounded ledger in
+prototype validates per-attempt outcomes and authoritative final-served
+results through the bounded ledger in
 `GATEWAY-OUTCOMES.md`. It is deliberately **off by default**, and is not a
 production replacement for v1 cache affinity.
 
@@ -128,11 +129,13 @@ credential with untrusted tenants. The ledger scope derives from server
 authentication, never a caller-supplied scope or tenant field.
 
 When enabled, both health and same-response capability header advertise
-`outcomes_v2`. Use `POST /decide/v2` (single routing payload, explicit
+`outcomes_v2` and `outcomes_final_v2`. Verify the relevant exact token on
+the current successful response (not health discovery alone) if replicas
+may run mixed versions. Use `POST /decide/v2` (single routing payload, explicit
 `constraints.allowed_pairs`, 1–128 character opaque string `request_id`
 containing only ASCII letters, digits, period, underscore, colon and hyphen).
 No batch, legacy `observed_usage`, or client-controlled scope may be included.
-Both v2 endpoints require strict UTF-8 JSON: duplicate object keys anywhere in
+All v2 endpoints require strict UTF-8 JSON: duplicate object keys anywhere in
 the raw body (including escaped spellings of the same key), nonfinite numeric
 constants, numbers that overflow to infinity, and more than 128 nested
 JSON object/array levels are rejected before a plan,
@@ -151,10 +154,12 @@ This prototype is session-stateless: v2 scoring does not read or pin v1
 session affinity or fingerprint history, or write v1 session/fingerprint state,
 cache EWMA, health or cost. V1
 routing/learning is unchanged. Do not replace v1 with v2 for sticky session
-traffic until a trusted final-served outcome and session-generation guard
-provide an explicit learning path. The ledger stores only its bounded opaque
-plan and terminal attempt records. Opt-in trace rows for v2 contain minimal
-`outcome_plan` and `outcome` fields (no prompts or credentials); trace
+traffic until the final-served result is wired to a trusted session-generation
+guard and actual cache learning. Finalization records authority only; it
+does not apply the library's guarded learning primitive. The ledger stores
+only its bounded opaque plan, terminal attempt records and final reservation.
+Opt-in trace rows for v2 contain minimal `outcome_plan`, `outcome` and
+`outcome_final` fields (no prompts or credentials); trace
 persistence is best-effort, not durable settlement.
 
 Operator flags on both runtimes: `--outcomes-ttl-s` (default 3600),
@@ -171,8 +176,9 @@ guarantees.
 
 1. After an opt-in v2 decision, the router returns an opaque
    `decision_id` to the gateway and stores, within the authenticated scope,
-   its `request_id`, planned pair, allowed exact pairs, expiry, and a minimal
-   learning reference. Do not store the supplied prompt, authorization header
+   its `request_id`, planned pair, allowed exact pairs and expiry. Stateless
+   HTTP issuance omits the library's optional learning reference. Do not
+   store the supplied prompt, authorization header
    or provider key in this ledger.
 2. The gateway submits one terminal outcome per actual upstream attempt to
    `POST /feedback/v2`. It retries a feedback event with the same ID and
@@ -209,8 +215,9 @@ trusted from feedback. Feedback is scoped to the authenticated caller, decision,
 and authorized actual pair. Each upstream attempt is tracked separately.
 A retry/hedge may produce multiple successful upstream attempts: none alone
 proves which result reached the client. Do not re-pin session affinity or train
-quality from success alone; final-served attribution and a session-order guard
-require authoritative gateway evidence in a subsequent version.
+quality from success alone. Final-served attribution below is explicit
+gateway evidence, but session learning additionally needs a generation guard
+bound to the actual session and its ordering.
 
 An accepted unique gateway event returns 200 with `replayed: false` and
 `learning_applied: false`;
@@ -229,3 +236,51 @@ explicit durable transaction, not a claim made by this contract.
 No raw prompts, completions, provider error strings, API keys, authentication
 headers or personal identifiers belong in the outcome payload or ledger.
 Log only bounded structured event/error codes and opaque correlation IDs.
+
+
+### Authoritative final-served receipt (still no learning)
+
+After observing actual delivery of a request, submit one terminal result to
+`POST /feedback/v2/final` on the same authenticated, enabled sidecar.
+The capability `outcomes_final_v2` is separate from attempt feedback; clients
+must not assume an older `outcomes_v2` server accepts final events.
+
+```json
+{
+  "request_id": "request-52",
+  "decision_id": "opaque-router-issued-decision-id",
+  "final_event_id": "unique-gateway-final-id",
+  "outcome": "succeeded",
+  "served_attempt_id": "opaque-upstream-attempt-id"
+}
+```
+
+The trusted gateway must report the actual result delivered, not infer success
+from any upstream completion. `succeeded` requires an already accepted
+successful attempt on this exact decision. For failed/cancelled delivery omit
+`served_attempt_id`; do not invent a winner even if an upstream hedge
+succeeded. No route, usage, response, scope, or error body fields are accepted
+from a final event. The server resolves the actual pair from the already
+recorded attempt, not a newly claimed pair.
+
+A fresh final receipt returns `{"replayed":false,"learning_applied":false}`;
+exact replay returns `{"replayed":true,"learning_applied":false}` without a
+second final trace. Conflicting final IDs or a second different final result
+for the same scoped request return 409. A final received before its successful
+attempt report returns `served_attempt_not_found` (409) without reserving the
+final ID; retry that same event once the attempt arrives. A failed/cancelled
+attempt cannot be a served success. Late attempt reports can be accepted
+individually, but cannot change the authoritative final result. Unknown,
+expired, wrong-scope or post-restart decisions return 404; malformed final
+shape returns 400. The process-local ledger's TTL, replay and capacity
+limitations remain unchanged.
+
+Only fresh accepted final events emit an `outcome_final` trace record with
+final correlation IDs, outcome, planned pair, and (on delivered success) the
+recorded actual pair and served-attempt event ID. Usage/cost is **not repeated**
+from the attempt trace. No prompts, responses, credentials, session identifiers
+or learning references are included. The initial v2 HTTP adapter is still
+session-stateless; neither a final receipt nor a replay changes session
+affinity/cache EWMA, fingerprints, health, quality or legacy cost counters.
+The separate guarded-affinity library is not called by this route. Never
+treat receipt acceptance as proof of durable settlement or automatic learning.
