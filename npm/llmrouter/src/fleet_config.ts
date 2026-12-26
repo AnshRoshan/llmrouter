@@ -189,7 +189,7 @@ export function parseFleet(value: unknown): FleetRegistries {
 /** JSON.parse validates JSON syntax, but drops duplicate keys before a reviver
  * can see them. On already-valid JSON, scan structural tokens and string keys
  * (decode escaped spellings) at each object depth, rejecting duplicates. */
-function rejectDuplicateKeys(text: string): void {
+export function rejectDuplicateKeys(text: string): void {
   const tokens = /"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g;
   const stack: (Set<string> | null)[] = [];
   for (const match of text.matchAll(tokens)) {

@@ -23,7 +23,7 @@ import { BackendRegistry, BackendSpec } from "./backends.js";
 import { QualityModel } from "./learning.js";
 import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload } from "./outcomes.js";
 import { PriceRegistry } from "./pricing.js";
-import { loadFleet } from "./fleet_config.js";
+import { loadFleet, rejectDuplicateKeys } from "./fleet_config.js";
 import { WorkloadResolver } from "./signals.js";
 import { restoreSnapshot, takeSnapshot, type Snapshot } from "./store.js";
 import { decisionFields, TraceSink, usageFields } from "./trace.js";
@@ -36,6 +36,8 @@ import { VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH = 256;
+const MAX_V2_JSON_DEPTH = 128;
+const STRICT_V2_PATHS = new Set(["/decide/v2", "/feedback/v2"]);
 const CAPABILITIES = ["allowed_pairs_v1"];
 const CAPABILITY_HEADER = "X-LLMRouter-Capabilities";
 const OUTCOME_SCOPE = "authenticated-gateway";
@@ -199,7 +201,24 @@ function isObject(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function validateUnicode(value: unknown): void {
+/** Bound nesting before JSON.parse and the duplicate-key scanner allocate. */
+function checkV2Depth(text: string): void {
+  let depth = 0, quoted = false, escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === "{" || char === "[") {
+      if (++depth > MAX_V2_JSON_DEPTH) throw new Error("payload JSON nesting exceeds limit");
+    } else if (char === "}" || char === "]") depth--;
+  }
+  // JSON.parse still validates syntax, structure and escapes.
+}
+
+function validateUnicode(value: unknown, finiteNumbers = false): void {
   const stack: unknown[] = [value];
   while (stack.length) {
     const item = stack.pop();
@@ -210,6 +229,8 @@ function validateUnicode(value: unknown): void {
           throw new Error("payload contains invalid Unicode scalar values");
         }
       }
+    } else if (finiteNumbers && typeof item === "number" && !Number.isFinite(item)) {
+      throw new Error("payload contains a nonfinite JSON number");
     } else if (Array.isArray(item)) {
       for (const entry of item) stack.push(entry);
     } else if (isObject(item)) {
@@ -569,8 +590,15 @@ export function createDecideServer(options: {
       (outcomeLedger !== null && (path === "/decide/v2" || path === "/feedback/v2")))) {
       let payload: Record<string, any>;
       try {
-        payload = JSON.parse(await readBody(req));
-        validateUnicode(payload);
+        const strictV2 = STRICT_V2_PATHS.has(path);
+        const text = await readBody(req);
+        if (strictV2) checkV2Depth(text);
+        payload = JSON.parse(text);
+        // JSON.parse has already checked syntax, but silently accepts
+        // duplicate keys. Reuse our strict raw-key scanner before any v2
+        // plan, ledger, or trace operation. Preserve legacy v1 semantics.
+        if (strictV2) rejectDuplicateKeys(text);
+        validateUnicode(payload, strictV2);
         if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
           throw new Error("body must be a JSON object");
         }

@@ -52,6 +52,8 @@ from .types import RoutingRequest
 
 MAX_BODY_BYTES = 10 * 1024 * 1024
 MAX_BATCH = 256
+MAX_V2_JSON_DEPTH = 128
+STRICT_V2_PATHS = frozenset(("/decide/v2", "/feedback/v2"))
 CAPABILITIES = ("allowed_pairs_v1",)
 CAPABILITY_HEADER = "X-LLMRouter-Capabilities"
 # A server instance authenticates one gateway trust domain via its bearer
@@ -71,8 +73,8 @@ DEFAULT_READ_TIMEOUT_S = 15.0
 
 
 
-def _validate_unicode(value: Any) -> None:
-    """Reject lone UTF-16 surrogates anywhere in the JSON before mutation."""
+def _validate_unicode(value: Any, *, finite_numbers: bool = False) -> None:
+    """Reject invalid Unicode and, for v2, nonfinite JSON numbers before mutation."""
     stack = [value]
     try:
         while stack:
@@ -84,8 +86,53 @@ def _validate_unicode(value: Any) -> None:
                 stack.extend(item.values())
             elif isinstance(item, list):
                 stack.extend(item)
+            elif finite_numbers and type(item) in (int, float):
+                try:
+                    finite = math.isfinite(item)
+                except OverflowError:
+                    finite = False
+                if not finite:
+                    raise ValueError("payload contains a nonfinite JSON number")
     except UnicodeEncodeError as exc:
         raise ValueError("payload contains invalid Unicode scalar values") from exc
+
+
+def _check_v2_depth(text: str) -> None:
+    """Bound container nesting before allocating the decoded JSON tree."""
+    depth = 0
+    quoted = escaped = False
+    for char in text:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+        elif char in "{[":
+            depth += 1
+            if depth > MAX_V2_JSON_DEPTH:
+                raise ValueError("payload JSON nesting exceeds limit")
+        elif char in "}]":
+            depth -= 1
+    # Full JSON parsing still validates structure, escapes and value syntax.
+
+
+def _strict_v2_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate raw keys, including differently escaped spellings."""
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("payload contains duplicate JSON object keys")
+        obj[key] = value
+    return obj
+
+
+def _strict_v2_constant(_value: str) -> None:
+    # json.loads otherwise accepts non-JSON NaN/Infinity numeric literals.
+    raise ValueError("payload contains a nonfinite JSON number")
 
 
 def _counter(value: Any, name: str) -> int:
@@ -322,12 +369,26 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if len(raw) != length:
             return self._send(400, {"error": "incomplete request body"})
+        strict_v2 = path in STRICT_V2_PATHS
         try:
-            payload = json.loads(raw.decode("utf-8-sig"))
-            _validate_unicode(payload)
+            text = raw.decode("utf-8-sig")
+            if strict_v2:
+                _check_v2_depth(text)
+                payload = json.loads(text, object_pairs_hook=_strict_v2_object,
+                                     parse_constant=_strict_v2_constant)
+            else:
+                # Compatibility: do not change the legacy JSON parser.
+                payload = json.loads(text)
+            _validate_unicode(payload, finite_numbers=strict_v2)
             if not isinstance(payload, dict):
+                if strict_v2:
+                    raise ValueError("body must be a JSON object")
                 return self._send(400, {"error": "body must be a JSON object"})
         except (ValueError, json.JSONDecodeError, RecursionError) as exc:
+            if strict_v2:
+                # Do not reflect parser fragments, identifiers, or prompt
+                # material in clients' errors/logs.
+                return self._send(400, {"error": "invalid JSON or request body"})
             return self._send(400, {"error": f"invalid JSON: {exc}"})
 
         if path == "/decide/v2":

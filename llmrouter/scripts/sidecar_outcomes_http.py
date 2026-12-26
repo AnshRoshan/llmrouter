@@ -5,14 +5,18 @@ import json
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
-from sidecar_http_parity import COMMANDS, ROOT, call, launch, row
+from sidecar_http_parity import COMMANDS, ROOT, TOKEN, call, launch, row
 
 PAIR_A = {"model_id": "gpt-mini-class", "backend_id": "openai"}
 PAIR_B = {"model_id": "claude-haiku-class", "backend_id": "anthropic"}
 SECRET_PROMPT = "raw-v2-prompt-must-never-be-traced " * 200
 V2 = ("--outcomes-v2", "--outcomes-max-decisions", "1")
+PRIVATE_SYNTAX_MARKER = "AUDIT_PRIVATE_BODY_SENTINEL"
+MALFORMED_ERROR = {"error": "invalid JSON or request body"}
 
 
 def plan(request_id: str = "r-1", session_id: str = "existing", **extra):
@@ -35,6 +39,78 @@ def cap(headers):
     return "outcomes_v2" in headers.get("X-LLMRouter-Capabilities", "").split(",")
 
 
+def raw_json(value):
+    return json.dumps(value, separators=(",", ":")).encode("utf-8")
+
+
+def call_raw(base, path, body):
+    """Send exact bytes; ordinary dict/JSON helpers cannot express duplicates."""
+    req = urllib.request.Request(
+        base + path, data=body, headers={
+            "Authorization": "Bearer " + TOKEN,
+            "Content-Type": "application/json",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read()), resp.headers
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read()), exc.headers
+
+
+def assert_malformed(base, path, label, body):
+    status, result, _ = call_raw(base, path, body)
+    assert (status, result) == (400, MALFORMED_ERROR), (label, status, result)
+    assert PRIVATE_SYNTAX_MARKER[:10] not in json.dumps(result)
+
+
+def malformed_plans(base):
+    raw = raw_json(plan("strict-last"))
+    deny_then_allow = raw.replace(b'"allowed_pairs":[', b'"allowed_pairs":[],"allowed_pairs":[')
+    assert deny_then_allow != raw
+    nested_duplicate = raw_json(plan("nested", tools=[{"type": "fixture", "x": 1}]))
+    nested_duplicate = nested_duplicate.replace(b'"x":1', b'"x":0,"x":1')
+    text_payload = plan("encoding")
+    text_payload["messages"] = [{"role": "user", "content": PRIVATE_SYNTAX_MARKER}]
+    text_raw = raw_json(text_payload)
+    overflow_payload = raw_json(plan("overflow", tools=[{"type": "fixture", "x": 0}]))
+    malformed = {
+        "duplicate request id": b'{"request_id":"strict-first",' + raw[1:],
+        "escaped duplicate key": br'{"request\u005fid":"strict-first",' + raw[1:],
+        "duplicate pair allowlist (deny then allow)": deny_then_allow,
+        "nested duplicate field": nested_duplicate,
+        "nested nonfinite constant NaN": raw_json(plan("nan", tools=[{"x": float("nan")}])),
+        "nested nonfinite constant Infinity": raw_json(plan("inf", tools=[{"x": float("inf")}])),
+        "nested overflow exponent": overflow_payload.replace(b'"x":0', b'"x":1e400'),
+        "nested overflow integer": overflow_payload.replace(b'"x":0', b'"x":' + b'9' * 320),
+        "too deeply nested JSON": overflow_payload.replace(
+            b'"x":0', b'"x":' + b'[' * 130 + b'0' + b']' * 130,
+        ),
+        "illegal UTF-8": text_raw.replace(PRIVATE_SYNTAX_MARKER.encode(), b"bad-\xff-prompt"),
+        "UTF-16 BOM": text_raw.decode().encode("utf-16"),
+        "malformed syntax containing synthetic private marker": text_raw.replace(
+            raw_json(PRIVATE_SYNTAX_MARKER), PRIVATE_SYNTAX_MARKER.encode(),
+        ),
+        "nonobject raw body": b"[]",
+    }
+    for label, body in malformed.items():
+        assert_malformed(base, "/decide/v2", label, body)
+
+
+def malformed_feedback(base, event):
+    raw = raw_json(event)
+    actual = raw_json(event["actual"])
+    duplicate_actual = b'{"backend_id":"unapproved",' + actual[1:]
+    for label, body in [
+        ("duplicate feedback event ID", b'{"event_id":"duplicate-first",' + raw[1:]),
+        ("escaped duplicate feedback ID", br'{"event\u005fid":"duplicate-first",' + raw[1:]),
+        ("duplicate actual backend", raw.replace(actual, duplicate_actual)),
+        ("nonfinite feedback latency", raw_json({**event, "latency_ms": float("inf")})),
+    ]:
+        assert_malformed(base, "/feedback/v2", label, body)
+
+
 def scenario(runtime: str, folder: Path):
     state = folder / f"{runtime}-v2-state.json"
     trace = folder / f"{runtime}-v2-trace.jsonl"
@@ -54,8 +130,11 @@ def scenario(runtime: str, folder: Path):
         assert call(base, "/decide/v2", plan(), token="bad")[0] == 401
         assert call(base, "/feedback/v2", {}, token="bad")[0] == 401
         # Seed a legacy session, then verify v2 never repins/updates it.
-        status, _, headers = call(base, "/decide", row("existing"))
-        assert status == 200 and cap(headers)
+        # Explicit compatibility assertion: v1 still uses its legacy JSON
+        # parser, even though ambiguous duplicate keys are discouraged.
+        legacy = raw_json(row("existing", request_id="legacy-last"))
+        status, _, headers = call_raw(base, "/decide", b'{"request_id":"legacy-first",' + legacy[1:])
+        assert status == 200 and cap(headers) and headers.get("X-Request-Id") == "legacy-last"
         # V2 outcome receipts must not alter already-existing legacy modeled
         # pricing coverage; an attempt receipt is not an accepted v1 report.
         status, _, headers = call(base, "/decide", row(
@@ -66,6 +145,7 @@ def scenario(runtime: str, folder: Path):
         prior_stats = call(base, "/stats")[1]
         assert prior_stats["cost_estimate"]["available"] is True
         assert prior_stats["cost_estimate"]["usage_rows"] == 1
+        malformed_plans(base)  # none may consume the one available plan slot
         for invalid in (
             row("existing", request_id="r-1"), plan(request_id="invalid id"),
             plan(observed_usage={"cache_read_tokens": 1}), {"requests": [plan()]},
@@ -79,6 +159,8 @@ def scenario(runtime: str, folder: Path):
         inferred = plan()
         inferred.pop("workload")
         inferred["client_id"] = "private-client-marker-must-not-persist"
+        # Brackets and quotes inside JSON strings are content, not nesting.
+        inferred["messages"][0]["content"] += (' literal [{"quoted": "\\"}] ' * 140)
         status, decision, headers = call(base, "/decide/v2", inferred)
         assert status == 200 and cap(headers), (runtime, status, decision)
         assert headers.get("X-Request-Id") == "r-1"
@@ -93,6 +175,7 @@ def scenario(runtime: str, folder: Path):
         }
 
         failed = outcome(decision, primary)
+        malformed_feedback(base, failed)  # must not consume its event or attempt
         status, receipt, headers = call(base, "/feedback/v2", failed)
         assert status == 200 and receipt == {"replayed": False, "learning_applied": False}
         assert cap(headers)
@@ -143,6 +226,8 @@ def scenario(runtime: str, folder: Path):
     assert attempts[1]["learning_applied"] is False
     assert all("text" not in event and "session_id" not in event for event in plans + attempts)
     assert SECRET_PROMPT not in trace.read_text()
+    assert PRIVATE_SYNTAX_MARKER[:10] not in trace.read_text()
+    assert PRIVATE_SYNTAX_MARKER[:10] not in state.read_text()
     assert "private-client-marker-must-not-persist" not in trace.read_text()
     assert "private-client-marker-must-not-persist" not in state.read_text()
 
@@ -186,7 +271,7 @@ def main():
         folder = Path(tmp)
         for runtime in COMMANDS:
             scenario(runtime, folder)
-    print("OUTCOME V2 HTTP: both CLI sidecars pass opt-in, auth, strict pairs, actual/fallback, replay, capacity, expiry, restart and no-learning checks")
+    print("OUTCOME V2 HTTP: both CLI sidecars pass opt-in, auth, strict pairs, raw JSON rejection, actual/fallback, replay, capacity, expiry, restart and no-learning checks")
 
 
 if __name__ == "__main__":
