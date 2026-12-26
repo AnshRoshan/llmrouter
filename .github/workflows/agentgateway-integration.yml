@@ -1,0 +1,39 @@
+name: Agentgateway native callout integration
+
+on:
+  pull_request:
+    paths:
+      - 'integrations/agentgateway/**'
+      - 'llmrouter/src/**'
+      - '.github/workflows/agentgateway-integration.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'integrations/agentgateway/**'
+      - 'llmrouter/src/**'
+      - '.github/workflows/agentgateway-integration.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-callout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify the pinned Linux amd64 binary
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64 \
+            -o "$RUNNER_TEMP/agentgateway"
+          printf '%s  %s\n' '69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191' "$RUNNER_TEMP/agentgateway" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/agentgateway"
+      - name: Native gateway + authenticated sidecar + local mock providers
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: python integrations/agentgateway/smoke.py --agentgateway "$RUNNER_TEMP/agentgateway"
