@@ -31,6 +31,13 @@ test("full first user input changes estimated cost", () => {
   close(e.decide(long).candidates[0].costUsd, .046);
 });
 
+test("text estimate does not count image block repr or UTF-16 units", () => {
+  const e = engine();
+  const r = req([["user", [{type: "image"}, {type: "text", text: "describe"}]]]);
+  assert.equal(e.estimateTotalTokens(r), 2);
+  assert.equal(e.estimateTotalTokens(req([["user", "😀".repeat(8)]])), 2);
+});
+
 test("new user and parallel tool outputs excluded from reusable prefix", () => {
   const e = engine();
   const r = req([["system", "s".repeat(4000)], ["user", "u".repeat(400)],

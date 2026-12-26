@@ -32,11 +32,35 @@ import {
 import {
   Candidate,
   Decision,
+  Message,
   RoutingRequest,
   SegmentKind,
   WorkloadClass,
 } from "./types.js";
 import { validateAllowedPairShape } from "./types.js";
+
+/** Count code points like Python's len, not UTF-16 units. */
+function textChars(value: string): number {
+  return [...value].length;
+}
+
+/** Estimate text/tool-result input, not image or other modality token counts. */
+function estimateText(message: Message): string {
+  if (typeof message.content === "string") return message.content;
+  const parts: string[] = [];
+  for (const block of message.content) {
+    let value: unknown;
+    if (block !== null && typeof block === "object" && !Array.isArray(block)) {
+      if (block.type === "text") value = block.text;
+      else if (block.type === "tool_result") value = block.content;
+      else continue;
+    } else value = block;
+    if (value == null) parts.push("");
+    else if (typeof value === "string") parts.push(value);
+    else parts.push(JSON.stringify(value) ?? "");
+  }
+  return parts.join("\n");
+}
 
 export interface Weights {
   quality: number;
@@ -131,10 +155,10 @@ export class PolicyEngine {
     }
     let chars = 0;
     for (const [i, m] of req.messages.entries()) {
-      if (m.role === "system" || i < boundary) chars += m.text.length;
+      if (m.role === "system" || i < boundary) chars += textChars(estimateText(m));
     }
-    for (const t of req.tools) chars += JSON.stringify(t).length;
-    for (const r of req.retrieved) chars += r.length;
+    for (const t of req.tools) chars += textChars(JSON.stringify(t));
+    for (const r of req.retrieved) chars += textChars(r);
     const est = Math.trunc(chars * this.config.estTokensPerChar);
     return est > 0 ? est : 0;
   }
@@ -142,9 +166,9 @@ export class PolicyEngine {
   /** Full prompt INCLUDING the current user turn — the window check uses this. */
   estimateTotalTokens(req: RoutingRequest): number {
     let chars = 0;
-    for (const m of req.messages) chars += m.text.length;
-    for (const t of req.tools) chars += JSON.stringify(t).length;
-    for (const r of req.retrieved) chars += r.length;
+    for (const m of req.messages) chars += textChars(estimateText(m));
+    for (const t of req.tools) chars += textChars(JSON.stringify(t));
+    for (const r of req.retrieved) chars += textChars(r);
     const est = Math.trunc(chars * this.config.estTokensPerChar);
     return Math.max(est, this.estimatePrefixTokens(req));
   }
@@ -565,8 +589,8 @@ export class PolicyEngine {
   segmentTokens(
     req: RoutingRequest, prefixTokens: number,
   ): Map<SegmentKind, number> {
-    const toks = (s: string) => Math.trunc(s.length * this.config.estTokensPerChar);
-    const sysT = toks(req.systemText());
+    const toks = (s: string) => Math.trunc(textChars(s) * this.config.estTokensPerChar);
+    const sysT = toks(req.messages.filter(m => m.role === "system").map(estimateText).join("\n"));
     const toolsT = req.tools.reduce((a, t) => a + toks(JSON.stringify(t)), 0);
     const retrT = req.retrieved.reduce((a, r) => a + toks(r), 0);
     const histT = Math.max(0, prefixTokens - sysT - toolsT - retrT);

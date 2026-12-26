@@ -43,6 +43,12 @@ class PromptCostTest(unittest.TestCase):
         self.assertAlmostEqual(engine.decide(short).candidates[0].cost_usd, 0.00604)
         self.assertAlmostEqual(engine.decide(long).candidates[0].cost_usd, 0.046)
 
+    def test_text_estimate_does_not_count_image_block_repr_or_utf16_units(self):
+        engine = make_engine()
+        r = req([("user", [{"type": "image"}, {"type": "text", "text": "describe"}])])
+        self.assertEqual(engine.estimate_total_tokens(r), 2)
+        self.assertEqual(engine.estimate_total_tokens(req([("user", "😀" * 8)])), 2)
+
     def test_new_user_and_parallel_tool_outputs_are_not_reusable(self):
         engine = make_engine()
         r = req([("system", "s" * 4000), ("user", "u" * 400),

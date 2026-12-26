@@ -19,7 +19,7 @@ import json
 import time
 from datetime import datetime
 from dataclasses import dataclass, field
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 from . import economics
 from .affinity import SessionPolicy, affinity_prior, pick_backend, rendezvous_pick
@@ -33,6 +33,7 @@ if False:  # pragma: no cover
 from .types import (
     Candidate,
     Decision,
+    Message,
     RoutingRequest,
     SegmentKind,
     WorkloadClass,
@@ -43,13 +44,40 @@ DEFAULT_EST_PREFIX_TOKENS = 4000
 
 
 def _tool_chars(tool: Mapping[str, Any]) -> int:
-    """Tool-schema length, serialized exactly as the fingerprint does.
+    """Count compact JSON text; non-ASCII text counts code points."""
+    return len(json.dumps(tool, separators=(",", ":"), ensure_ascii=False))
 
-    Must match the JS engine's `JSON.stringify(tool)` byte-for-byte so both
-    runtimes estimate the same token counts and make the same decisions —
-    the cross-runtime parity suite asserts this.
+
+def _estimate_text(message: Message) -> str:
+    """Text used by the char/token heuristic, not modality token accounting.
+
+    Include text and tool-result content; skip image and other non-text
+    blocks rather than pricing their string representation as model input.
+    Structured tool output is estimated from compact JSON. The gateway's
+    actual usage remains authoritative for modality-specific token costs.
     """
-    return len(json.dumps(tool, separators=(",", ":")))
+    content = message.content
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, Mapping):
+            kind = block.get("type")
+            if kind == "text":
+                value = block.get("text")
+            elif kind == "tool_result":
+                value = block.get("content")
+            else:
+                continue
+        else:
+            value = block
+        if value is None:
+            parts.append("")
+        elif isinstance(value, str):
+            parts.append(value)
+        else:
+            parts.append(json.dumps(value, separators=(",", ":"), ensure_ascii=False, default=str))
+    return "\n".join(parts)
 
 
 @dataclass(frozen=True)
@@ -157,7 +185,7 @@ class PolicyEngine:
                     while boundary and req.messages[boundary - 1].role in input_roles:
                         boundary -= 1
                 break
-        chars = sum(len(m.text) for i, m in enumerate(req.messages)
+        chars = sum(len(_estimate_text(m)) for i, m in enumerate(req.messages)
                     if m.role == "system" or i < boundary)
         for t in req.tools:
             chars += _tool_chars(t)
@@ -173,7 +201,7 @@ class PolicyEngine:
         yet), but the provider's context window does not — the pre-call window
         check must count everything.
         """
-        chars = sum(len(m.text) for m in req.messages)
+        chars = sum(len(_estimate_text(m)) for m in req.messages)
         chars += sum(_tool_chars(t) for t in req.tools)
         chars += sum(len(r) for r in req.retrieved)
         est = int(chars * self.config.est_tokens_per_char)
@@ -616,7 +644,7 @@ class PolicyEngine:
         def toks(s: str) -> int:
             return int(len(s) * self.config.est_tokens_per_char)
 
-        sys_t = toks(req.system_text())
+        sys_t = toks("\n".join(_estimate_text(m) for m in req.messages if m.role == "system"))
         tools_t = sum(int(_tool_chars(t) * self.config.est_tokens_per_char)
                       for t in req.tools)
         retr_t = sum(toks(r) for r in req.retrieved)
