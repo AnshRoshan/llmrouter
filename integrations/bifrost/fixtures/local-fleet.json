@@ -1,0 +1,55 @@
+{
+  "schema": "llmrouter-fleet-v1",
+  "models": [
+    {
+      "model_id": "fixture-chat",
+      "input_per_mtok": 1,
+      "output_per_mtok": 2,
+      "context_window": 32768,
+      "supports_tools": false,
+      "supports_vision": false,
+      "quality_prior": {
+        "agent": 0.8,
+        "chat": 0.8,
+        "rag": 0.8,
+        "batch": 0.8,
+        "code": 0.8,
+        "vision": 0.8,
+        "unknown": 0.8
+      },
+      "p50_latency_ms": 100,
+      "cache": {
+        "read_mult": 0.1,
+        "write_mult_5m": 1,
+        "write_mult_1h": 1,
+        "min_cacheable_tokens": 32,
+        "ttl_options": [
+          "5m"
+        ],
+        "ttl_refreshes_on_hit": true,
+        "supports_mixed_ttl": false,
+        "max_breakpoints": 0
+      }
+    }
+  ],
+  "backends": [
+    {
+      "backend_id": "backend-a",
+      "deployment": "api",
+      "models": [
+        "fixture-chat"
+      ],
+      "priority": 0,
+      "cost_factor": 1
+    },
+    {
+      "backend_id": "backend-b",
+      "deployment": "api",
+      "models": [
+        "fixture-chat"
+      ],
+      "priority": 1,
+      "cost_factor": 10
+    }
+  ]
+}

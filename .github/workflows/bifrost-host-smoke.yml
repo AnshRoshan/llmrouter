@@ -7,6 +7,7 @@ on:
       - 'integrations/bifrost/go.mod'
       - 'integrations/bifrost/go.sum'
       - 'integrations/bifrost/smoke_bifrost.py'
+      - 'integrations/bifrost/fixtures/local-fleet.json'
       - '.github/workflows/bifrost-host-smoke.yml'
   push:
     branches: [main]
@@ -15,6 +16,7 @@ on:
       - 'integrations/bifrost/go.mod'
       - 'integrations/bifrost/go.sum'
       - 'integrations/bifrost/smoke_bifrost.py'
+      - 'integrations/bifrost/fixtures/local-fleet.json'
       - '.github/workflows/bifrost-host-smoke.yml'
   workflow_dispatch:
 
@@ -68,10 +70,10 @@ jobs:
           time timeout -k 20s 5m go build -p 4 -mod=readonly -trimpath -buildmode=plugin -o "${RUNNER_TEMP}/bifrost-smoke/llmrouter.so" ./llmrouter_plugin
           time timeout -k 30s 14m go build -p 4 -mod=readonly -trimpath -o "${RUNNER_TEMP}/bifrost-smoke/bifrost-http" ./bifrost-http
           ls -lh "${RUNNER_TEMP}/bifrost-smoke/"
-      - name: Exercise real HTTP host against synthetic local decision endpoint and providers
+      - name: Exercise real HTTP host against mock and configured Python CLI sidecars
         shell: bash
         run: |
           set -euo pipefail
-          PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 120s python3 integrations/bifrost/smoke_bifrost.py \
+          PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s python3 integrations/bifrost/smoke_bifrost.py \
             --bifrost "${RUNNER_TEMP}/bifrost-smoke/bifrost-http" \
             --plugin "${RUNNER_TEMP}/bifrost-smoke/llmrouter.so"
