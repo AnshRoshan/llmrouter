@@ -42,7 +42,7 @@ def call(base: str, path: str, body: Any = None, *, token: str = TOKEN):
 
 
 @contextlib.contextmanager
-def launch(runtime: str, state: Path, trace: Path | None,
+def launch(runtime: str, state: Path | None, trace: Path | None,
            *, extra: tuple[str, ...] = ()) -> Iterator[str]:
     # Close the reservation immediately before starting the CLI; each test
     # uses a separate port, state file, and trace file.
@@ -52,8 +52,10 @@ def launch(runtime: str, state: Path, trace: Path | None,
     base = f"http://127.0.0.1:{port}"
     cmd = COMMANDS[runtime] + [
         "--host", "127.0.0.1", "--port", str(port),
-        "--state", str(state), "--token", TOKEN,
+        "--token", TOKEN,
     ]
+    if state is not None:
+        cmd += ["--state", str(state)]
     if trace is not None:
         cmd += ["--trace", str(trace), "--trace-redact"]
     cmd += list(extra)

@@ -67,6 +67,7 @@ jobs:
           python llmrouter/scripts/sidecar_outcomes_http.py
           python llmrouter/scripts/sidecar_final_http.py
           python llmrouter/scripts/sidecar_canonical_identity.py
+          python llmrouter/scripts/sidecar_authoritative_affinity.py
           python llmrouter/scripts/sidecar_transport.py
       - name: cross-runtime live cost coverage
         run: python llmrouter/scripts/sidecar_cost_coverage.py

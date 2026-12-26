@@ -905,6 +905,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--outcomes-max-pairs", type=int, default=64)
     p.add_argument("--outcomes-max-attempts", type=int, default=16)
     p.add_argument("--verbose", action="store_true")
+    from .serve import add_affinity_arguments
+    add_affinity_arguments(p)
     p.set_defaults(func=_cmd_serve)
 
     p = sub.add_parser("trace",
