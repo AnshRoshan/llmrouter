@@ -40,7 +40,7 @@ fresh address-bar load as well as in-page navigation when changing these.
   choice; it must never choose on behalf of the engine. The site makes no
   provider call. For engine changes regenerate the checked-in browser modules
   and demo bundle as described in [Contributing](../CONTRIBUTING.md).
-- **Hero:** edit `scripts/site-hero/hero.js`, not its generated bundle. The
+- **Hero:** edit `scripts/site-hero/hero.js` and `scripts/site-hero/optics.js`, not the generated bundle or fallback SVG. The
   small, separately locked build project is only for the illustration; it does
   not add dependencies to Python or Node routing packages. Rebuild from source:
 
@@ -50,8 +50,17 @@ fresh address-bar load as well as in-page navigation when changing these.
   npm run build
   ```
 
-  This produces `website/assets/hero/hero-bundle.js`. Keep the bundled
-  Three.js notice with the distributed asset; keep the font license notices
+  This produces `website/assets/hero/hero-bundle.js` and the matching
+  inline fallback SVG in `website/index.html`. The original V6 prism's
+  projected cross-section, wavelength entrance/exit paths and single
+  selector plane share one deterministic geometry plan. The selector's
+  major axis follows the exit face and is centered on the central
+  wavelength; candidate rays join into a soft spectral surface, with only
+  the selected route transmitted as a tapered, attenuated light ribbon.
+  Dispersion is deliberately exaggerated in this illustrative slice:
+  the colors represent candidate decisions, not measured refractive
+  indices, a physical passive filter, or provider characteristics.
+  Keep the bundled Three.js notice with the distributed asset; keep the font license notices
   with the self-hosted fonts. When editing motion, check a narrow screen,
   keyboard/pause controls, reduced motion, and the no-WebGL fallback.
 
