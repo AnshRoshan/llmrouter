@@ -147,7 +147,7 @@ result = await bridge.acompletion(
 )
 ```
 
-The only public entry point is `acompletion` on the bridge. A host that wants
+The legacy v1 public entry point is `acompletion` on the bridge (the separately negotiated v2 interface is below). A host that wants
 ordinary fixed-model requests must keep its existing separately authenticated
 path. This is not a global hook for every model. Do not expose the internal
 LiteLLM Router to clients; do not turn client metadata, unverified tenancy or
@@ -223,6 +223,97 @@ the sidecar deployment changes. Exact-pair capability is only a routing
 optimization: the adapter always independently validates the selected pair,
 even when proof is present, so no authorization depends on the sidecar's claims.
 
+## Opt-in v2 authoritative delivery receipts (non-streaming)
+
+For the first controlled execution seam, the pinned SDK supports explicit
+OpenAI-compatible deployments (`openai/...`) with native retries and all
+fallbacks disabled. This is a separate **session-stateless** mode; it does not
+pin sessions, change health/cache learning, or update legacy cost counters.
+Keep v1 for sticky affinity. Launch one trusted private, authenticated sidecar
+with `--outcomes-v2`, and ensure the same process receives the plan, attempt,
+and final receipts (do not round-robin these requests across independent
+ledgers). The negotiated client requires `allowed_pairs_v1`, `outcomes_v2`,
+and `outcomes_final_v2` on health discovery and **every successful v2
+response**. Missing proof denies use; there is no v1 fallback.
+
+Configure the bridge as above, but use `await SidecarClient(...).with_outcomes_v2()`
+instead of `with_exact_pairs()`. V2 rejects non-OpenAI-compatible deployments,
+mock responses, provider option overrides, and nonzero SDK retries; use
+explicit `model_info.id` plus the supported provider model, API base, key,
+timeout, and `max_retries: 0`. The host must keep the SDK's global
+configuration, plugins, callbacks, credentials, caching, and transport
+trusted; do not expose the Router or these objects to API clients.
+
+```python
+# After the same authenticated host scope and budget checks shown above:
+pending = bridge.begin_v2(
+    model=virtual, scope=scope, messages=[{"role": "user", "content": "Hello"}],
+    max_tokens=128,
+)
+result = await pending.acompletion()   # exactly once; non-stream text chat
+# If the initial receipt's acknowledgement was lost, retry without another
+# model request. This is optional before delivery; success finalization also
+# retries the exact attempt event when needed.
+await pending.retry_attempt_receipt()
+
+# Here the trusted application actually delivers this exact SDK result.
+# For example, perform and await its own downstream delivery operation;
+# the bridge cannot infer it from returning a result or HTTP status.
+# ONLY after the host observes successful delivery:
+await pending.finalize_delivery("succeeded")
+# If delivery failed or the client disconnected, instead select "failed" or
+# "cancelled"; do not report succeeded simply because the upstream completed.
+```
+
+`begin_v2` creates a one-shot host-only handle, so the host may retain it even
+if SDK execution raises or is cancelled. A verified non-stream response is
+accepted as an upstream successful attempt only when the native LiteLLM
+response deployment identifier (`_hidden_params.model_id`) maps uniquely to
+the locally authorized, narrowed pair, its model group matches, and native
+retry/fallback counters prove no router retries/fallbacks. The bridge rejects
+unattributed/mismatched or cached results rather than inventing actual
+execution. No provider-returned model string, recommendation, HTTP status,
+or logging callback is a final winner. In v2 the provider SDK's retry count
+is also explicitly zero. The host must not mutate response attribution or
+invoke the internal Router outside the bridge.
+
+Successful-attempt feedback contains opaque request, decision, event and
+attempt IDs, the actual pair, and only known normalized usage: for this
+OpenAI-compatible contract, explicit inclusive prompt tokens minus explicit
+cached tokens, completion tokens, cached tokens, and zero separately billed
+cache writes. Missing, inconsistent or incompatible cache-write counters
+omit usage entirely; no fake zero for unknown usage, no modeled USD or
+invoice claims. The initial integration does not attribute failed or
+cancelled upstream attempts without verified actual execution evidence. On
+execution failure/cancellation after a valid plan, it best-effort reports
+a final no-winner result and preserves the host's exception/cancellation.
+Rejected or ambiguous plans may not have a usable decision ID, so must
+not produce invented feedback. A successful request that the host fails
+to deliver retains its successful attempt receipt but has no final winner.
+
+If acknowledgement of an attempt or final receipt is lost, retain this
+handle. The retry methods resend the **same immutable bytes and event IDs**;
+they do not execute the model again. `attempt_recorded` and
+`final_recorded` indicate acknowledged receipt, not learning or durable
+billing. A final result cannot be changed once chosen; success requires an
+already verified successful attempt and its acknowledgement. A repeated
+same-outcome call may complete a pending receipt, but never emits a second
+distinct event. An initial attempt receipt outage does not discard a verified
+completion; the host decides whether to deliver it. Retry
+`finalize_delivery` with the original outcome on a bounded temporary
+failure, and surface unresolved receipts to trusted host operations. If the
+sidecar restarts, the ledger expires, or the host loses the in-memory handle,
+these receipts cannot be recovered by this adapter. No durable queue or
+distributed delivery guarantee is claimed.
+
+The SDK's actual loopback test uses synthetic provider counts and exercises
+successful final delivery, host non-delivery, real HTTP failure, cancellation
+after upstream arrival, rejected/mismatched identities, and lost receipt
+acknowledgements after sidecar acceptance without extra provider calls.
+Run with `python -B -m unittest discover -s integrations/litellm/tests -p test_outcomes_v2.py -v`.
+Streaming, multi-attempt attribution, other provider cache semantics, and a
+real downstream transport require separate integration and verification.
+
 ## Integration boundaries and follow-ups
 
 * The general SDK `Router(plugins=[...])` hook is supported. LiteLLM Proxy YAML
@@ -235,10 +326,10 @@ even when proof is present, so no authorization depends on the sidecar's claims.
 * v1 records the planned recommendation. It does not provide a reliable
   idempotent actual execution/usage feedback transaction. This adapter never
   invents `observed_usage`, feeds recommended pairs back as actual execution,
-  or treats suitability/cost estimates as billing. Wire a future actual per-
-  attempt outcome hook (planned decision ID, actual pair, stable event ID,
-  counters, latency) only after the sidecar and gateway agree on the versioned
-  contract. Streaming/failed/cancelled attempts need separate accounting.
+  or treats suitability/cost estimates as billing. The explicit stateless v2
+  seam above binds an actual provider result to the plan and validates controlled
+  non-stream success and final host delivery; full streaming/failed/cancelled
+  attempt attribution remains separate.
 * Because v1 only accepts model allowlists and cannot distinguish deployment
   identity beyond pair IDs, an unavailable/mismatched backend can cause a
   safe false negative (denied route) when the exact-pair extension is not

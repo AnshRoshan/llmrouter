@@ -102,6 +102,11 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             }
             fixture._calls.append(record)
             ordinal = len(fixture._calls)
+            hold = fixture._holds.popleft() if fixture._holds else None
+        if hold is not None:
+            # Tests may cancel after the actual HTTP request arrives, before
+            # response delivery. Bound the wait even if the test aborts.
+            hold.wait(timeout=5)
         if status != 200:
             self._json(status, {"error": {
                 "message": "synthetic local provider unavailable",
@@ -116,10 +121,13 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         response_id = f"chatcmpl-{fixture.backend_id}-{ordinal}"
         common = {"id": response_id, "model": model, "created": 0}
         if not stream:
-            self._json(200, {**common, "object": "chat.completion", "usage": usage,
-                              "choices": [{"index": 0, "message": {
-                                  "role": "assistant", "content": content,
-                              }, "finish_reason": "stop"}]})
+            try:
+                self._json(200, {**common, "object": "chat.completion", "usage": usage,
+                                  "choices": [{"index": 0, "message": {
+                                      "role": "assistant", "content": content,
+                                  }, "finish_reason": "stop"}]})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
 
         self.send_response(200)
@@ -155,6 +163,7 @@ class LocalProvider:
         self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
         self._failures: deque[int] = deque()
+        self._holds: deque[threading.Event] = deque()
         self._cache: set[str] = set()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
         self._server.fixture = self
@@ -167,6 +176,12 @@ class LocalProvider:
         """Snapshots containing model, backend, status and fixture-only counts."""
         with self._lock:
             return [dict(c) for c in self._calls]
+
+    def hold_next(self) -> threading.Event:
+        event = threading.Event()
+        with self._lock:
+            self._holds.append(event)
+        return event
 
     def fail_next(self, status: int = 503) -> None:
         if not 400 <= status <= 599:
@@ -187,10 +202,11 @@ class LocalProvider:
 class SidecarProcess:
     """Start the actual installed core CLI on a private ephemeral port."""
 
-    def __init__(self, fleet_path: str | Path, trace_path: str | Path):
+    def __init__(self, fleet_path: str | Path, trace_path: str | Path, *, outcomes_v2: bool = False):
         self.fleet_path = Path(fleet_path).resolve()
         self.trace_path = Path(trace_path).resolve()
         self.token = SIDECAR_TOKEN
+        self.outcomes_v2 = outcomes_v2
         self._process: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> "SidecarProcess":
@@ -208,6 +224,7 @@ class SidecarProcess:
             "--port", str(port), "--token", self.token,
             "--fleet-config", str(self.fleet_path),
             "--trace", str(self.trace_path), "--trace-redact",
+            *(["--outcomes-v2"] if self.outcomes_v2 else []),
         ], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL)
         opener = build_opener(ProxyHandler({}))
