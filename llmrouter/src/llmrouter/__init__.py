@@ -88,6 +88,7 @@ from .economics import (
 )
 from .learning import (
     CHECKPOINT_FORMAT,
+    PORTABLE_CHECKPOINT_FORMAT,
     FEATURE_NAMES,
     FeedbackSample,
     ModelHead,
@@ -254,6 +255,7 @@ __all__ = [
     "adapter_for",
     # learning
     "CHECKPOINT_FORMAT",
+    "PORTABLE_CHECKPOINT_FORMAT",
     "FEATURE_NAMES",
     "QualityModel",
     "ModelHead",

@@ -363,7 +363,8 @@ export class PolicyEngine {
     const allowed = this.allowedModels(req);
 
     // Learned quality: one feature vector per decision, reused per card.
-    const features = this.qualityModel ? extractFeatures(req, workload) : null;
+    const features = this.qualityModel
+      ? extractFeatures(req, workload, this.qualityModel.checkpointFormat) : null;
     if (this.qualityModel && features) {
       const [covered, total] = this.qualityModel.coverage([...allowed]);
       if (covered > 0) {

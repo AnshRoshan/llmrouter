@@ -9,8 +9,12 @@ This is the decision engine of the Python
 formulas (`R*` amortization, `E*` expiry threshold, TTL policy), and scoring.
 The two runtimes compare covered decisions in a parity suite, including
 fixtures with a **learned quality checkpoint** trained in Python and loaded
-with `QualityModel.fromJson(...)` here. This is fixture-based validation,
-not a guarantee of identical output for every request, state or provider.
+with `QualityModel.fromJson(...)` here. Historical quality-v1 checkpoints keep
+Node's original feature encoding (which can differ from Python on Unicode and
+structured input). Retrain in Python with `--portable` for the explicit v2
+feature contract; see [compatibility guidance](../../docs/portable-quality.md).
+This is fixture-based validation, not a guarantee of identical output for
+every request, state or provider.
 State snapshots (`llmrouter-state-v1`) have a shared format and covered
 restore fixtures; use separate state files per process, not one concurrently
 written file. `npx llmrouter serve` exposes the HTTP decision sidecar

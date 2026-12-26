@@ -84,7 +84,7 @@ Local `eval --ci` checks routing regressions; synthetic fixtures do not demonstr
 - **Legacy v1:** `observed_usage` is sequential next-request feedback. Do not treat the recommendation as a record of actual execution.
 - **Stateless v2:** the private opt-in attempt/final ledger correlates successful attempts with host-confirmed delivery and detects replay. It does not learn affinity or quality. See the [outcome ledger](GATEWAY-OUTCOMES.md).
 - **Authoritative affinity v2:** a separate, experimental [loopback-only mode](docs/authoritative-affinity-http.md) can use explicit final delivery and measured cache observations on the next plan. It is process-local, not durable or distributed. The [dedicated LiteLLM SDK path](integrations/litellm/README.md) verifies a trusted, nonstream host with local mock providers.
-- **Across runtimes:** Python and Node share scoring formulas, learned-quality checkpoint and snapshot formats, with parity tests on supported fixtures. Use explicit tenant-scoped session IDs. Legacy implicit hashes differ; opt-in [canonical-v2 identity](docs/canonical-identity.md) does not migrate old state or support a full cross-runtime snapshot handoff.
+- **Across runtimes:** Python and Node share scoring formulas and versioned checkpoint/snapshot formats, with parity tests on supported fixtures. Legacy learned-quality v1 feature semantics are runtime-local; retrain explicitly for [portable quality features](docs/portable-quality.md). Use explicit tenant-scoped session IDs. Legacy implicit hashes differ; opt-in [canonical-v2 identity](docs/canonical-identity.md) does not migrate old state or support a full cross-runtime snapshot handoff.
 
 </details>
 

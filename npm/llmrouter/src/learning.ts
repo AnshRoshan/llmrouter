@@ -4,17 +4,25 @@
  *   quality(m, x) = clamp( prior(m, workload) + λ · (b + w·x), 0, 1 )
  *   λ = n / (n + k)
  *
- * Training lives in Python only; a checkpoint is a portable JSON artifact and
- * this module consumes it. Feature extraction mirrors Python byte-for-byte:
- * same FIXED feature order, same JSON.stringify serialization for tool schemas,
- * same float64 accumulation order — so both runtimes make identical decisions
- * from the same checkpoint.
+ * Training lives in Python only; this module consumes checkpoints. Historical
+ * v1 checkpoints retain their original runtime-local feature extraction.
+ * V2 checkpoints opt into a shared portable feature encoder and keep the
+ * fixed feature order and float64 head accumulation.
  */
+import { canonicalEncode } from "./canonical_identity.js";
 import { PriceCard } from "./pricing.js";
 import { CODE_MARKERS } from "./signals.js";
-import { RoutingRequest, WorkloadClass } from "./types.js";
+import { Message, RoutingRequest, WorkloadClass } from "./types.js";
 
 export const CHECKPOINT_FORMAT = "llmrouter-quality-v1";
+export const PORTABLE_CHECKPOINT_FORMAT = "llmrouter-quality-v2";
+export type CheckpointFormat = typeof CHECKPOINT_FORMAT | typeof PORTABLE_CHECKPOINT_FORMAT;
+
+function checkCheckpointFormat(value: unknown): asserts value is CheckpointFormat {
+  if (value !== CHECKPOINT_FORMAT && value !== PORTABLE_CHECKPOINT_FORMAT) {
+    throw new Error(`unsupported checkpoint format ${String(value)}`);
+  }
+}
 
 /** FIXED ORDER — mirrors Python FEATURE_NAMES. Checked against the checkpoint. */
 export const FEATURE_NAMES: readonly string[] = [
@@ -35,21 +43,57 @@ function logNorm(chars: number, divisor: number): number {
   return Math.min(1.0, Math.log10(1.0 + chars) / divisor);
 }
 
+/** Literal portable text projection. Never stringify an unknown object. */
+function portableText(message: Message): string {
+  if (typeof message.content === "string") return message.content;
+  const out: string[] = [];
+  for (const block of message.content as readonly unknown[]) {
+    if (typeof block === "string") out.push(block);
+    else if (block !== null && typeof block === "object") {
+      const item = block as Record<string, unknown>;
+      const value = item.type === "text" ? item.text :
+        item.type === "tool_result" ? item.content : undefined;
+      if (typeof value === "string") out.push(value);
+    }
+  }
+  return out.join("\n");
+}
+
+function scalarLength(text: string): number {
+  let length = 0;
+  for (const ch of text) {
+    const point = ch.codePointAt(0)!;
+    if (point >= 0xd800 && point <= 0xdfff) {
+      throw new Error("portable quality features require Unicode scalar strings");
+    }
+    length += 1;
+  }
+  return length;
+}
+
 export function extractFeatures(
   req: RoutingRequest, workload: WorkloadClass,
+  checkpointFormat: CheckpointFormat = CHECKPOINT_FORMAT,
 ): number[] {
+  checkCheckpointFormat(checkpointFormat);
+  const portable = checkpointFormat === PORTABLE_CHECKPOINT_FORMAT;
   const onehot = WORKLOAD_ONEHOT.map((w) => (w === workload ? 1.0 : 0.0));
 
   let toolChars = 0;
-  for (const t of req.tools) toolChars += JSON.stringify(t).length;
+  for (const t of req.tools) {
+    toolChars += portable ? canonicalEncode(t).length : JSON.stringify(t).length;
+  }
+  const length = portable ? scalarLength : (text: string) => text.length;
   let prefixChars = 0;
   for (const m of req.messages) {
-    if (m.role === "system") prefixChars += m.text.length;
-    else if (m.role !== "user" || !req.isFirstTurn) prefixChars += m.text.length;
+    if (m.role !== "user" || !req.isFirstTurn) {
+      prefixChars += length(portable ? portableText(m) : m.text);
+    }
   }
-  for (const r of req.retrieved) prefixChars += r.length;
+  for (const r of req.retrieved) prefixChars += length(r);
 
-  const userText = req.firstUserText();
+  const firstUser = portable ? req.messages.find(m => m.role === "user") : undefined;
+  const userText = portable ? (firstUser ? portableText(firstUser) : "") : req.firstUserText();
   const codeHits = CODE_MARKERS.filter((mk) => userText.includes(mk)).length;
 
   return [
@@ -64,7 +108,7 @@ export function extractFeatures(
     req.isFirstTurn ? 1.0 : 0.0,
     Math.min(1.0, codeHits / 6.0),
     Math.min(1.0, req.retrieved.length / 4.0),
-    logNorm(userText.length, 4.0),
+    logNorm(length(userText), 4.0),
   ];
 }
 
@@ -74,11 +118,37 @@ export interface ModelHead {
   samples: number;
 }
 
+function portableNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) &&
+    (!Number.isInteger(value) || Number.isSafeInteger(value));
+}
+
+function validatePortableHead(bias: unknown, weights: unknown, samples: unknown): void {
+  if (!portableNumber(bias) || !Array.isArray(weights) || weights.length !== N_FEATURES ||
+      !Array.from(weights).every(portableNumber) || !portableNumber(samples) ||
+      samples < 0 || !Number.isSafeInteger(samples)) {
+    throw new Error("portable checkpoint requires finite numeric weights and nonnegative safe-integer samples");
+  }
+}
+
+function validatePortableShrinkage(k: unknown): void {
+  if (!portableNumber(k) || k <= 0) {
+    throw new Error("portable checkpoint requires positive finite shrinkage_k");
+  }
+}
+
 export class QualityModel {
   constructor(
     public readonly heads: ReadonlyMap<string, ModelHead>,
     public readonly shrinkageK: number = 20.0,
-  ) {}
+    public readonly checkpointFormat: CheckpointFormat = CHECKPOINT_FORMAT,
+  ) {
+    checkCheckpointFormat(checkpointFormat);
+    if (checkpointFormat === PORTABLE_CHECKPOINT_FORMAT) {
+      validatePortableShrinkage(shrinkageK);
+      for (const head of heads.values()) validatePortableHead(head.bias, head.weights, head.samples);
+    }
+  }
 
   /** b + w·x, accumulated in feature order (same float64 ops as Python). */
   static raw(head: ModelHead, x: readonly number[]): number {
@@ -104,12 +174,8 @@ export class QualityModel {
   }
 
   static fromJson(obj: Record<string, unknown>): QualityModel {
-    if (obj.format !== CHECKPOINT_FORMAT) {
-      throw new Error(
-        `unsupported checkpoint format ${String(obj.format)}, ` +
-          `expected ${CHECKPOINT_FORMAT}`,
-      );
-    }
+    const format = obj.format;
+    checkCheckpointFormat(format);
     const names = obj.feature_names as string[] | undefined;
     if (
       !names || names.length !== FEATURE_NAMES.length ||
@@ -119,6 +185,19 @@ export class QualityModel {
         "checkpoint feature set does not match this engine version — " +
           "retrain it with `llmrouter train`",
       );
+    }
+    if (format === PORTABLE_CHECKPOINT_FORMAT) {
+      validatePortableShrinkage(obj.shrinkage_k === undefined ? 20 : obj.shrinkage_k);
+      const rawHeads = obj.heads === undefined ? {} : obj.heads;
+      if (rawHeads === null || typeof rawHeads !== "object" || Array.isArray(rawHeads)) {
+        throw new Error("portable checkpoint heads must be an object");
+      }
+      for (const head of Object.values(rawHeads)) {
+        if (head === null || typeof head !== "object" || Array.isArray(head)) {
+          throw new Error("portable checkpoint head must be an object");
+        }
+        validatePortableHead(head.bias, head.weights, head.samples);
+      }
     }
     const heads = new Map<string, ModelHead>();
     for (const [mid, h] of Object.entries(
@@ -135,6 +214,6 @@ export class QualityModel {
         samples: Number(h.samples),
       });
     }
-    return new QualityModel(heads, Number(obj.shrinkage_k ?? 20.0));
+    return new QualityModel(heads, Number(obj.shrinkage_k ?? 20.0), format);
   }
 }

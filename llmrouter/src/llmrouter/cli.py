@@ -45,7 +45,8 @@ import sys
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
-from .learning import QualityModel, load_feedback, train_heads
+from .learning import (CHECKPOINT_FORMAT, PORTABLE_CHECKPOINT_FORMAT,
+                       QualityModel, load_feedback, train_heads)
 from .policy import PolicyEngine, RouterConfig, Weights
 from . import __version__
 from .router import Router
@@ -647,14 +648,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # train — the feedback loop's offline half
 # --------------------------------------------------------------------------- #
 def cmd_train(args: argparse.Namespace) -> int:
-    samples = load_feedback(args.data)
+    checkpoint_format = PORTABLE_CHECKPOINT_FORMAT if args.portable else CHECKPOINT_FORMAT
+    samples = load_feedback(args.data, checkpoint_format=checkpoint_format)
     if not samples:
         print("no feedback samples found in", args.data, file=sys.stderr)
         return 2
     model, reports = train_heads(
         samples, epochs=args.epochs, lr=args.lr, l2=args.l2,
         holdout=args.holdout, min_samples=args.min_samples, seed=args.seed,
-        shrinkage_k=args.shrinkage_k,
+        shrinkage_k=args.shrinkage_k, checkpoint_format=checkpoint_format,
     )
     if not reports:
         print(f"no model reached min_samples={args.min_samples} — the "
@@ -859,6 +861,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="feedback JSONL ('-' for stdin); rows are pointwise "
                         "(model+outcome) or pairwise (model_a+model_b+winner)")
     p.add_argument("--out", default="quality.json")
+    p.add_argument("--portable", action="store_true",
+                   help="train a v2 checkpoint with portable Python/Node features (retrain; not a v1 relabel)")
     p.add_argument("--epochs", type=int, default=200)
     p.add_argument("--lr", type=float, default=0.25)
     p.add_argument("--l2", type=float, default=1e-4)
