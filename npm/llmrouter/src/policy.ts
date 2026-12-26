@@ -44,23 +44,109 @@ function textChars(value: string): number {
   return [...value].length;
 }
 
-/** Estimate text/tool-result input, not image or other modality token counts. */
+const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text"]);
+const TOOL_CALL_TYPES = new Set(["tool_use", "tool_call", "function_call", "function"]);
+const TOOL_RESULT_TYPES = new Set(["tool_result", "tool_output", "function_call_output"]);
+const NON_TEXT_BLOCK_TYPES = new Set([
+  "image", "image_url", "input_image", "audio", "input_audio", "audio_url",
+  "video", "input_video", "document", "file", "input_file", "binary",
+]);
+const KNOWN_BLOCK_TYPES = new Set([
+  ...TEXT_BLOCK_TYPES, ...TOOL_CALL_TYPES, ...TOOL_RESULT_TYPES, ...NON_TEXT_BLOCK_TYPES,
+]);
+const CONTROL_ROLES = new Set(["system", "developer"]);
+const INPUT_ROLES = new Set(["user", "tool", "function"]);
+
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function compactText(value: unknown): string {
+  return value == null ? "" : typeof value === "string" ? value : JSON.stringify(value) ?? "";
+}
+
+/** Distinguish typed tool-result block arrays from literal JSON output. */
+function isContentArray(values: readonly unknown[]): boolean {
+  const pending = [...values];
+  while (pending.length > 0) {
+    const value = pending.pop();
+    const kind = asObject(value)?.type;
+    if (typeof kind === "string" && KNOWN_BLOCK_TYPES.has(kind)) return true;
+    if (Array.isArray(value)) for (const item of value) pending.push(item);
+  }
+  return false;
+}
+
+/** Text-only heuristic: count known tool-call text and nested result text,
+ * not raw modality representations. Plain structured tool output and call
+ * arguments are approximated as compact JSON; actual provider usage wins. */
 function estimateText(message: Message): string {
   if (typeof message.content === "string") return message.content;
   const parts: string[] = [];
-  for (const block of message.content) {
-    let value: unknown;
-    if (block !== null && typeof block === "object" && !Array.isArray(block)) {
-      if (block.type === "text") value = block.text;
-      else if (block.type === "tool_result") value = block.content;
-      else continue;
-    } else value = block;
-    if (value == null) parts.push("");
-    else if (typeof value === "string") parts.push(value);
-    else parts.push(JSON.stringify(value) ?? "");
+  type Item = { value: unknown; mode: "block" | "result" | "result_block" };
+  const pending: Item[] = Array.from(message.content, (value): Item => ({value, mode:"block"})).reverse();
+  while (pending.length > 0) {
+    const { value, mode } = pending.pop()!;
+    if (value == null) continue;
+    if (typeof value === "string") {
+      if (value) parts.push(value);
+      continue;
+    }
+    if (Array.isArray(value)) {
+      if (mode === "result_block" || isContentArray(value)) {
+        for (let i = value.length - 1; i >= 0; i--)
+          pending.push({value:value[i], mode:"result_block"});
+      } else parts.push(compactText(value));
+      continue;
+    }
+    const block = asObject(value);
+    if (block === undefined) {
+      parts.push(compactText(value));
+      continue;
+    }
+    const kind = block.type;
+    if (typeof kind === "string" && TEXT_BLOCK_TYPES.has(kind)) {
+      if (typeof block.text === "string" && block.text) parts.push(block.text);
+    } else if (typeof kind === "string" && TOOL_CALL_TYPES.has(kind)) {
+      const fn = asObject(block.function) ?? {};
+      const name = block.name || fn.name;
+      if (typeof name === "string" && name) parts.push(name);
+      const args = Object.hasOwn(block, "input") ? block.input
+        : Object.hasOwn(block,"arguments") ? block.arguments : fn.arguments;
+      if (args != null) {
+        const text = compactText(args);
+        if (text) parts.push(text);
+      }
+    } else if (typeof kind === "string" && TOOL_RESULT_TYPES.has(kind)) {
+      pending.push({value:Object.hasOwn(block,"content") ? block.content : block.output, mode:"result"});
+    } else if (typeof kind === "string" && NON_TEXT_BLOCK_TYPES.has(kind)) {
+      continue;
+    } else if (mode === "result" || (mode === "result_block" && kind == null)) {
+      parts.push(compactText(value));
+    }
   }
   return parts.join("\n");
 }
+
+/** Conservative contiguous message prefix before the newest input group.
+ * Leading controls may be stable; trailing system/developer inputs are not. */
+function prefixBoundary(messages: readonly Message[]): number {
+  let leading = 0;
+  while (leading < messages.length && CONTROL_ROLES.has(messages[leading].role)) leading++;
+  for (let i = messages.length - 1; i >= leading; i--) {
+    const role = messages[i].role;
+    if (CONTROL_ROLES.has(role)) continue;
+    let boundary = i;
+    if (INPUT_ROLES.has(role)) {
+      while (boundary > leading && (INPUT_ROLES.has(messages[boundary-1].role)
+          || CONTROL_ROLES.has(messages[boundary-1].role))) boundary--;
+    }
+    return boundary;
+  }
+  return leading;
+}
+
 
 export interface Weights {
   quality: number;
@@ -139,31 +225,19 @@ export class PolicyEngine {
   // ------------------------------------------------------------------ //
   // feature estimation
   // ------------------------------------------------------------------ //
-  /** Reusable history excluding the newest input (including a trailing
-   * consecutive user/tool-result batch), which is still billed normally. */
+  /** Eligible reusable text prefix, not guaranteed cache hits or newest input. */
   estimatePrefixTokens(req: RoutingRequest): number {
-    let boundary = req.messages.length;
-    const inputRoles = new Set(["user", "tool", "function"]);
-    for (let i = req.messages.length - 1; i >= 0; i--) {
-      if (req.messages[i].role !== "system") {
-        boundary = i;
-        if (inputRoles.has(req.messages[i].role)) {
-          while (boundary > 0 && inputRoles.has(req.messages[boundary - 1].role)) boundary--;
-        }
-        break;
-      }
-    }
+    const boundary = prefixBoundary(req.messages);
     let chars = 0;
-    for (const [i, m] of req.messages.entries()) {
-      if (m.role === "system" || i < boundary) chars += textChars(estimateText(m));
-    }
+    for (const m of req.messages.slice(0,boundary)) chars += textChars(estimateText(m));
     for (const t of req.tools) chars += textChars(JSON.stringify(t));
     for (const r of req.retrieved) chars += textChars(r);
     const est = Math.trunc(chars * this.config.estTokensPerChar);
     return est > 0 ? est : 0;
   }
 
-  /** Full prompt INCLUDING the current user turn — the window check uses this. */
+  /** Full estimated textual prompt, including current user input; modality
+   * tokens are not measured by this heuristic. */
   estimateTotalTokens(req: RoutingRequest): number {
     let chars = 0;
     for (const m of req.messages) chars += textChars(estimateText(m));
@@ -590,7 +664,10 @@ export class PolicyEngine {
     req: RoutingRequest, prefixTokens: number,
   ): Map<SegmentKind, number> {
     const toks = (s: string) => Math.trunc(textChars(s) * this.config.estTokensPerChar);
-    const sysT = toks(req.messages.filter(m => m.role === "system").map(estimateText).join("\n"));
+    const boundary = prefixBoundary(req.messages);
+    const sysChars = req.messages.slice(0,boundary)
+      .filter(m => CONTROL_ROLES.has(m.role)).reduce((n,m) => n + textChars(estimateText(m)),0);
+    const sysT = Math.trunc(sysChars * this.config.estTokensPerChar);
     const toolsT = req.tools.reduce((a, t) => a + toks(JSON.stringify(t)), 0);
     const retrT = req.retrieved.reduce((a, r) => a + toks(r), 0);
     const histT = Math.max(0, prefixTokens - sysT - toolsT - retrT);
