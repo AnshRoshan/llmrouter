@@ -43,7 +43,7 @@
     },
     {
       title: "Score",
-      desc: "Every (model, backend) pair is scored on quality, cost, latency, switch cost and measured affinity, under hard constraints: residency, context window, tool support, budget caps and closed-loop pacing. Local GPUs are priced in honest $/MTok from the GPU's hourly rent.",
+      desc: "Every (model, backend) pair is scored on estimated quality, cost, latency, switch cost and cache affinity. Residency, context window and tool support restrict candidates; a soft budget cap may be exceeded and reported. Local GPUs are priced in honest $/MTok from the GPU's hourly rent.",
       facts: ["Pairs, not models", "Learned quality heads optional", "Cold rescore on cache-key drift"],
     },
     {
@@ -53,8 +53,8 @@
     },
     {
       title: "Execute and learn",
-      desc: "Python executes with retries and cross-model failover that never breaks the first streamed token. Every response's usage counters fold back into the session's hit-rate estimate, feedback JSONL trains quality heads, and the eval --ci gate blocks regressions before merge.",
-      facts: ["Streaming-safe failover", "Usage-counter learning", "CI gate on every merge"],
+      desc: "Python executes with retries and cross-model failover that never breaks the first streamed token. Observed usage counters update the session's hit-rate estimate when available, feedback JSONL can train quality heads, and the eval --ci fixture gate checks regressions.",
+      facts: ["Streaming-safe failover", "Usage-counter learning", "Fixture-based CI gate"],
     },
   ];
   let stage = 0;
@@ -109,26 +109,21 @@ async def main():
 asyncio.run(main())`;
 
   const TS = `import {
-  Message, RoutingRequest, WorkloadClass,
-  PolicyEngine, PriceRegistry, BackendRegistry,
+  Message, RoutingRequest, WorkloadClass, buildEngine,
 } from "llmrouter";
 
-const engine = new PolicyEngine(
-  new PriceRegistry(), new BackendRegistry(),
-);
-
-const decision = engine.decide(new RoutingRequest(
+// Decision-only defaults: no provider credentials or calls.
+const engine = buildEngine();
+const request = new RoutingRequest(
   [new Message("user", "refactor this function")],
   WorkloadClass.Code,
-  "user-42",                 // session id: sticky caching
-));
-
-decision.modelId;            // "gpt-frontier-class"
-decision.backendId;          // "openai"
-decision.ttlBySegment;       // system=>1h, history=>5m
+  "session-42",              // opaque session id
+);
+const decision = engine.decide(request);
+engine.recordDecision(request, decision);
 console.log(decision.explain());`;
 
-  const SH = `# the decide-sidecar, both runtimes, one wire format
+  const SH = `# the decide-sidecar (choose one runtime)
 python -m llmrouter serve --port 8787
 npx llmrouter serve --port 8787
 
@@ -138,13 +133,9 @@ curl -s localhost:8787/decide \\
        "content":"extract fields"}],
        "workload":"batch","session_id":"t-9"}'
 
-# {
-#   "model_id": "claude-haiku-class",
-#   "backend_id": "anthropic",
-#   "ttl_by_segment": {"system": "1h"},
-#   "candidates": [ ... six scored pairs ... ],
-#   "reasons": ["workload=batch via explicit_tag: ..."]
-# }`;
+# Illustrative response keys (values depend on request/state):
+# model_id, backend_id, ttl_by_segment, candidates, reasons
+# Your gateway executes the recommended route.`;
 
   const CODES = { py: PY, ts: TS, sh: SH };
   const codeEl = document.getElementById("qs-code");
