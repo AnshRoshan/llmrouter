@@ -129,7 +129,7 @@ def test_budget_pacing_prefers_cheaper_model_under_pressure():
 # --------------------------------------------------------------------------- #
 # Rule F: cache-invalidating field drift
 # --------------------------------------------------------------------------- #
-LONG_SYSTEM = "You are a coding agent. " * 120  # ~600 est tokens: affinity gate
+LONG_SYSTEM = "You are a coding agent. " * 240  # ~1380 est tokens: above model cache minimum
 
 
 def _pinned_router() -> Router:

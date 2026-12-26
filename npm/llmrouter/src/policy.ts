@@ -115,11 +115,23 @@ export class PolicyEngine {
   // ------------------------------------------------------------------ //
   // feature estimation
   // ------------------------------------------------------------------ //
+  /** Reusable history excluding the newest input (including a trailing
+   * consecutive user/tool-result batch), which is still billed normally. */
   estimatePrefixTokens(req: RoutingRequest): number {
+    let boundary = req.messages.length;
+    const inputRoles = new Set(["user", "tool", "function"]);
+    for (let i = req.messages.length - 1; i >= 0; i--) {
+      if (req.messages[i].role !== "system") {
+        boundary = i;
+        if (inputRoles.has(req.messages[i].role)) {
+          while (boundary > 0 && inputRoles.has(req.messages[boundary - 1].role)) boundary--;
+        }
+        break;
+      }
+    }
     let chars = 0;
-    for (const m of req.messages) {
-      if (m.role === "system") chars += m.text.length;
-      else if (m.role !== "user" || !req.isFirstTurn) chars += m.text.length;
+    for (const [i, m] of req.messages.entries()) {
+      if (m.role === "system" || i < boundary) chars += m.text.length;
     }
     for (const t of req.tools) chars += JSON.stringify(t).length;
     for (const r of req.retrieved) chars += r.length;
@@ -137,12 +149,18 @@ export class PolicyEngine {
     return Math.max(est, this.estimatePrefixTokens(req));
   }
 
+  /** Modeled (not billed) full-prompt + output cost. Only the eligible prior
+   * prefix can be cache reads; fresh input and misses are ordinary input.
+   * Actual write charges require provider usage/TTL evidence. */
   estimateTurnCost(
     card: PriceCard, prefixTokens: number, hitRate: number, outputTokens = 500,
-    atUtc: Date | null = null,
+    atUtc: Date | null = null, totalTokens: number = prefixTokens,
   ): number {
-    const cached = Math.trunc(prefixTokens * hitRate);
-    const uncached = prefixTokens - cached;
+    const total = Math.max(0, totalTokens);
+    const eligible = Math.min(Math.max(0, prefixTokens), total);
+    const cached = card.cache.canCache(eligible)
+      ? Math.trunc(eligible * Math.min(1, Math.max(0, hitRate))) : 0;
+    const uncached = total - cached;
     const sticker =
       card.cacheReadCost(cached, atUtc) +
       card.inputCost(uncached, atUtc) +
@@ -225,14 +243,15 @@ export class PolicyEngine {
 
       for (const backend of this.backends.availableFor(card.modelId, now)) {
         if (!req.allowsPair(card.modelId, backend.backendId)) continue;
-        let hitRate = prior;
-        if (session && card.modelId === pinnedModel
+        const cacheEligible = affinityEnabled && card.cache.canCache(prefixTokens);
+        let hitRate = cacheEligible ? prior : 0.0;
+        if (cacheEligible && session && card.modelId === pinnedModel
           && (req.constraints.allowedPairs === undefined || backend.backendId === pinnedBackend)) {
           hitRate = session.hitRate(prior);
         }
         if (ruleFInvalidated) hitRate = 0.0;
 
-        const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate, 500, atUtc);
+        const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate, 500, atUtc, totalTokens);
         const cost = turnCost * backend.costFactor;
 
         const health = this.backends.health(backend.backendId);
@@ -242,13 +261,13 @@ export class PolicyEngine {
           backend.coldStartRisk * 2000.0;
 
         const isWarm =
-          !!session &&
+          cacheEligible && !!session &&
           card.modelId === pinnedModel &&
           backend.backendId === pinnedBackend;
         const affinityBonus = ruleFInvalidated ? 0.0 : isWarm ? hitRate : 0.0;
 
         let switchCost = 0.0;
-        if (session && !isWarm && affinityEnabled && !ruleFInvalidated) {
+        if (session && !isWarm && cacheEligible && !ruleFInvalidated) {
           if (workload !== WorkloadClass.Batch) {
             switchCost = card.cacheWriteCost(prefixTokens, "5m");
           }

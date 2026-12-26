@@ -239,7 +239,7 @@ test("hash16 returns 32 hex chars, hash8Big a bigint", () => {
 test("recordDecision builds session state for decision-only engines", () => {
   const engine = makeEngine();
   const mk = (text) => new RoutingRequest(
-    [new Message("system", "You are a support bot. ".repeat(120)), new Message("user", text)],
+    [new Message("system", "You are a support bot. ".repeat(240)), new Message("user", text)],
     WorkloadClass.Chat, "s9",
   );
   const d1 = engine.decide(mk("turn one"));
