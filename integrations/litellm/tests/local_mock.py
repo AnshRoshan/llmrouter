@@ -107,6 +107,8 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             fixture._calls.append(record)
             ordinal = len(fixture._calls)
             hold = fixture._holds.popleft() if fixture._holds else None
+            pause = (fixture._stream_holds.popleft()
+                     if stream and status == 200 and fixture._stream_holds else None)
         if hold is not None:
             # Tests may cancel after the actual HTTP request arrives, before
             # response delivery. Bound the wait even if the test aborts.
@@ -155,6 +157,14 @@ class _ProviderHandler(BaseHTTPRequestHandler):
                      "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]}
             self.wfile.write(b"data: " + _json_bytes(chunk) + b"\n\n")
             self.wfile.flush()
+            if pause and delta.get("content"):
+                # Leave the response open until the consumer closes early.
+                # Bound the wait and avoid writing to a disconnected client.
+                paused, release = pause
+                paused.set()
+                release.wait(timeout=10)
+                paused.clear()
+                return
         stream_options = data.get("stream_options")
         if isinstance(stream_options, dict) and stream_options.get("include_usage") is True:
             self.wfile.write(b"data: " + _json_bytes({
@@ -176,6 +186,7 @@ class LocalProvider:
         self._redirects: deque[str] = deque()
         self._failures: deque[int] = deque()
         self._holds: deque[threading.Event] = deque()
+        self._stream_holds: deque[tuple[threading.Event, threading.Event]] = deque()
         self._cache: set[str] = set()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _ProviderHandler)
         self._server.fixture = self
@@ -207,6 +218,13 @@ class LocalProvider:
         with self._lock:
             self._holds.append(event)
         return event
+
+    def hold_next_stream(self) -> tuple[threading.Event, threading.Event]:
+        """Return (paused, release) for the first non-empty SSE text delta."""
+        pause = threading.Event(), threading.Event()
+        with self._lock:
+            self._stream_holds.append(pause)
+        return pause
 
     def fail_next(self, status: int = 503) -> None:
         if not 400 <= status <= 599:

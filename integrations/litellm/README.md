@@ -53,6 +53,12 @@ alternate-authorized host call. The sidecar trace records the recommendation,
 not proof of actual upstream execution: the separate HTTP call records prove
 which fixture endpoint received it.
 
+The early-close test pauses the synthetic provider after its first non-empty
+text delta. It closes the pinned SDK stream with `await stream.aclose()` while
+the provider is still paused, then checks that a normal request succeeds.
+The two requests must produce exactly two HTTP calls to the primary and
+none to the alternate or denied backend.
+
 The fixture's token counters use word counts and a toy backend-local cache
 for repeated exact system prefixes. These are **synthetic fixture values**,
 not model tokenizer measurements, actual provider cache hits, real costs,
@@ -155,8 +161,12 @@ arbitrary JSON into an AuthorizationScope.
 
 For streaming, request `stream=True` and consume the returned LiteLLM async
 iterator. No retry/fallback is requested, including mid-stream continuation.
-The host owns cancellation, downstream streaming and charging for partial
-results. Only text messages (`system`, `developer`, `user`, `assistant`) and
+The host owns cancellation, downstream streaming and tracking any charges
+for partial results. Closing the iterator locally does not establish whether
+a remote provider stopped generating or billed for the partial response.
+Streaming makes no v2 final delivery or affinity claim.
+
+Only text messages (`system`, `developer`, `user`, `assistant`) and
 the adapter's explicit arguments are accepted. Tool calls, tool messages,
 multimodal blocks, Responses API, embeddings and sync calls are not supported
 by this initial integration; do not silently reroute such requests.
