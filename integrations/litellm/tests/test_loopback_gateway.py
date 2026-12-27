@@ -6,7 +6,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from pathlib import Path
 
 from test_bridge import KEY, MODEL
@@ -28,7 +28,8 @@ os.environ["LITELLM_LOG"] = "ERROR"
 
 @unittest.skipUnless(importlib.util.find_spec("litellm"), "install pinned SDK for loopback integration")
 class LoopbackGateway(unittest.IsolatedAsyncioTestCase):
-    async def test_configured_cli_multiturn_stream_and_explicit_fallback(self):
+    @asynccontextmanager
+    async def gateway(self):
         with ExitStack() as stack:
             tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
             primary = stack.enter_context(LocalProvider(PRIMARY.backend_id))
@@ -64,6 +65,10 @@ class LoopbackGateway(unittest.IsolatedAsyncioTestCase):
                 return AuthorizationScope(tenant, frozenset(r.pair for r in allowed),
                                           "verified-session")
 
+            yield call, scope, primary, alternate, denied, sidecar
+
+    async def test_configured_cli_multiturn_stream_and_explicit_fallback(self):
+        async with self.gateway() as (call, scope, primary, alternate, denied, sidecar):
             first_messages = [{"role": "system", "content": SYSTEM},
                               {"role": "user", "content": "synthetic turn one"}]
             first = await call(messages=first_messages, scope=scope([PRIMARY, ALT]))
@@ -135,6 +140,46 @@ class LoopbackGateway(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("verified-session", str(rows))
             self.assertNotIn("tenant-test-a", str(rows))
             self.assertNotIn("synthetic turn one", str(rows))
+
+    async def test_close_stream_after_first_text_then_send_normal_request(self):
+        async with self.gateway() as (call, scope, primary, alternate, denied, _):
+            messages = [{"role": "user", "content": "synthetic early close"}]
+            allowed = scope([PRIMARY, ALT])
+            expected = "fixture response from local-primary"
+
+            def check_dispatches(streams):
+                self.assertEqual([c["stream"] for c in primary.calls], streams)
+                self.assertEqual(primary.arrivals, len(streams))
+                self.assertEqual(alternate.arrivals, 0)
+                self.assertEqual(denied.arrivals, 0)
+
+            async def first_text(stream):
+                async for chunk in stream:
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        return chunk.choices[0].delta.content
+                self.fail("stream ended before the first text delta")
+
+            paused, release = primary.hold_next_stream()
+            try:
+                stream = await call(messages=messages, scope=allowed, stream=True)
+                try:
+                    text = await asyncio.wait_for(first_text(stream), timeout=5)
+                    self.assertTrue(expected.startswith(text))
+                    self.assertNotEqual(text, expected)
+                    self.assertTrue(await asyncio.to_thread(paused.wait, 2),
+                                    "provider did not pause after the first text delta")
+                finally:
+                    await asyncio.wait_for(stream.aclose(), timeout=2)
+                with self.assertRaises(StopAsyncIteration):
+                    await asyncio.wait_for(anext(stream), timeout=2)
+                self.assertTrue(paused.is_set(), "provider finished before host close")
+                check_dispatches([True])
+            finally:
+                release.set()
+
+            reply = await call(messages=messages, scope=allowed)
+            self.assertEqual(reply.choices[0].message.content, expected)
+            check_dispatches([True, False])
 
 
 if __name__ == "__main__":
