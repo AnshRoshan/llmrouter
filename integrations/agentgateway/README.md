@@ -20,7 +20,15 @@ chmod +x "$target"
 PYTHONDONTWRITEBYTECODE=1 python3 integrations/agentgateway/smoke.py --agentgateway "$target"
 ```
 
-The harness verifies the checksum, version and revision again before launching the gateway. It builds disposable configs, ephemeral loopback ports, synthetic credentials and mock upstreams. It never uses real API keys or charged provider requests. CI performs the same checks.
+The Python sidecar runs from the source tree. To verify the built Node sidecar too (Node 20+), build it and name its CLI:
+
+```sh
+(cd npm/llmrouter && npm ci --ignore-scripts --no-audit --no-fund && npm run build)
+PYTHONDONTWRITEBYTECODE=1 python3 integrations/agentgateway/smoke.py --agentgateway "$target" \
+  --node-sidecar npm/llmrouter/dist/cli.js
+```
+
+The harness verifies the checksum, version and revision again before launching the gateway. It builds disposable configs, ephemeral loopback ports, synthetic credentials and mock upstreams. It never uses real API keys or charged provider requests. CI performs the same checks with both sidecars, in a network namespace that has only loopback. That isolates the test, and is no sandbox for untrusted code. The harness itself uses no HTTP proxy of the environment and follows no redirect, so in a run by hand its own requests stay on loopback too.
 
 ## Native routing configuration
 
@@ -57,6 +65,7 @@ These sample provider URLs must be backed by local endpoints or deliberately rep
 The smoke harness was exercised against the **real pinned v1.8.1 binary** and current llmrouter main. It checks the actual Python sidecar and two local mocked OpenAI-compatible providers, then uses a fault-injecting local mock decision response endpoint so failures are deterministic:
 
 - Real authenticated strict `/decide` → real gateway → actual local provider HTTP call.
+- With `--node-sidecar`, the built Node CLI as a child process, healthy within 15 seconds and always stopped: authenticated `/healthz`, and an eligible pair with the `allowed_pairs_v1` proof in the same direct `/decide` response. Then a separate request through the real gateway must reach that eligible target of the deterministic fixture with exactly one provider call and the matching model and content. The two requests are not correlated as one decision or receipt.
 - Both permitted symbolic pairs, independent synthetic provider credentials, exact filter and per-request UUIDs.
 - Explicit public route bypass, rejection of internal/unknown models and invalid/missing/out-of-pool client keys, with zero decision/upstream calls where applicable.
 - Real gateway-managed SSE streaming with mock SSE payloads.
