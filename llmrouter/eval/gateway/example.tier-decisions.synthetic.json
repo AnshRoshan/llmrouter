@@ -1,0 +1,46 @@
+{
+  "schema": "llmrouter-tier-decision-manifest-v1",
+  "experiment_id": "tier-fixture-only",
+  "gateway": "example-gateway-v2",
+  "evidence": "synthetic",
+  "write_tariffs": [
+    {"model_id": "primary", "backend_id": "node-a", "usd_per_mtok_5m": 1.25, "usd_per_mtok_1h": 2}
+  ],
+  "decisions": [
+    {"request_id": "t1", "decision_id": "d1", "recommended": {"model_id": "primary", "backend_id": "node-a"},
+      "segments": [
+        {"segment": "tools", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "system", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "retrieved", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "history", "estimated_tokens": 2000, "ttl": "5m"}
+      ],
+      "capabilities": {"max_breakpoints": 2, "ttl_options": ["5m", "1h"]},
+      "layout": {"attempt_id": "try1", "event_id": "e1", "breakpoints": [{"segment": "tools", "ttl": "1h"}, {"segment": "system", "ttl": "1h"}]}},
+    {"request_id": "t2", "decision_id": "d2", "recommended": {"model_id": "primary", "backend_id": "node-a"},
+      "segments": [
+        {"segment": "tools", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "system", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "retrieved", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "history", "estimated_tokens": 2000, "ttl": "5m"}
+      ],
+      "capabilities": {"max_breakpoints": 2, "ttl_options": ["5m", "1h"]},
+      "layout": {"attempt_id": "try2", "event_id": "e2", "breakpoints": [{"segment": "tools", "ttl": "1h"}, {"segment": "system", "ttl": "1h"}]},
+      "full_cold_prefix": {"attempt_id": "try2", "event_id": "e2"}},
+    {"request_id": "t3", "decision_id": "d3", "recommended": {"model_id": "primary", "backend_id": "node-a"},
+      "segments": [
+        {"segment": "tools", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "system", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "retrieved", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "history", "estimated_tokens": 2000, "ttl": "5m"}
+      ],
+      "layout": {"attempt_id": "try3", "event_id": "e3", "breakpoints": [{"segment": "tools", "ttl": "1h"}, {"segment": "system", "ttl": "1h"}]},
+      "full_cold_prefix": {"attempt_id": "try3", "event_id": "e3"}},
+    {"request_id": "t4", "decision_id": "d4", "recommended": {"model_id": "primary", "backend_id": "node-a"},
+      "segments": [
+        {"segment": "tools", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "system", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "retrieved", "estimated_tokens": 2000, "ttl": "1h"},
+        {"segment": "history", "estimated_tokens": 2000, "ttl": "5m"}
+      ]}
+  ]
+}

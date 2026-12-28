@@ -184,6 +184,70 @@ scorecard. This exporter expects the current stateless v2 trace flags (`session_
 or learning; a native-vs-sticky comparison must capture actual served
 gateway outcomes for the actual sticky execution path separately.
 
+## Optional write-tier calibration
+
+The migration model recommends a 1h or 5m tier for each prompt segment and
+prices the estimated tokens. `emit_breakpoints` can emit fewer breakpoints
+than that (for example with `max_breakpoints=2`), and neither establishes what
+a provider wrote or billed. This helper sets the recommendation beside the
+cache writes of the attempt that was served:
+
+```sh
+python -B llmrouter/eval/gateway/tier_calibration.py \
+  host-manifest.json tier-decisions.json trace.jsonl > tier-calibration.json
+```
+
+The host manifest and the traces are those of the v2 exporter above, whose
+join and usage provenance it reuses; the exporter's rows do not change. V2
+traces hold neither the recommendation nor the emitted breakpoints, so the
+host records them in a second trusted manifest, schema
+`llmrouter-tier-decision-manifest-v1`, with the same `experiment_id`, `gateway`
+and `evidence`, and a `decisions` array:
+
+- Required: `request_id`, `decision_id`, the `recommended` pair, and `segments`,
+  each a `segment` (`tools`, `system`, `retrieved`, `history`, `user`), its
+  `estimated_tokens` and its recommended `ttl`.
+- Optional `capabilities`: independently known `max_breakpoints` and
+  `ttl_options`. No layout is inferred from them.
+- Optional `layout`: the `breakpoints` that the gateway emitted, in their order,
+  with the `attempt_id` and `event_id` of the attempt that carried them.
+- Optional `full_cold_prefix`: the `attempt_id` and `event_id` of the attempt
+  whose write counters, as the host attests, cover the same full cold prefix as
+  the segments.
+
+An optional top-level `write_tariffs` array gives known effective rates of a
+pair: `model_id`, `backend_id`, `usd_per_mtok_5m`, `usd_per_mtok_1h`. Leave out a
+pair when either rate is unknown. Unknown fields, a layout beyond the stated
+capabilities or with a 1h breakpoint after a 5m one, and records that
+contradict each other are errors.
+
+A request matches only when its accepted successful final names this decision
+and its recommended pair is both the planned and the served one. Every other
+host request is listed in `unmatched` with a reason, such as
+`served_by_another_pair`, `missing_final` or `missing_recommendation`. For each
+match the report (`llmrouter-tier-calibration-v1`) gives:
+
+| Field | Meaning |
+|---|---|
+| `estimated` | Tokens of all segments and of those recommended at 1h, and their share. Router estimates. |
+| `emitted_layout` | The breakpoints of the served attempt, and the segments recommended at 1h that have no 1h breakpoint of their own. An earlier segment can lie in the prefix of a later breakpoint, so this is no token allocation. `null` when the layout is unknown or of another attempt. |
+| `observed_usage` | Cache counters of the served attempt with their source. An absent 1h subset stays absent. |
+| `write_share_1h` | The observed 1h share of the writes, and that share minus the estimated one. Needs positive writes, a known 1h subset, zero reads, the attestation, and usage that is no gateway estimate. |
+| `modeled_write_only_charge` | The written tokens at the given rates. Needs a known 1h subset, both rates, and usage that is no gateway estimate. It is a model of the writes alone, not an invoice, the cost of the request or a saving. |
+
+A figure that lacks one of these is `null`, and `withheld` lists what is missing.
+**Exit 0** means that every host request matched, **exit 2** that some did not,
+**exit 1** malformed, contradictory or unreadable input.
+
+The included [host manifest](example.tier-host.synthetic.json),
+[decisions](example.tier-decisions.synthetic.json) and
+[trace](example.tier-trace.synthetic.jsonl) are invented. Each request has 8,000
+estimated tokens, 6,000 of them recommended at 1h. `t1` has two 1h breakpoints
+for three such segments, and zero writes without a 1h subset: no share and no
+charge. `t2` wrote 8,000 tokens, 4,000 at 1h: 0.5 observed against 0.75
+estimated (−0.25), and $0.013 at the fixture's $1.25 and $2 per million. `t3` was
+served by another pair after a hedge and `t4` has no final (exit 2).
+
 ## Reading the report
 
 Groups are separated by experiment, gateway and evidence; native and sidecar
