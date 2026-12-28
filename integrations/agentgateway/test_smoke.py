@@ -54,10 +54,15 @@ class NodeSidecarTest(unittest.TestCase):
         self.assertEqual(server.calls, 0)
 
     def test_a_slow_child_is_given_up_at_the_deadline(self):
+        # Healthy at once with the token, then this answer without it.
+        refusing = "if (req.headers.authorization) { %s } else { %%s }" % HEALTHY
+        drip = "res.writeHead(401); setInterval(() => res.write(' '), 50);"
         log = f"console.log(token, {smoke.PROMPT_MARKER!r})"
         for name, answer in (
             ("never answers", ""),
             ("answers byte by byte", "res.writeHead(200); setInterval(() => res.write(' '), 50);"),
+            ("never refuses", refusing % ""),
+            ("refuses byte by byte", refusing % drip),
         ):
             with self.subTest(name), self.child(answer, 2, log) as (sidecar, stderr):
                 start = time.monotonic()

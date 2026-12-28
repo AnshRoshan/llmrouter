@@ -309,11 +309,15 @@ def node_sidecar(cli, deadline=15):
                         break
                     except (OSError, http.client.HTTPException, ValueError):
                         time.sleep(.1)
-                watchdog.cancel()
-                ensure(time.monotonic() < end, "Node sidecar not healthy within deadline")
                 ensure(status == 200 and health["ok"] is True and "allowed_pairs_v1" in health["capabilities"],
                        "Node sidecar health check failed")
-                ensure(call_sidecar(port, "/healthz")[0] == 401, "Node sidecar health check is not authenticated")
+                try:
+                    refusal = call_sidecar(port, "/healthz", timeout=max(.001, min(5, end - time.monotonic())))[0]
+                except (OSError, http.client.HTTPException, ValueError):
+                    refusal = None  # no whole answer: too late, or not the refusal that is due
+                watchdog.cancel()
+                ensure(time.monotonic() < end, "Node sidecar not healthy within deadline")
+                ensure(refusal == 401, "Node sidecar health check is not authenticated")
                 yield types.SimpleNamespace(server_port=port)
             except BaseException:
                 log.flush()
