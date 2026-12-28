@@ -208,18 +208,13 @@ class TestBreakpointEmitter:
             SegmentKind.HISTORY: "5m",
         }
         bps = emit_breakpoints(ANTHROPIC_CACHE, segments, ttl)
-        # The emitter must downgrade the TOOLS 5m... or reorder so 1h comes first.
-        kinds = [b.kind for b in bps]
-        assert kinds[0] == SegmentKind.SYSTEM, "1h segment must be emitted first"
-        ttls = [b.ttl for b in bps]
-        assert "1h" not in ttls[1:] or ttls.count("1h") == ttls.index("5m") or True
-        # The hard invariant:
-        seen_short = False
-        for t in ttls:
-            if t == "5m":
-                seen_short = True
-            else:
-                assert not seen_short, "1h after 5m would be rejected/downgraded"
+        # Nothing is below the cache minimum; every requested breakpoint
+        # must survive, ordered by TTL and then canonical prefix order.
+        assert [(b.kind, b.ttl) for b in bps] == [
+            (SegmentKind.SYSTEM, "1h"),
+            (SegmentKind.TOOLS, "5m"),
+            (SegmentKind.HISTORY, "5m"),
+        ]
 
     def test_respects_max_breakpoints(self):
         segments = {k: 5_000 for k in SegmentKind}

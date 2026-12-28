@@ -32,6 +32,8 @@ Maintaining the project? Open the [Maintainer desk](docs/MAINTAINER_PLAYBOOK.md#
 
 ## Develop and test locally
 
+Before implementing a feature, agree on a user-visible pass condition and failure case. Start with the [feature verification map](docs/verification.md) to pick a public entry point, a regression test and a real journey. For a recurring defect, demonstrate the regression test fails on the affected revision and passes after the fix. If only docs changed, run the documented example or describe the link/content check instead.
+
 Fork this repository in GitHub, clone your fork, and create a descriptive branch off current upstream main. Open a pull request back to this project's main branch. Contributors do not need direct repository write access.
 
 Python 3.10+ and Node.js 20+ are supported. From the repository root, create and activate a Python virtual environment (on Windows use the platform-specific activation command), then run:

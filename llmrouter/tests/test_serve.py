@@ -53,7 +53,11 @@ def test_decide_happy_path_returns_full_decision(sidecar):
                 "ttl_by_segment", "candidates", "reasons", "sticky_key"):
         assert key in d, key
     assert d["workload"] == "code"
-    assert d["candidates"][0]["model_id"] == d["model_id"] or True
+    # No existing session or budget fallback: return the first ranked pair.
+    candidate = d["candidates"][0]
+    assert (candidate["model_id"], candidate["backend_id"]) == (
+        d["model_id"], d["backend_id"],
+    )
     # session pinned server-side so the next call is sticky
     assert router.sessions.peek("sid:wire1") is not None
 
