@@ -167,8 +167,10 @@ function checkPairFields(lineno: number, meta: CaseMeta): void {
   }
 }
 
-function formatPairs(pairs: readonly { modelId: string; backendId: string }[]): string {
-  return `[${[...new Set(pairs.map((p) => `${p.modelId}@${p.backendId}`))].sort().join(", ")}]`;
+/** The set of pairs as JSON. An ID may hold any separator, so only equal sets give equal text. */
+function pairSetJson(pairs: readonly { modelId: string; backendId: string }[]): string {
+  const keys = pairs.map((p) => JSON.stringify([p.modelId, p.backendId]));
+  return `[${[...new Set(keys)].sort().join(",")}]`;
 }
 
 function caseRequest(meta: CaseMeta, messages: Message[], defaultWorkload: string): RoutingRequest {
@@ -388,12 +390,13 @@ export function evaluateCases(
     }
     if (meta.expected_backend && decision.backendId !== meta.expected_backend) {
       pair_violations.push(
-        `line ${lineno}: expected backend ${meta.expected_backend}, got ${decision.backendId}`,
+        `line ${lineno}: expected backend ${JSON.stringify(meta.expected_backend)}, `
+          + `got ${JSON.stringify(decision.backendId)}`,
       );
     }
     if ("expected_candidate_pairs" in meta) {
-      const want = formatPairs(pairsFrom(meta.expected_candidate_pairs));
-      const got = formatPairs(decision.candidates);
+      const want = pairSetJson(pairsFrom(meta.expected_candidate_pairs));
+      const got = pairSetJson(decision.candidates);
       if (got !== want) {
         pair_violations.push(`line ${lineno}: expected candidate pairs ${want}, got ${got}`);
       }

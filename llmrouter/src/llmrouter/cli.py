@@ -321,8 +321,14 @@ def _fmt(value: float | None, spec: str = ".3f") -> str:
     return f"{value:{spec}}" if value is not None else "n/a"
 
 
-def _fmt_pairs(pairs: Iterable[tuple[str, str]]) -> str:
-    return "[" + ", ".join(sorted(f"{m}@{b}" for m, b in pairs)) + "]"
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _pair_set_json(pairs: Iterable[tuple[str, str]]) -> str:
+    """The set of pairs as JSON, in the order of Node's sort (UTF-16)."""
+    return "[" + ",".join(sorted(map(_compact_json, pairs),
+                                 key=lambda pair: pair.encode("utf-16-be"))) + "]"
 
 
 def _p95(values: Sequence[float]) -> float:
@@ -436,15 +442,15 @@ def evaluate_cases(router: Router,
         expected_backend = meta.get("expected_backend")
         if expected_backend and d.backend_id != expected_backend:
             pair_violations.append(
-                f"line {lineno}: expected backend {expected_backend}, "
-                f"got {d.backend_id}")
+                f"line {lineno}: expected backend {_compact_json(expected_backend)}, "
+                f"got {_compact_json(d.backend_id)}")
         if "expected_candidate_pairs" in meta:
             want = _pairs(meta["expected_candidate_pairs"])
             got = {(c.model_id, c.backend_id) for c in d.candidates}
             if got != want:
                 pair_violations.append(
                     f"line {lineno}: expected candidate pairs "
-                    f"{_fmt_pairs(want)}, got {_fmt_pairs(got)}")
+                    f"{_pair_set_json(want)}, got {_pair_set_json(got)}")
         expected_wl = meta.get("expected_workload")
         if expected_wl and d.workload.value != str(expected_wl):
             workload_mismatches.append(

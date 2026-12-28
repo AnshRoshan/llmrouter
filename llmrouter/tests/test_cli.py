@@ -321,6 +321,6 @@ def test_eval_pair_violation_fails_gate_and_drift(tmp_path, capsys):
     assert rc == 0 and "pair violations" not in out
     rc, out = run({"expected_backend": "anthropic"}, "--ci", "--baseline", str(baseline))
     assert rc == 1
-    assert "line 1: expected backend anthropic, got openai" in out
+    assert 'line 1: expected backend "anthropic", got "openai"' in out
     assert "1 pair violation(s)" in out
     assert "pair_violations grew: 1 vs baseline 0" in out

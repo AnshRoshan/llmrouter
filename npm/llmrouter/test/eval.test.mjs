@@ -168,7 +168,7 @@ test("eval pair violation fails the gate and the drift gate", (t) => {
   assert.equal(run({ expected_backend: "openai" }, "--ci", "--baseline", baseline).status, 0);
   const failed = run({ expected_backend: "anthropic" }, "--ci", "--baseline", baseline);
   assert.equal(failed.status, 1, failed.stderr);
-  assert.match(failed.stdout, /line 1: expected backend anthropic, got openai/);
+  assert.match(failed.stdout, /line 1: expected backend "anthropic", got "openai"/);
   assert.match(failed.stdout, /1 pair violation\(s\)/);
   assert.match(failed.stdout, /pair_violations grew: 1 vs baseline 0/);
 });
