@@ -5,6 +5,7 @@ fallback cards. Rates and performance values are operator estimates.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -266,8 +267,8 @@ def parse_fleet_json(text: str) -> tuple[PriceRegistry, BackendRegistry]:
     return parse_fleet(data)
 
 
-def load_fleet(path: str | Path) -> tuple[PriceRegistry, BackendRegistry]:
-    """Read and validate an operator-owned UTF-8 JSON file."""
+def load_fleet_with_digest(path: str | Path) -> tuple[PriceRegistry, BackendRegistry, str]:
+    """Read and validate one bounded file; hash exactly the bytes parsed."""
     with open(path, "rb") as stream:
         raw = stream.read(MAX_CONFIG_BYTES + 1)
     if len(raw) > MAX_CONFIG_BYTES:
@@ -276,7 +277,15 @@ def load_fleet(path: str | Path) -> tuple[PriceRegistry, BackendRegistry]:
         text = raw.decode("utf-8")
     except UnicodeError:
         raise ValueError("fleet: invalid UTF-8") from None
-    return parse_fleet_json(text)
+    prices, backends = parse_fleet_json(text)
+    return prices, backends, hashlib.sha256(raw).hexdigest()
 
 
-__all__ = ["FLEET_SCHEMA", "FLEET_SCHEMA_V2", "load_fleet", "parse_fleet", "parse_fleet_json"]
+def load_fleet(path: str | Path) -> tuple[PriceRegistry, BackendRegistry]:
+    """Read and validate an operator-owned UTF-8 JSON file."""
+    prices, backends, _ = load_fleet_with_digest(path)
+    return prices, backends
+
+
+__all__ = ["FLEET_SCHEMA", "FLEET_SCHEMA_V2", "load_fleet", "load_fleet_with_digest",
+           "parse_fleet", "parse_fleet_json"]

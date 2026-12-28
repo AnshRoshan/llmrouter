@@ -1,6 +1,7 @@
 /** Strict operator-owned registry loader. No credentials, URLs, discovery, or
  * bundled fallback cards. Pricing and performance values are operator estimates. */
 import { closeSync, openSync, readSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { CacheSemantics, PairTariff, PriceCard, PriceRegistry } from "./pricing.js";
@@ -261,7 +262,7 @@ export function parseFleetJson(text: string): FleetRegistries {
   rejectDuplicateKeys(text);
   return parseFleet(value);
 }
-export function loadFleet(path: string): FleetRegistries {
+function readFleetBytes(path: string): Buffer {
   const file = openSync(path, "r");
   const buffer = Buffer.alloc(MAX_CONFIG_BYTES + 1);
   let length = 0;
@@ -273,8 +274,22 @@ export function loadFleet(path: string): FleetRegistries {
     }
   } finally { closeSync(file); }
   if (length > MAX_CONFIG_BYTES) throw new Error("fleet: JSON exceeds 1 MiB");
+  return buffer.subarray(0, length);
+}
+function parseFleetBytes(bytes: Buffer): FleetRegistries {
   let text: string;
-  try { text = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(buffer.subarray(0, length)); }
+  try { text = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(bytes); }
   catch { throw new Error("fleet: invalid UTF-8"); }
   return parseFleetJson(text);
+}
+
+export function loadFleet(path: string): FleetRegistries {
+  return parseFleetBytes(readFleetBytes(path));
+}
+/** Hash the exact bounded bytes passed to the validated loader, not a second
+ * read, path name, canonicalized JSON, or a claim about actual provider rates. */
+export function loadFleetWithDigest(path: string): FleetRegistries & {digest: string} {
+  const bytes = readFleetBytes(path);
+  const fleet = parseFleetBytes(bytes);
+  return {...fleet, digest: createHash("sha256").update(bytes).digest("hex")};
 }

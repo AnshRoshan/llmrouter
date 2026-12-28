@@ -84,9 +84,54 @@ Per line (all optional, one JSON object; `#` lines are comments):
 `allowed_pairs` has the shape of `expected_candidate_pairs`. An empty list allows
 no route, so the case is `unroutable`; a pair that the fleet does not have is an
 error. Wrong backends and candidate sets are listed in `pair_violations`, which is
-in the report only when a case makes such an assertion. The `eval` command has one
-backend for each model; to assert on more, pass your own fleet to
-`evaluate_cases` (Python) or `evaluateCases` (Node).
+in the report only when a case makes such an assertion. The bundled fleet is
+still the default. Use `--fleet-config FILE` to evaluate a validated local
+fleet (v1 or v2) instead, without invoking providers or a gateway.
+
+## Evaluate an explicit fleet
+
+From the repository root, with Python installed or the Node package built:
+
+```sh
+python -m llmrouter eval --fleet-config docs/fleet-config.v2.example.json --data llmrouter/eval/v0/cases-fleet-v2.jsonl --ci --json --fail-on-misroute
+node npm/llmrouter/dist/cli.js eval --fleet-config docs/fleet-config.v2.example.json --data llmrouter/eval/v0/cases-fleet-v2.jsonl --ci --json --fail-on-misroute
+```
+
+The [fictional fleet](../../../docs/fleet-config.v2.example.json) and test cases
+assert exact candidate sets and selected deployments, including a deployment
+without a tariff override:
+
+| Case | Estimated ordinary input tokens | Selected backend | Modeled USD |
+|---|---:|---|---:|
+| Short independent prompt | 100 | cloud-region-a | 0.002 |
+| Long independent prompt | 1,000 | cloud-region-b | 0.006 |
+| Explicit local pair | 100 | local-region-a | 0.00011 |
+| Longer same-session follow-up | 1,000 | cloud-region-a | 0.011 |
+
+These systemless prompts have no reusable prefix. Each estimate includes 500
+projected output tokens. The total is $0.01911; the frontier comparator is
+$0.01411 because the same-model sticky follow-up stays with a more expensive
+deployment. The negative savings (-35.44%) is deliberately reported, not
+hidden. These are synthetic modeled quotes, not provider bills.
+
+To generate a scoped baseline for later regression checks:
+
+```sh
+python -m llmrouter eval --fleet-config docs/fleet-config.v2.example.json --data llmrouter/eval/v0/cases-fleet-v2.jsonl --write-baseline fleet-baseline.json
+node npm/llmrouter/dist/cli.js eval --fleet-config docs/fleet-config.v2.example.json --data llmrouter/eval/v0/cases-fleet-v2.jsonl --ci --baseline fleet-baseline.json
+```
+
+Only custom reports and baselines include `fleet_config_sha256`, the lower-case
+SHA-256 of the exact bytes consumed by the bounded, strict fleet loader.
+Identical file copies share scope; whitespace, line-ending and rate changes
+alter it. Comparing a baseline requires its matching scope: a custom run
+rejects a missing or different digest, and a bundled run rejects a scoped
+baseline. Invalid/mismatched comparison inputs exit 2 before report or
+baseline replacement, even when `--baseline` and `--write-baseline` name the
+same file. Use a separate baseline file for each reviewed fleet; explicitly
+write a new baseline for an intentionally changed config. The digest binds
+fleet configuration only, not cases, quality checkpoints or actual execution.
+Use the complete flag name `--fleet-config`; do not abbreviate it.
 
 ## Metrics in the report
 
