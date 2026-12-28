@@ -172,7 +172,7 @@ From the repository root, using the invented example only for local testing:
 ```bash
 python -m llmrouter serve --host 127.0.0.1 --port 8787 --fleet-config docs/fleet-config.example.json
 # OR, with the Node package installed:
-npx llmrouter serve --host 127.0.0.1 --port 8787 --fleet-config docs/fleet-config.example.json
+npx llmprism serve --host 127.0.0.1 --port 8787 --fleet-config docs/fleet-config.example.json
 ```
 
 The standalone Node entrypoint (`node npm/llmrouter/dist/serve.js`) accepts

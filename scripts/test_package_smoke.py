@@ -35,7 +35,7 @@ class PackageSmokeHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="installed path with spaces ") as folder:
             prefix = Path(folder)
             modules = prefix / "node_modules"
-            entry = modules / "llmrouter" / "dist" / "cli.js"
+            entry = modules / "llmprism" / "dist" / "cli.js"
             entry.parent.mkdir(parents=True)
             entry.touch()
             shim = modules / ".bin" / "llmrouter.cmd"
@@ -51,7 +51,7 @@ class PackageSmokeHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             prefix = Path(folder)
             modules = prefix / "node_modules"
-            entry = modules / "llmrouter" / "dist" / "cli.js"
+            entry = modules / "llmprism" / "dist" / "cli.js"
             entry.parent.mkdir(parents=True)
             entry.touch()
             shim = modules / ".bin" / "llmrouter"

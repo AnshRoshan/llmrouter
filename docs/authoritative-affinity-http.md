@@ -15,7 +15,7 @@ Both current source CLIs support the same private mode:
 python -m llmrouter serve --host 127.0.0.1 --port 8787 --token '<strong-private-token>' \
   --identity-scheme canonical-v2 --identity-namespace '<operator-owned-pool>' \
   --authoritative-affinity-v2
-# Node: npx llmrouter serve (same flags)
+# Node: npx llmprism serve (same flags)
 ```
 
 Only a literal `127.0.0.1` or `::1` bind is accepted. A colocated trusted

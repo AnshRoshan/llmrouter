@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/release-validation.yml'
+      - '.github/workflows/publish.yml'
       - '.github/workflows/test.yml'
       - 'llmrouter/pyproject.toml'
       - 'llmrouter/README.md'
@@ -22,7 +23,7 @@ permissions:
 
 jobs:
   # Pull requests run the normal test workflow concurrently. Manual validation
-  # also invokes that same gate, without running the tag-only publish workflow.
+  # also invokes that same gate, without running the gated publish workflow.
   test:
     if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/test.yml

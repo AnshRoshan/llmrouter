@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * CLI: `npx llmrouter explain|eval|calibrate` — the pure decision layer,
+ * CLI: `npx llmprism explain|eval|calibrate` — the pure decision layer,
  * no keys, no network. Mirrors `python -m llmrouter`. `serve` delegates to
  * the decide-sidecar (see serve.ts).
  */

@@ -149,7 +149,7 @@ def npm_install_command(npm: str, node: str, *, windows: bool) -> list[str]:
 
 def installed_node_command(prefix: Path, node: str, *, windows: bool) -> list[str]:
     modules = prefix / "node_modules"
-    entry = modules / "llmrouter" / "dist" / "cli.js"
+    entry = modules / "llmprism" / "dist" / "cli.js"
     shim = modules / ".bin" / ("llmrouter.cmd" if windows else "llmrouter")
     if not entry.is_file() or not shim.is_file():
         raise ValueError("installed npm package has no CLI entry or bin shim")
@@ -193,8 +193,8 @@ def main() -> None:
         assert {"package/dist/index.js", "package/dist/index.d.ts", "package/dist/cli.js"} <= set(archive.getnames())
     assert js_meta.get("bin", {}).get("llmrouter") in ("./dist/cli.js", "dist/cli.js")
     assert not any(js_meta.get(field) for field in ("dependencies", "optionalDependencies", "peerDependencies")), "unexpected npm runtime dependencies"
-    assert py_meta["Name"] == "llmrouter" and py_meta["Version"]
-    assert js_meta["name"] == "llmrouter" and js_meta["version"]
+    assert py_meta["Name"] == "llmprism" and py_meta["Version"]
+    assert js_meta["name"] == "llmprism" and js_meta["version"]
     print(f"Built wheel: {py_meta['Name']} {py_meta['Version']} ({wheel.name})")
     print(f"Built npm tarball: {js_meta['name']} {js_meta['version']} ({npm_pkg.name})")
     print("Source commit:", os.environ.get("GITHUB_SHA") or
