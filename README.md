@@ -112,6 +112,8 @@ A recommendation, an HTTP 200 and a successfully served response are three diffe
 
 For a keyless first trial, [replay a five-turn quota reset](llmrouter/eval/trials/). Compare returning to the preferred route with staying on the fallback under three declared tariffs. Results are simulated fixture units, not provider bills. For multi-turn observations, [audit whole-task evidence](llmrouter/eval/gateway/task-evidence.md) using independently labeled outcomes. The [synthetic cache-evidence diagnostic](llmrouter/eval/trials/cache-evidence.md) distinguishes fresh declarations, estimates, and missing or expired evidence; it does not change routing.
 
+The [offline quality-score diagnostic](llmrouter/eval/quality/) compares the existing portable-v2 deployed score against explicit priors and independently adjudicated held-out binary outcomes. It reports reliability and group coverage without changing selection or claiming calibrated probabilities.
+
 Local `eval --ci` checks routing regressions; synthetic fixtures do not demonstrate production savings or answer quality. Price cards and migration payback estimates are not provider bills, and the cache-prefix model does not predict a complete task's realized cost.
 
 <details>

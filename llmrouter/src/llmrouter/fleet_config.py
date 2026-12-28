@@ -12,10 +12,11 @@ import re
 from typing import Any
 
 from .backends import BackendRegistry, BackendSpec
-from .pricing import CacheSemantics, PriceCard, PriceRegistry
+from .pricing import CacheSemantics, PairTariff, PriceCard, PriceRegistry
 from .types import DeploymentClass, WorkloadClass
 
 FLEET_SCHEMA = "llmrouter-fleet-v1"
+FLEET_SCHEMA_V2 = "llmrouter-fleet-v2"
 MAX_CONFIG_BYTES = 1024 * 1024
 _MAX_NUMBER = 1_000_000_000
 _MAX_INT = 2_147_483_647
@@ -176,8 +177,12 @@ def parse_fleet(value: Any) -> tuple[PriceRegistry, BackendRegistry]:
     Use parse_fleet_json or load_fleet for files; they also reject duplicate
     JSON object keys that a general-purpose JSON parser may discard.
     """
-    cfg = _obj(value, "fleet", ("schema", "models", "backends"))
-    _choice(cfg["schema"], "fleet.schema", (FLEET_SCHEMA,))
+    cfg = _obj(value, "fleet", ("schema", "models", "backends"), ("pair_tariffs",))
+    schema = _choice(cfg["schema"], "fleet.schema", (FLEET_SCHEMA, FLEET_SCHEMA_V2))
+    if schema == FLEET_SCHEMA and "pair_tariffs" in cfg:
+        raise ValueError("fleet: unknown fields")
+    if schema == FLEET_SCHEMA_V2 and "pair_tariffs" not in cfg:
+        raise ValueError("fleet.pair_tariffs: required")
     cards: dict[str, PriceCard] = {}
     for i, value in enumerate(_arr(cfg["models"], "fleet.models", nonempty=True)):
         card = _model(value, f"fleet.models[{i}]")
@@ -198,9 +203,37 @@ def parse_fleet(value: Any) -> tuple[PriceRegistry, BackendRegistry]:
         backends.append(backend)
     if cards.keys() - covered:
         raise ValueError("fleet.models: each model must have an explicit backend")
+    pair_tariffs: list[PairTariff] = []
+    if schema == FLEET_SCHEMA_V2:
+        specs = {spec.backend_id: spec for spec in backends}
+        seen: set[tuple[str, str]] = set()
+        rate_fields = (
+            "input_per_mtok", "output_per_mtok", "cache_read_per_mtok",
+            "cache_write_5m_per_mtok", "cache_write_1h_per_mtok",
+        )
+        rows = _arr(cfg["pair_tariffs"], "fleet.pair_tariffs", nonempty=True)
+        if len(rows) > sum(len(spec.models) for spec in backends):
+            raise ValueError("fleet.pair_tariffs: exceeds configured pair count")
+        for i, value in enumerate(rows):
+            field = f"fleet.pair_tariffs[{i}]"
+            row = _obj(value, field, ("model_id", "backend_id", *rate_fields))
+            model_id = _id(row["model_id"], f"{field}.model_id")
+            backend_id = _id(row["backend_id"], f"{field}.backend_id")
+            pair = (model_id, backend_id)
+            spec = specs.get(backend_id)
+            if spec is None or model_id not in spec.models:
+                raise ValueError(f"{field}: unknown model/backend pair")
+            if pair in seen:
+                raise ValueError("fleet.pair_tariffs: duplicate exact pair")
+            seen.add(pair)
+            pair_tariffs.append(PairTariff(
+                model_id, backend_id,
+                *(_num(row[key], f"{field}.{key}") for key in rate_fields),
+            ))
+
     # Passing an explicit mapping is intentional: do not reintroduce bundled
     # defaults or implicit wildcard backend membership.
-    return PriceRegistry(cards), BackendRegistry(backends)
+    return PriceRegistry(cards, pair_tariffs), BackendRegistry(backends)
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -246,4 +279,4 @@ def load_fleet(path: str | Path) -> tuple[PriceRegistry, BackendRegistry]:
     return parse_fleet_json(text)
 
 
-__all__ = ["FLEET_SCHEMA", "load_fleet", "parse_fleet", "parse_fleet_json"]
+__all__ = ["FLEET_SCHEMA", "FLEET_SCHEMA_V2", "load_fleet", "parse_fleet", "parse_fleet_json"]

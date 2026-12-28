@@ -55,9 +55,20 @@ def _prefix_rates(card: PriceCard, prefix_tokens: int | None,
                                     or write_1h_tokens > prefix_tokens
                                     or "1h" not in card.cache.ttl_options))):
         raise ValueError("invalid 1h write token count for this prefix/card")
+    tariff = card.pair_tariff
+    if tariff is not None and cost_factor != 1.0:
+        raise ValueError("pair tariff already includes deployment rates")
     price = card.effective_input_per_mtok(at_utc) * cost_factor
     if prefix_tokens is not None and not card.cache.can_cache(prefix_tokens):
         return price, price
+    if tariff is not None:
+        write = (tariff.cache_write_1h_per_mtok if ttl == "1h"
+                 else tariff.cache_write_5m_per_mtok)
+        if write_1h_tokens:
+            fraction = write_1h_tokens / prefix_tokens
+            write = ((1 - fraction) * tariff.cache_write_5m_per_mtok
+                     + fraction * tariff.cache_write_1h_per_mtok)
+        return tariff.cache_read_per_mtok, write
     write_mult = card.cache.write_mult(ttl)
     if write_1h_tokens:
         # Model the recommended 1h segments and 5m remainder, not an

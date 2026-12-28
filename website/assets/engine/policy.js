@@ -371,8 +371,9 @@ export class PolicyEngine {
                 }
                 if (ruleFInvalidated)
                     hitRate = 0.0;
-                const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate, 500, atUtc, totalTokens);
-                const cost = turnCost * backend.costFactor;
+                const [effectiveCard, factor] = this.prices.pairPrice(card.modelId, backend.backendId, backend.costFactor);
+                const turnCost = this.estimateTurnCost(effectiveCard, prefixTokens, hitRate, 500, atUtc, totalTokens);
+                const cost = turnCost * factor;
                 const health = detached ? this.backends.peekHealth(backend.backendId) : this.backends.health(backend.backendId);
                 if (!health)
                     throw new Error("backend health changed during detached scoring");
@@ -386,7 +387,7 @@ export class PolicyEngine {
                 let switchCost = 0.0;
                 if (session && !isWarm && cacheEligible && !ruleFInvalidated) {
                     if (workload !== WorkloadClass.Batch) {
-                        switchCost = prefixCost(card, prefixTokens, 1, "5m", atUtc, longTokens.get(card.modelId), backend.costFactor);
+                        switchCost = prefixCost(effectiveCard, prefixTokens, 1, "5m", atUtc, longTokens.get(card.modelId), factor);
                     }
                 }
                 const quality = this.quality(card, workload, features);
@@ -401,6 +402,8 @@ export class PolicyEngine {
                         budgetPenalty = projected - remaining;
                 }
                 const candReasons = [`hit_rate=${hitRate.toFixed(2)}`, `warm=${isWarm}`];
+                if (effectiveCard.pairTariff !== null)
+                    candReasons.push("price_source=pair_tariff");
                 if (budgetPenalty > 0) {
                     candReasons.push(`budget pacing: projected $${projected.toFixed(4)} exceeds ` +
                         `$${remaining.toFixed(4)} remaining`);
@@ -423,8 +426,8 @@ export class PolicyEngine {
                     reasons: candReasons,
                 };
                 const entry = {
-                    candidate, card, backendId: backend.backendId,
-                    backendCostFactor: backend.costFactor,
+                    candidate, card: effectiveCard, backendId: backend.backendId,
+                    backendCostFactor: factor,
                 };
                 if (overCap)
                     overBudget.push(entry);

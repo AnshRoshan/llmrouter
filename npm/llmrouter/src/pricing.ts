@@ -36,6 +36,29 @@ export class CacheSemantics {
   }
 }
 
+/** One explicit model/backend tariff. Rates are absolute USD per million tokens,
+ * not multipliers; an included ordinary input tier can coexist with paid caching. */
+export class PairTariff {
+  constructor(
+    public readonly modelId: string,
+    public readonly backendId: string,
+    public readonly inputPerMtok: number,
+    public readonly outputPerMtok: number,
+    public readonly cacheReadPerMtok: number,
+    public readonly cacheWrite5mPerMtok: number,
+    public readonly cacheWrite1hPerMtok: number,
+  ) {
+    if (typeof modelId !== "string" || !modelId || typeof backendId !== "string" || !backendId) {
+      throw new Error("pair tariff requires model and backend IDs");
+    }
+    if (![inputPerMtok, outputPerMtok, cacheReadPerMtok, cacheWrite5mPerMtok, cacheWrite1hPerMtok]
+      .every(rate => Number.isFinite(rate) && rate >= 0 && rate <= 1e9)) {
+      throw new Error("pair tariff rates must be finite numbers between zero and 1e9");
+    }
+    Object.freeze(this);
+  }
+}
+
 export class PriceCard {
   constructor(
     public readonly modelId: string,
@@ -59,7 +82,26 @@ export class PriceCard {
     public readonly peakWindowsUtc: readonly (readonly [number, number])[] = [],
     /** True: weekends are always off-peak (DeepSeek's schedule). */
     public readonly peakWeekdaysOnly: boolean = true,
-  ) {}
+    /** Optional flat pair tariff on an effective card, never a provider receipt. */
+    public readonly pairTariff: PairTariff | null = null,
+  ) {
+    if (pairTariff !== null && (!(pairTariff instanceof PairTariff) || pairTariff.modelId !== modelId
+      || inputPerMtok !== pairTariff.inputPerMtok || outputPerMtok !== pairTariff.outputPerMtok
+      || offPeakInputMult !== 1 || peakWindowsUtc.length !== 0)) {
+      throw new Error("pair tariff model/rates mismatch or non-flat tariff card");
+    }
+  }
+
+  /** Preserve all model capabilities; override the five rates, not just input. */
+  withPairTariff(tariff: PairTariff): PriceCard {
+    if (!(tariff instanceof PairTariff) || tariff.modelId !== this.modelId) {
+      throw new Error("pair tariff model mismatch or invalid tariff");
+    }
+    return new PriceCard(this.modelId, tariff.inputPerMtok, tariff.outputPerMtok,
+      this.cache, this.contextWindow, this.supportsTools, this.supportsVision,
+      this.deployment, this.residencyTags, this.qualityPrior, this.p50LatencyMs,
+      this.tokenEfficiency, this.reworkFactor, 1, [], this.peakWeekdaysOnly, tariff);
+  }
 
   /** Effective cost per TASK relative to sticker price per token. */
   get taskCostMultiplier(): number {
@@ -90,7 +132,7 @@ export class PriceCard {
   }
 
   effectiveInputPerMtok(atUtc: Date | null = null): number {
-    return this.inputPerMtok * this.inputMultiplier(atUtc);
+    return this.pairTariff?.inputPerMtok ?? this.inputPerMtok * this.inputMultiplier(atUtc);
   }
 
   inputCost(tokens: number, atUtc: Date | null = null): number {
@@ -98,14 +140,17 @@ export class PriceCard {
   }
 
   outputCost(tokens: number): number {
-    return (tokens / 1_000_000) * this.outputPerMtok;
+    return (tokens / 1_000_000) * (this.pairTariff?.outputPerMtok ?? this.outputPerMtok);
   }
 
   cacheReadCost(tokens: number, atUtc: Date | null = null): number {
+    if (this.pairTariff !== null) return (tokens / 1_000_000) * this.pairTariff.cacheReadPerMtok;
     return this.inputCost(tokens, atUtc) * this.cache.readMult;
   }
 
   cacheWriteCost(tokens: number, ttl: string = "5m", atUtc: Date | null = null): number {
+    if (this.pairTariff !== null) return (tokens / 1_000_000) * (ttl === "1h"
+      ? this.pairTariff.cacheWrite1hPerMtok : this.pairTariff.cacheWrite5mPerMtok);
     return this.inputCost(tokens, atUtc) * this.cache.writeMult(ttl);
   }
 }
@@ -194,11 +239,37 @@ export function defaultPriceCards(): Map<string, PriceCard> {
 export class PriceRegistry {
   private readonly cards: Map<string, PriceCard>;
 
-  constructor(cards?: Map<string, PriceCard>) {
+  private readonly pairTariffs = new Map<string, Map<string, PairTariff>>();
+
+  constructor(cards?: Map<string, PriceCard>, pairTariffs: readonly PairTariff[] = []) {
     this.cards = cards === undefined ? defaultPriceCards() : cards;
+    for (const card of this.cards.values()) {
+      if (card.pairTariff !== null) throw new Error("effective pair card cannot be a base model card");
+    }
+    for (const tariff of pairTariffs) {
+      if (!(tariff instanceof PairTariff) || !this.cards.has(tariff.modelId)) {
+        throw new Error("pair tariff requires a registered model");
+      }
+      let byBackend = this.pairTariffs.get(tariff.modelId);
+      if (!byBackend) this.pairTariffs.set(tariff.modelId, byBackend = new Map());
+      if (byBackend.has(tariff.backendId)) throw new Error("duplicate pair tariff");
+      byBackend.set(tariff.backendId, tariff);
+    }
+  }
+
+  get hasPairTariffs(): boolean { return this.pairTariffs.size !== 0; }
+
+  /** Resolve one exact pair's effective price. An absolute override has no
+   * backend or time-of-day multiplier; unlisted pairs keep the v1 arithmetic. */
+  pairPrice(modelId: string, backendId: string, baseCostFactor = 1): [PriceCard, number] {
+    const base = this.require(modelId);
+    if (base.pairTariff !== null) throw new Error("effective pair card cannot be a base model card");
+    const tariff = this.pairTariffs.get(modelId)?.get(backendId);
+    return tariff === undefined ? [base, baseCostFactor] : [base.withPairTariff(tariff), 1];
   }
 
   register(card: PriceCard): void {
+    if (card.pairTariff !== null) throw new Error("effective pair card cannot be a base model card");
     this.cards.set(card.modelId, card);
   }
 

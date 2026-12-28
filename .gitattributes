@@ -5,3 +5,6 @@ website/assets/llmrouter-demo.js linguist-generated=true
 
 # Built from scripts/site-hero/hero.js with its pinned dependencies.
 website/assets/hero/hero-bundle.js linguist-generated=true whitespace=-blank-at-eol
+
+# The reliability fixtures bind to exact checkpoint and manifest bytes.
+llmrouter/eval/quality/example*.synthetic.json text eol=lf

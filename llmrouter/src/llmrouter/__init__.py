@@ -124,6 +124,7 @@ from .pricing import (
     OPENAI_CACHE_WRITE,
     SELF_HOSTED_CACHE,
     CacheSemantics,
+    PairTariff,
     PriceCard,
     PriceRegistry,
     default_price_cards,
@@ -184,6 +185,7 @@ __all__ = [
     "SegmentKind",
     # pricing
     "PriceCard",
+    "PairTariff",
     "PriceRegistry",
     "CacheSemantics",
     "default_price_cards",

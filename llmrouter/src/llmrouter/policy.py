@@ -211,6 +211,13 @@ class ScoredCandidate:
     candidate: Candidate
     card: PriceCard
     backend: BackendSpec
+    # Preserve the original public three-argument constructor. Internal
+    # scoring passes the effective factor explicitly for a pair tariff.
+    cost_factor: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.cost_factor is None:
+            object.__setattr__(self, "cost_factor", self.backend.cost_factor)
 
 
 class PolicyEngine:
@@ -514,10 +521,16 @@ class PolicyEngine:
                 if rule_f_invalidated:
                     hit_rate = 0.0
 
+                # Base model cards and factors remain unchanged for v1.
+                # Complete pair tariffs use absolute rates and factor 1.
+                cost_card, cost_factor = (
+                    self.prices.pair_price(card.model_id, backend.backend_id, backend.cost_factor)
+                    if self.prices.has_pair_tariffs else (card, backend.cost_factor)
+                )
                 turn_cost = self.estimate_turn_cost(
-                    card, prefix_tokens, hit_rate, at_utc=at_utc,
+                    cost_card, prefix_tokens, hit_rate, at_utc=at_utc,
                     total_tokens=total_tokens)
-                cost = turn_cost * backend.cost_factor * self._pair_multiplier(card)
+                cost = turn_cost * cost_factor * self._pair_multiplier(card)
 
                 latency = (self._latency(card, backend, read_only=True) if detached
                            else self._latency(card, backend))
@@ -540,9 +553,9 @@ class PolicyEngine:
                         and not rule_f_invalidated):
                     if workload != WorkloadClass.BATCH:
                         switch_cost = economics.prefix_cost(
-                            card, prefix_tokens, 1, at_utc=at_utc,
+                            cost_card, prefix_tokens, 1, at_utc=at_utc,
                             write_1h_tokens=long_tokens[card.model_id],
-                            cost_factor=backend.cost_factor,
+                            cost_factor=cost_factor,
                         )
 
                 quality = self._quality(card, workload, features)
@@ -562,6 +575,8 @@ class PolicyEngine:
                         budget_penalty = projected - remaining
 
                 cand_reasons = [f"hit_rate={hit_rate:.2f}", f"warm={is_warm}"]
+                if cost_card.pair_tariff is not None:
+                    cand_reasons.append("price_source=pair_tariff")
                 if budget_penalty > 0:
                     cand_reasons.append(
                         f"budget pacing: projected ${projected:.4f} exceeds "
@@ -588,7 +603,7 @@ class PolicyEngine:
                     switch_cost_usd=switch_cost,
                     reasons=tuple(cand_reasons),
                 )
-                entry = ScoredCandidate(cand, card, backend)
+                entry = ScoredCandidate(cand, cost_card, backend, cost_factor)
                 if over_cap:
                     over_budget.append(entry)
                 else:
@@ -689,8 +704,8 @@ class PolicyEngine:
                                       or stay.backend.backend_id != session.pinned_backend),
                         cur_write_1h_tokens=long_tokens[stay.card.model_id],
                         tgt_write_1h_tokens=long_tokens[best.card.model_id],
-                        cur_cost_factor=stay.backend.cost_factor,
-                        tgt_cost_factor=best.backend.cost_factor,
+                        cur_cost_factor=stay.cost_factor,
+                        tgt_cost_factor=best.cost_factor,
                     )
                     if verdict.should_switch:
                         switched = True

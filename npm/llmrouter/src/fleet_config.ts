@@ -3,10 +3,11 @@
 import { closeSync, openSync, readSync } from "node:fs";
 import { TextDecoder } from "node:util";
 import { BackendRegistry, BackendSpec } from "./backends.js";
-import { CacheSemantics, PriceCard, PriceRegistry } from "./pricing.js";
+import { CacheSemantics, PairTariff, PriceCard, PriceRegistry } from "./pricing.js";
 import { DeploymentClass, WorkloadClass } from "./types.js";
 
 export const FLEET_SCHEMA = "llmrouter-fleet-v1";
+export const FLEET_SCHEMA_V2 = "llmrouter-fleet-v2";
 export const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_NUMBER = 1_000_000_000;
 const MAX_INT = 2_147_483_647;
@@ -25,6 +26,10 @@ const BACKEND_REQUIRED = ["backend_id", "models", "deployment"];
 const BACKEND_OPTIONAL = [
   "priority", "timeout_s", "max_concurrency", "cold_start_risk", "cost_factor",
   "capacity_rps",
+];
+const PAIR_TARIFF_REQUIRED = [
+  "model_id", "backend_id", "input_per_mtok", "output_per_mtok", "cache_read_per_mtok",
+  "cache_write_5m_per_mtok", "cache_write_1h_per_mtok",
 ];
 const WORKLOADS = Object.values(WorkloadClass);
 const DEPLOYMENTS = Object.values(DeploymentClass);
@@ -156,6 +161,17 @@ function backend(value: unknown, field: string): BackendSpec {
     capacityRps: cap === null ? null : num(cap, field + ".capacity_rps", MAX_NUMBER, true),
   });
 }
+function pairTariff(value: unknown, field: string): PairTariff {
+  const row = obj(value, field, PAIR_TARIFF_REQUIRED);
+  return new PairTariff(
+    id(row.model_id, field + ".model_id"), id(row.backend_id, field + ".backend_id"),
+    num(row.input_per_mtok, field + ".input_per_mtok"),
+    num(row.output_per_mtok, field + ".output_per_mtok"),
+    num(row.cache_read_per_mtok, field + ".cache_read_per_mtok"),
+    num(row.cache_write_5m_per_mtok, field + ".cache_write_5m_per_mtok"),
+    num(row.cache_write_1h_per_mtok, field + ".cache_write_1h_per_mtok"),
+  );
+}
 export interface FleetRegistries {
   prices: PriceRegistry;
   backends: BackendRegistry;
@@ -163,8 +179,10 @@ export interface FleetRegistries {
 /** Validate a parsed value. Use parseFleetJson/loadFleet for JSON text/files
  * to additionally enforce duplicate JSON object fields. */
 export function parseFleet(value: unknown): FleetRegistries {
-  const cfg = obj(value, "fleet", ["schema", "models", "backends"]);
-  choice(cfg.schema, "fleet.schema", [FLEET_SCHEMA]);
+  const v2 = value !== null && typeof value === "object" && !Array.isArray(value)
+    && Object.hasOwn(value, "schema") && (value as Obj).schema === FLEET_SCHEMA_V2;
+  const cfg = obj(value, "fleet", ["schema", "models", "backends", ...(v2 ? ["pair_tariffs"] : [])]);
+  choice(cfg.schema, "fleet.schema", [FLEET_SCHEMA, FLEET_SCHEMA_V2]);
   const cards = new Map<string, PriceCard>();
   arr(cfg.models, "fleet.models", true).forEach((value, i) => {
     const card = model(value, at("fleet.models", i));
@@ -183,7 +201,27 @@ export function parseFleet(value: unknown): FleetRegistries {
     backends.push(spec);
   });
   if (covered.size !== cards.size) throw new Error("fleet.models: each model must have an explicit backend");
-  return {prices: new PriceRegistry(cards), backends: new BackendRegistry(backends)};
+  const tariffs: PairTariff[] = [];
+  const registry = new BackendRegistry(backends);
+  if (v2) {
+    const rows = arr(cfg.pair_tariffs, "fleet.pair_tariffs", true);
+    const membershipCount = backends.reduce((count, b) => count + b.models.length, 0);
+    if (rows.length > membershipCount) throw new Error("fleet.pair_tariffs: exceeds configured pairs");
+    const seen = new Map<string, Set<string>>();
+    rows.forEach((value, i) => {
+      const field = at("fleet.pair_tariffs", i);
+      const tariff = pairTariff(value, field);
+      if (!cards.has(tariff.modelId) || !registry.spec(tariff.backendId)?.supports(tariff.modelId)) {
+        throw new Error(FIELD(field, "unknown or unconfigured model/backend pair"));
+      }
+      let pairBackends = seen.get(tariff.modelId);
+      if (!pairBackends) seen.set(tariff.modelId, pairBackends = new Set());
+      if (pairBackends.has(tariff.backendId)) throw new Error(FIELD(field, "duplicate pair tariff"));
+      pairBackends.add(tariff.backendId);
+      tariffs.push(tariff);
+    });
+  }
+  return {prices: new PriceRegistry(cards, tariffs), backends: registry};
 }
 
 /** JSON.parse validates JSON syntax, but drops duplicate keys before a reviver
