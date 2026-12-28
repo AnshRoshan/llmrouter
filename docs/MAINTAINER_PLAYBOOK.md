@@ -129,6 +129,7 @@ provider quality, billing or savings evidence.
 
 Also require every applicable path-filtered check to succeed:
 [LiteLLM SDK](../.github/workflows/litellm-integration.yml),
+[LiteLLM tariff replay](../.github/workflows/litellm-tariff-replay.yml),
 [Bifrost plugin](../.github/workflows/bifrost-integration.yml),
 [Bifrost full host](../.github/workflows/bifrost-host-smoke.yml),
 [Agentgateway](../.github/workflows/agentgateway-integration.yml) and
