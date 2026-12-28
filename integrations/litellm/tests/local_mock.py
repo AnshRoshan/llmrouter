@@ -39,9 +39,11 @@ class _ProviderHandler(BaseHTTPRequestHandler):
     def log_message(self, *args: Any) -> None:
         pass
 
-    def _json(self, status: int, value: Any) -> None:
+    def _json(self, status: int, value: Any, *, retry_now: bool = False) -> None:
         raw = _json_bytes(value)
         self.send_response(status)
+        if retry_now:
+            self.send_header("Retry-After", "0")
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -123,7 +125,7 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             self._json(status, {"error": {
                 "message": "synthetic local provider unavailable",
                 "type": "server_error", "code": "fixture_unavailable",
-            }})
+            }}, retry_now=(status == 429))
             return
         usage = {
             "prompt_tokens": total_input, "completion_tokens": output_tokens,

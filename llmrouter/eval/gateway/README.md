@@ -6,7 +6,10 @@ collected, **normalized logical-request** observations (not task/session ground 
 read raw OTLP/vendor exports, contact an evaluator, or invoke any model.
 The separate [v0 engine contract](../v0/README.md) remains the deterministic
 test of routing behavior. Neither its quality priors nor this sample's scores
-are measurements of answer quality.
+are measurements of answer quality. For independently adjudicated outcomes
+across a predeclared fixed multi-turn cohort, use the optional
+[whole-task evidence report](task-evidence.md); request-level results remain
+separate.
 
 From the repository root, Python 3.10+ (standard library only):
 
