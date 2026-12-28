@@ -136,3 +136,23 @@ test("exact configured model IDs that coincide with JS Object.prototype members 
   assert.deepEqual(report.misroutes,[]);
   assert.deepEqual(report.pair_violations,[]);
 });
+
+test("custom baseline scanner distinguishes long escaped values from duplicated fields", t => {
+  const {dir,v2,data} = room(t);
+  const baseline = join(dir,"long-baseline.json");
+  succeeded(run("--data",data,"--fleet-config",v2,"--write-baseline",baseline));
+  const original = JSON.parse(readFileSync(baseline,"utf8"));
+  // A large valid string can contain what looks like a duplicate scope key.
+  const note = '\\"fleet_config_sha256\":{[]}🙂'.repeat(8_192);
+  const raw = JSON.stringify({...original, note, metadata:[{field:1},{field:2}]});
+  writeFileSync(baseline,raw);
+  succeeded(run("--data",data,"--fleet-config",v2,"--ci","--quality-floor","0","--baseline",baseline));
+  for (const bad of [
+    raw.slice(0,-1) + ',"fleet_config_sha\\u0032\\u0035\\u0036"' + " \t\r\n".repeat(8_192) + ':"' + original.fleet_config_sha256 + '"}',
+    raw.slice(0,-1) + ',"extra":{"field":1,"fiel\\u0064":2}}',
+  ]) {
+    writeFileSync(baseline,bad);
+    rejected(run("--data",data,"--fleet-config",v2,"--ci","--baseline",baseline,"--write-baseline",baseline,"--json"),badBaseline);
+    assert.equal(readFileSync(baseline,"utf8"),bad);
+  }
+});

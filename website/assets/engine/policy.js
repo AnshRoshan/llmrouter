@@ -17,7 +17,15 @@ import { chooseTtlBySegment, evaluateSwitch, prefixCost, } from "./economics.js"
 import { extractFeatures } from "./learning.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
 import { Decision, SegmentKind, WorkloadClass, WorkloadSource, } from "./types.js";
-import { validateAllowedPairShape } from "./types.js";
+import { RequestValidationError, validateAllowedPairShape } from "./types.js";
+/** A normal, expected constraint outcome, not an internal engine failure. */
+export class NoEligibleRouteError extends Error {
+    emptyPairs;
+    constructor(emptyPairs, detail) {
+        super(detail);
+        this.emptyPairs = emptyPairs;
+    }
+}
 /** Count code points like Python's len, not UTF-16 units, without a
  * per-character array allocation. Strings without high surrogates have
  * exactly one code point per UTF-16 unit; otherwise count surrogate pairs.
@@ -306,7 +314,7 @@ export class PolicyEngine {
         this.validateIdentity(req);
         this.validateAllowedPairs(req);
         if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
-            throw new Error("allowed_pairs explicitly empty; no eligible routes");
+            throw new NoEligibleRouteError(true, "allowed_pairs explicitly empty; no eligible routes");
         }
         if (useSession)
             this.decisionCount += 1;
@@ -459,7 +467,7 @@ export class PolicyEngine {
             budgetFallback = true;
         }
         if (scored.length === 0) {
-            throw new Error(`every candidate was filtered out for workload=${workload}; ` +
+            throw new NoEligibleRouteError(false, `every candidate was filtered out for workload=${workload}; ` +
                 "check hard constraints (residency, context window, tool support) " +
                 "and backend health");
         }
@@ -626,7 +634,7 @@ export class PolicyEngine {
         for (const pair of pairs) {
             const spec = this.backends.spec(pair.backendId);
             if (!this.prices.get(pair.modelId) || !spec || !spec.supports(pair.modelId)) {
-                throw new Error(`allowed_pairs contains unknown model/backend pair ${pair.modelId}@${pair.backendId}`);
+                throw new RequestValidationError("allowed_pairs contains unknown model/backend pair", `allowed_pairs contains unknown model/backend pair ${pair.modelId}@${pair.backendId}`);
             }
         }
     }

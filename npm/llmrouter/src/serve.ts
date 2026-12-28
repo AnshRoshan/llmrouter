@@ -18,7 +18,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import { PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
+import { NoEligibleRouteError, PolicyEngine, DEFAULT_CONFIG, type RouterConfig } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { AffinityOutcomeCoordinator, affinityFinalReceiptPayload, type AffinityCoordinatorOptions } from "./affinity_outcomes.js";
 import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, type IdentityConfig } from "./canonical_identity.js";
@@ -33,7 +33,7 @@ import { DEFAULT_MAX_BYTES as DEFAULT_TRACE_MAX_BYTES } from "./trace.js";
 import { DEFAULT_MAX_FILES as DEFAULT_TRACE_MAX_FILES } from "./trace.js";
 import { metricsText, renderLiveHtml } from "./traceview.js";
 import { LiveCostEstimate } from "./telemetry.js";
-import { DeploymentClass, RoutingRequest, type Decision } from "./types.js";
+import { DeploymentClass, RequestValidationError, RoutingRequest, type Decision } from "./types.js";
 import { VERSION } from "./version.js";
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024;
@@ -255,14 +255,14 @@ function validateUnicode(value: unknown, finiteNumbers = false): void {
 
 function counter(value: unknown, name: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`observed_usage.${name} must be a non-negative safe integer`);
+    throw new RequestValidationError(`observed_usage.${name} must be a non-negative safe integer`);
   }
   return value;
 }
 
 function parseUsage(raw: unknown): ObservedUsage | null {
   if (raw === null || raw === undefined) return null;
-  if (!isObject(raw)) throw new Error("observed_usage must be a JSON object");
+  if (!isObject(raw)) throw new RequestValidationError("observed_usage must be a JSON object");
   if (!Object.keys(raw).length) return null;
   const usage: ObservedUsage = {
     inputTokens: counter(raw.input_tokens ?? 0, "input_tokens"),
@@ -278,7 +278,7 @@ function parseUsage(raw: unknown): ObservedUsage | null {
   if (raw.cache_write_1h_tokens != null) {
     usage.cacheWrite1hTokens = counter(raw.cache_write_1h_tokens, "cache_write_1h_tokens");
     if (usage.cacheWrite1hTokens > usage.cacheWriteTokens) {
-      throw new Error("observed_usage.cache_write_1h_tokens exceeds cache_write_tokens");
+      throw new RequestValidationError("observed_usage.cache_write_1h_tokens exceeds cache_write_tokens");
     }
   }
   return usage;
@@ -288,7 +288,7 @@ function parseRequestId(value: unknown): string | null {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value === "number" && Number.isSafeInteger(value)) value = String(value);
   if (typeof value !== "string" || value.length > 256 || /[^!-~]/.test(value)) {
-    throw new Error("request_id must be a visible ASCII string of at most 256 characters or a safe integer");
+    throw new RequestValidationError("request_id must be a visible ASCII string of at most 256 characters or a safe integer");
   }
   return value;
 }
@@ -296,45 +296,45 @@ function parseRequestId(value: unknown): string | null {
 function validateNumber(value: unknown, name: string): void {
   if (value != null && (typeof value !== "number" || !Number.isFinite(value)
     || value < 0 || value > Number.MAX_SAFE_INTEGER)) {
-    throw new Error(`${name} must be a non-negative finite number`);
+    throw new RequestValidationError(`${name} must be a non-negative finite number`);
   }
 }
 
 /** Preflight every row before mutating affinity or writing trace events. */
 function prepare(payload: unknown, engine: PolicyEngine): Prepared {
-  if (!isObject(payload)) throw new Error("batch items must be JSON objects");
+  if (!isObject(payload)) throw new RequestValidationError("batch items must be JSON objects");
   if (!Array.isArray(payload.messages) || !payload.messages.length) {
-    throw new Error("payload needs a non-empty 'messages' array");
+    throw new RequestValidationError("payload needs a non-empty 'messages' array");
   }
   for (const message of payload.messages) {
-    if (!isObject(message)) throw new Error("messages must contain JSON objects");
+    if (!isObject(message)) throw new RequestValidationError("messages must contain JSON objects");
     if ("role" in message && typeof message.role !== "string") {
-      throw new Error("message.role must be a string when supplied");
+      throw new RequestValidationError("message.role must be a string when supplied");
     }
     const content = "content" in message ? message.content : "";
     if (typeof content !== "string" && !Array.isArray(content)) {
-      throw new Error("message.content must be a string or array");
+      throw new RequestValidationError("message.content must be a string or array");
     }
     if (Array.isArray(content) && content.some((block) => !isObject(block) && typeof block !== "string")) {
-      throw new Error("message content blocks must be objects or strings");
+      throw new RequestValidationError("message content blocks must be objects or strings");
     }
   }
   for (const name of ["session_id", "agent_profile", "client_id", "workload"]) {
     if (payload[name] != null && typeof payload[name] !== "string") {
-      throw new Error(`${name} must be a string`);
+      throw new RequestValidationError(`${name} must be a string`);
     }
   }
   for (const name of ["tools", "retrieved", "tags"]) {
     if (payload[name] != null && !Array.isArray(payload[name])) {
-      throw new Error(`${name} must be an array`);
+      throw new RequestValidationError(`${name} must be an array`);
     }
   }
   if ((payload.tools ?? []).some((tool: unknown) => !isObject(tool))) {
-    throw new Error("tools must contain JSON objects");
+    throw new RequestValidationError("tools must contain JSON objects");
   }
   for (const name of ["retrieved", "tags"]) {
     if ((payload[name] ?? []).some((value: unknown) => typeof value !== "string")) {
-      throw new Error(`${name} must contain strings`);
+      throw new RequestValidationError(`${name} must contain strings`);
     }
   }
   for (const name of ["expected_turns", "expected_gap_s", "expected_generation_s"]) {
@@ -342,7 +342,7 @@ function prepare(payload: unknown, engine: PolicyEngine): Prepared {
   }
   const constraints = payload.constraints;
   if (constraints != null) {
-    if (!isObject(constraints)) throw new Error("constraints must be a JSON object");
+    if (!isObject(constraints)) throw new RequestValidationError("constraints must be a JSON object");
     for (const name of ["max_cost_usd", "max_latency_ms", "budget_remaining_usd"]) {
       validateNumber(constraints[name], `constraints.${name}`);
     }
@@ -350,11 +350,11 @@ function prepare(payload: unknown, engine: PolicyEngine): Prepared {
       const value = constraints[name];
       if (value != null && (!Array.isArray(value)
           || value.some((entry: unknown) => typeof entry !== "string"))) {
-        throw new Error(`constraints.${name} must be an array of strings`);
+        throw new RequestValidationError(`constraints.${name} must be an array of strings`);
       }
     }
     if (constraints.require_tools != null && typeof constraints.require_tools !== "boolean") {
-      throw new Error("constraints.require_tools must be boolean");
+      throw new RequestValidationError("constraints.require_tools must be boolean");
     }
   }
   // Operator selection, never a caller-provided namespace or scheme.
@@ -425,6 +425,28 @@ function decideOne(
   return decision.toPayload();
 }
 
+/** Public wire errors are chosen only from explicit validation/outcome types.
+ * Never use arbitrary Error.message, stack or String(error) in a response. */
+function sendRequestError(res: ServerResponse, engine: PolicyEngine, err: unknown): void {
+  if (engine.identity.scheme === CANONICAL_V2) {
+    return send(res, 400, { error: "invalid request" });
+  }
+  if (err instanceof RequestValidationError) {
+    return send(res, 400, { error: err.publicMessage });
+  }
+  return send(res, 500, { error: "internal error" });
+}
+
+function sendDecisionError(res: ServerResponse, engine: PolicyEngine, err: unknown): void {
+  if (err instanceof NoEligibleRouteError) {
+    const error = engine.identity.scheme === CANONICAL_V2 ? "unroutable"
+      : err.emptyPairs ? "allowed_pairs explicitly empty; no eligible routes"
+      : "every candidate was filtered out; check hard constraints (residency, context window, tool support) and backend health";
+    return send(res, 422, { error });
+  }
+  return send(res, 500, { error: "internal error" });
+}
+
 function decideBatch(
   engine: PolicyEngine, payload: Record<string, any>, res: ServerResponse,
   trace: TraceSink | null, statePath: string | null,
@@ -441,16 +463,14 @@ function decideBatch(
   try {
     prepared = requests.map((item) => prepare(item, engine));
   } catch (err) {
-    return send(res, 400, { error: engine.identity.scheme === CANONICAL_V2
-      ? "invalid request" : err instanceof Error ? err.message : String(err) });
+    return sendRequestError(res, engine, err);
   }
   try {
     const decisions = prepared.map((row) => decideOne(engine, row, trace, statePath));
     return send(res, 200, { decisions }, { [CAPABILITY_HEADER]: capabilities.join(",") });
   } catch (err) {
     // No partial response; accepted prefix operations may have updated state.
-    return send(res, 422, { error: engine.identity.scheme === CANONICAL_V2
-      ? "unroutable" : err instanceof Error ? err.message : String(err) });
+    return sendDecisionError(res, engine, err);
   }
 }
 
@@ -819,8 +839,7 @@ export function createDecideServer(options: {
       try {
         prepared = prepare(payload, engine);
       } catch (err) {
-        return send(res, 400, { error: engine.identity.scheme === CANONICAL_V2
-      ? "invalid request" : err instanceof Error ? err.message : String(err) });
+        return sendRequestError(res, engine, err);
       }
       try {
         const decision = decideOne(engine, prepared, trace, sidecar.statePath);
@@ -829,10 +848,7 @@ export function createDecideServer(options: {
           ...(prepared.requestId !== null ? { "X-Request-Id": prepared.requestId } : {}),
         });
       } catch (err) {
-        return send(res, 422, {
-          error: engine.identity.scheme === CANONICAL_V2 ? "unroutable"
-            : err instanceof Error ? err.message : String(err),
-        });
+        return sendDecisionError(res, engine, err);
       }
     }
     return send(res, 404, { error: "not found" });

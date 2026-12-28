@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { MAX_CONFIG_BYTES, loadFleet, parseFleet, parseFleetJson } from "../dist/fleet_config.js";
+import { MAX_CONFIG_BYTES, loadFleet, parseFleet, parseFleetJson, rejectDuplicateKeys } from "../dist/fleet_config.js";
 import { PolicyEngine, RoutingRequest, PriceRegistry } from "../dist/index.js";
 
 const FIXTURE = fileURLToPath(new URL("../../../docs/fleet-config.example.json", import.meta.url));
@@ -126,4 +128,46 @@ test("JSON rejects duplicate escaped keys and nonfinite values", () => {
   assert.throws(() => parseFleetJson('{"secret": "do not print\ud800"}'), err =>
     err instanceof Error && err.message === "fleet: invalid UTF-8");
   assert.throws(() => parseFleetJson(" ".repeat(MAX_CONFIG_BYTES + 1)), /exceeds/);
+});
+
+test("duplicate scanner handles large escaped strings and scoped keys without regex matching", () => {
+  // Braces, apparent keys, quotes and backslashes inside a string are not
+  // structural tokens. Include long escape runs, non-BMP and BMP characters.
+  const value = JSON.stringify('\\"{\"key\":[]}:,é🙂\n\t'.repeat(16_384));
+  const gap = " \t\r\n".repeat(16_384);
+  const raw = `{"key":${value},"items":[{"key":1},{"k\\u0065y":2}],` +
+    `"face🙂"${gap}:3,"__proto__":4,"constructor":5}`;
+  assert.ok(Buffer.byteLength(raw) < MAX_CONFIG_BYTES);
+  assert.doesNotThrow(() => JSON.parse(raw));
+  assert.doesNotThrow(() => rejectDuplicateKeys(raw));
+  // Repeat the exact decoded key, across literal/escaped surrogate spellings.
+  const repeated = raw.slice(0, -1) + ',"face\\uD83D\\uDE42":6}';
+  assert.doesNotThrow(() => JSON.parse(repeated));
+  assert.throws(() => rejectDuplicateKeys(repeated), /duplicate JSON object field/);
+  assert.throws(() => rejectDuplicateKeys('{"rows":[{"a/b":1,"a\\/b":2}]}'),
+    /duplicate JSON object field/);
+  assert.throws(() => rejectDuplicateKeys('{"__proto__":1,"__proto__":2}'),
+    /duplicate JSON object field/);
+  // A defensive failure at EOF rather than retrying from escaped quotes.
+  // Normal callers reject malformed JSON during their initial JSON.parse.
+  const unterminated = '["' + '\\"'.repeat(8_192);
+  assert.throws(() => rejectDuplicateKeys(unterminated), /invalid JSON/);
+});
+
+test("bounded fleet file loader accepts padded escaped keys and rejects duplicate or invalid UTF-8", t => {
+  const dir = mkdtempSync(join(tmpdir(), "llmrouter-fleet-linear-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const file = join(dir, "fleet.json");
+  const encoded = RAW.replace('"schema"', '"sch\\u0065ma"' + " \t\r\n".repeat(16_384));
+  const padded = encoded + " ".repeat(MAX_CONFIG_BYTES - Buffer.byteLength(encoded));
+  assert.equal(Buffer.byteLength(padded), MAX_CONFIG_BYTES);
+  assert.deepEqual(parseFleetJson(padded).prices.ids(), loadFleet(FIXTURE).prices.ids());
+  writeFileSync(file, padded);
+  assert.deepEqual(loadFleet(file).backends.ids(), loadFleet(FIXTURE).backends.ids());
+  writeFileSync(file, padded + " ");
+  assert.throws(() => loadFleet(file), /exceeds 1 MiB/);
+  writeFileSync(file, encoded.replace('"sch\\u0065ma"', '"schema":"llmrouter-fleet-v1","sch\\u0065ma"'));
+  assert.throws(() => loadFleet(file), /duplicate JSON object field/);
+  writeFileSync(file, Buffer.concat([Buffer.from(RAW), Buffer.from([0xc0, 0xaf])]));
+  assert.throws(() => loadFleet(file), {message: "fleet: invalid UTF-8"});
 });
