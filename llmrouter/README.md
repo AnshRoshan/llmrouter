@@ -537,6 +537,25 @@ The router keeps no additional per-session prompt history. A decision label
 is not a receipt for actual provider delivery. This is the Python SDK's offline
 training path, not an HTTP session or gateway authorization API.
 
+**Keep related judgments on one side of the split.** By default `train` holds
+out a share of each model's rows, so a repeated or paired judgment can stand on
+both sides and flatter `eval acc`. Give each row an opaque dataset group ID
+(`"group": "g17"`, no customer data) and hold out whole groups instead:
+
+```bash
+python -m llmrouter train --data feedback.jsonl --out quality.json --group-holdout --holdout 0.2
+```
+
+`--seed` picks the groups, whatever the order of the rows, and every head holds
+out the same ones; both samples of a pairwise row share its group. Only training
+rows count for a head's `samples` and for `--min-samples`, so held-out rows never
+raise the trust in a head, and a model with too few training rows keeps its
+prior. The report counts rows and groups on both sides; `eval acc` is `n/a` for a
+model without held-out rows. A row without a group, or a split with an empty
+side, is an error. The checkpoint format does not change. The groups are only as
+disjoint as you label them, and a group-disjoint `eval acc` is no evidence of
+calibrated probabilities or of answer quality in production.
+
 The blend is `quality = clamp(prior + λ·(b + w·x))` with `λ = n/(n+k)`:
 a model with no feedback behaves exactly like before; the learned delta only
 talks as loudly as its sample count earns. The feature vector is 17 bounded
