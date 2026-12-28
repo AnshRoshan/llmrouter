@@ -75,6 +75,63 @@ A tenant's request cannot extend the configured fleet. The gateway must still
 check its authenticated tenant/deployment allowlist and map only exact approved
 recommendations to real provider destinations, including on fallback.
 
+## Optional exact-pair tariffs (fleet v2)
+
+Use the [invented fleet-v2 example](fleet-config.v2.example.json) when the same
+model has different negotiated deployment rates. Both runtimes accept
+`schema: "llmrouter-fleet-v2"` with the same required v1 models/backends plus
+a nonempty `pair_tariffs` array. Every row is a complete, flat, absolute
+USD-per-million-token tariff for one exact configured model/backend pair:
+
+```json
+{
+  "model_id": "example/cloud-large",
+  "backend_id": "cloud-region-a",
+  "input_per_mtok": 10,
+  "output_per_mtok": 2,
+  "cache_read_per_mtok": 0.25,
+  "cache_write_5m_per_mtok": 11,
+  "cache_write_1h_per_mtok": 20
+}
+```
+
+All five rates are required, finite and nonnegative (maximum 1e9); explicit
+zero is valid, but null, partial rows, extra fields, duplicates and pairs
+not in the configured membership are rejected. v1 does not accept this
+field. The array cannot exceed the number of configured pairs. A complete
+row **replaces** model rates, including cache read/write rates, for that
+pair only. Its backend cost factor is not reapplied; a non-overridden pair
+keeps the former model-card rate and factor. Base price schedules do not
+alter an absolute pair override. Model capabilities, cache eligibility,
+TTL recommendation and migration/no-oscillation safeguards remain unchanged.
+An absolute rate cannot grant eligibility.
+
+For the example's A and B: a 4,100-token uncached input plus an assumed
+500-token output costs an estimated $0.042 on A and $0.0122 on B; if 4,000
+of those input tokens were fully reusable at the declared read price, the
+corresponding estimates are $0.003 and $0.0202. These hand-calculated
+invented tariff scenarios illustrate why a single cheapest backend is
+not always best; neither result is an observed invoice or a prediction
+of an actual cache hit. Actual ranking also uses quality, latency,
+constraints and existing session rules. The opt-in candidate reason
+`price_source=pair_tariff` identifies the applied rate source.
+
+The v2 format deliberately supports only the existing 5m/1h cache-tier
+economics and static operator-supplied prices. Other provider write tiers,
+storage charges, schedules, context/service tiers and effective-date changes
+are not inferred or mapped. Review and update the file deliberately;
+keep contract source/date separately. Use a separate state file and
+restart/reload the operator's configured fleet when changing assumptions.
+
+Live cost telemetry is distinct from estimated routing cost. Legacy usage
+feedback cannot establish the actual served deployment after a fallback,
+so a registry using pair tariffs conservatively leaves inferred usage
+cost unpriced, including for unlisted pairs. Inspect cost coverage
+(`cost_estimate`) rather than treating the compatibility subtotal zero
+as free usage. Provider invoices/normalized authoritative gateway
+observations remain separate. Do not use this data as billing or production
+budget enforcement.
+
 ## Use the loader
 
 Python (package source or installed package):

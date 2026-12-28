@@ -1,0 +1,19 @@
+{
+  "dataset_id": "fixture-shifted-v1",
+  "evaluator": "invented-adjudicator-v1",
+  "evidence": "synthetic",
+  "label_kind": "absolute_binary",
+  "rubric": "invented-binary-correctness-v1",
+  "manifest_sha256": "be2ab1e8169f41993da4633e61d75fd63107dde1e9474e096e2ecc5dbc9dc6ae",
+  "schema": "llmrouter-quality-audit-labels-v1",
+  "labels": [
+    {"case_id": "shift-case-01","group_id": "shift-eval-01","model_id": "fixture-m","outcome": 1,"workload": "chat"},
+    {"case_id": "shift-case-02","group_id": "shift-eval-02","model_id": "fixture-m","outcome": 1,"workload": "chat"},
+    {"case_id": "shift-case-03","group_id": "shift-eval-03","model_id": "fixture-m","outcome": 1,"workload": "chat"},
+    {"case_id": "shift-case-04","group_id": "shift-eval-04","model_id": "fixture-m","outcome": 0,"workload": "chat"},
+    {"case_id": "shift-case-05","group_id": "shift-eval-05","model_id": "fixture-m","outcome": 0,"workload": "code"},
+    {"case_id": "shift-case-06","group_id": "shift-eval-06","model_id": "fixture-m","outcome": 0,"workload": "code"},
+    {"case_id": "shift-case-07","group_id": "shift-eval-07","model_id": "fixture-m","outcome": 0,"workload": "code"},
+    {"case_id": "shift-case-08","group_id": "shift-eval-08","model_id": "fixture-m","outcome": 1,"workload": "code"}
+  ]
+}

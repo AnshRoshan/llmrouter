@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Mapping, TYPE_CHECKING
+from typing import Mapping, Sequence, TYPE_CHECKING
 
 from .types import DeploymentClass
 
@@ -74,6 +74,33 @@ class CacheSemantics:
 
 
 @dataclass(frozen=True)
+class PairTariff:
+    """Complete flat USD/Mtok rate override for one exact configured pair.
+
+    These are operator-supplied decision assumptions, not billing observations.
+    In particular, zero is a real rate and is not the absence of a tariff.
+    """
+
+    model_id: str
+    backend_id: str
+    input_per_mtok: float
+    output_per_mtok: float
+    cache_read_per_mtok: float
+    cache_write_5m_per_mtok: float
+    cache_write_1h_per_mtok: float
+
+    def __post_init__(self) -> None:
+        if (type(self.model_id) is not str or not self.model_id
+                or type(self.backend_id) is not str or not self.backend_id):
+            raise ValueError("pair tariff requires exact nonempty identifiers")
+        rates = (self.input_per_mtok, self.output_per_mtok, self.cache_read_per_mtok,
+                 self.cache_write_5m_per_mtok, self.cache_write_1h_per_mtok)
+        if any(type(rate) not in (int, float) or not 0 <= rate <= 1_000_000_000
+               for rate in rates):
+            raise ValueError("pair tariff rates must be between zero and 1e9 USD/Mtok")
+
+
+@dataclass(frozen=True)
 class PriceCard:
     model_id: str
     input_per_mtok: float
@@ -110,6 +137,29 @@ class PriceCard:
 
     peak_weekdays_only: bool = True
     """True: weekends are always off-peak (DeepSeek's schedule)."""
+
+    # Only present on an effective pair card returned by the registry.
+    # Cache semantics/capabilities are still those of the base model.
+    pair_tariff: PairTariff | None = None
+
+    def __post_init__(self) -> None:
+        tariff = self.pair_tariff
+        if tariff is not None and (
+            type(tariff) is not PairTariff or tariff.model_id != self.model_id
+            or self.input_per_mtok != tariff.input_per_mtok
+            or self.output_per_mtok != tariff.output_per_mtok
+            or self.off_peak_input_mult != 1.0 or self.peak_windows_utc
+        ):
+            raise ValueError("effective pair card must use its complete flat tariff")
+
+    def with_pair_tariff(self, tariff: PairTariff) -> PriceCard:
+        if type(tariff) is not PairTariff or tariff.model_id != self.model_id:
+            raise ValueError("pair tariff model does not match price card")
+        return replace(
+            self, input_per_mtok=tariff.input_per_mtok,
+            output_per_mtok=tariff.output_per_mtok,
+            off_peak_input_mult=1.0, peak_windows_utc=(), pair_tariff=tariff,
+        )
 
     @property
     def task_cost_multiplier(self) -> float:
@@ -150,10 +200,16 @@ class PriceCard:
 
     def cache_read_cost(self, tokens: int,
                         at_utc: datetime | None = None) -> float:
+        if self.pair_tariff is not None:
+            return tokens / 1_000_000 * self.pair_tariff.cache_read_per_mtok
         return self.input_cost(tokens, at_utc) * self.cache.read_mult
 
     def cache_write_cost(self, tokens: int, ttl: str = "5m",
                          at_utc: datetime | None = None) -> float:
+        if self.pair_tariff is not None:
+            rate = (self.pair_tariff.cache_write_1h_per_mtok if ttl == "1h"
+                    else self.pair_tariff.cache_write_5m_per_mtok)
+            return tokens / 1_000_000 * rate
         return self.input_cost(tokens, at_utc) * self.cache.write_mult(ttl)
 
     def usage_cost(self, usage: Usage,
@@ -366,7 +422,10 @@ class PriceRegistry:
     replace whole entries, so reads never see a half-written card.
     """
 
-    def __init__(self, cards: Mapping[str, PriceCard] | None = None) -> None:
+    def __init__(
+        self, cards: Mapping[str, PriceCard] | None = None,
+        pair_tariffs: Sequence[PairTariff] = (),
+    ) -> None:
         # Explicit `is None`: an EMPTY mapping means "start from nothing" —
         # the falsy-or-default idiom here silently resurrected the bundled
         # cards and was exactly the registry bug class the research log warns
@@ -374,12 +433,45 @@ class PriceRegistry:
         self._cards: dict[str, PriceCard] = dict(
             default_price_cards() if cards is None else cards
         )
+        if any(card.pair_tariff is not None for card in self._cards.values()):
+            raise ValueError("effective pair card cannot be registered as a model card")
+        self._pair_tariffs: dict[tuple[str, str], PairTariff] = {}
+        for tariff in pair_tariffs:
+            if type(tariff) is not PairTariff or tariff.model_id not in self._cards:
+                raise ValueError("pair tariff must reference a configured model")
+            pair = (tariff.model_id, tariff.backend_id)
+            if pair in self._pair_tariffs:
+                raise ValueError("duplicate exact pair tariff")
+            self._pair_tariffs[pair] = tariff
+
+    @property
+    def has_pair_tariffs(self) -> bool:
+        return bool(self._pair_tariffs)
+
+    def pair_price(
+        self, model_id: str, backend_id: str, base_cost_factor: float,
+    ) -> tuple[PriceCard, float]:
+        """Return effective card and effective backend factor for a pair.
+
+        A complete tariff already includes the deployment-specific prices;
+        applying the legacy backend's factor again would double-adjust them.
+        This method makes no eligibility or authorization decision.
+        """
+        base = self.require(model_id)
+        if base.pair_tariff is not None:
+            raise ValueError("effective pair card cannot be registered as a model card")
+        tariff = self._pair_tariffs.get((model_id, backend_id))
+        return (base, base_cost_factor) if tariff is None else (base.with_pair_tariff(tariff), 1.0)
 
     def register(self, card: PriceCard) -> None:
+        if card.pair_tariff is not None:
+            raise ValueError("effective pair card cannot be registered as a model card")
         self._cards[card.model_id] = card
 
     def register_many(self, cards: Mapping[str, PriceCard]) -> None:
         """Bulk registration (local fleets, generated catalogs)."""
+        if any(card.pair_tariff is not None for card in cards.values()):
+            raise ValueError("effective pair card cannot be registered as a model card")
         self._cards.update(cards)
 
     def unregister(self, model_id: str) -> None:
@@ -410,6 +502,7 @@ class PriceRegistry:
 __all__ = [
     "CacheSemantics",
     "PriceCard",
+    "PairTariff",
     "PriceRegistry",
     "default_price_cards",
     "ANTHROPIC_CACHE",

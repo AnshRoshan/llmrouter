@@ -152,11 +152,44 @@ def scenario(runtime: str, folder: Path) -> None:
     assert usage[1]["cost_usd"] is None
 
 
+def pair_tariff_scenario(runtime: str, folder: Path) -> None:
+    """Opt-in configured deployment quotes must not price legacy feedback."""
+    fleet = Path(__file__).resolve().parents[2] / "docs" / "fleet-config.v2.example.json"
+    trace = folder / f"{runtime}-pair-tariff-trace.jsonl"
+    with launch(runtime, None, trace, extra=("--fleet-config", str(fleet))) as base:
+        assert_view(base, 0, 0, None)
+        for backend, expected in (("cloud-region-a", .00101), ("cloud-region-b", .004002)):
+            payload = {
+                "messages": [{"role": "user", "content": "xxxx"}],
+                "workload": "chat", "session_id": backend,
+                "constraints": {"allowed_pairs": [{
+                    "model_id": "example/cloud-large", "backend_id": backend,
+                }]},
+            }
+            status, first, _ = call(base, "/decide", payload)
+            assert status == 200 and first["backend_id"] == backend
+            assert len(first["candidates"]) == 1
+            candidate = first["candidates"][0]
+            assert math.isclose(candidate["cost_usd"], expected, abs_tol=1e-12)
+            assert "price_source=pair_tariff" in candidate["reasons"]
+            payload["observed_usage"] = {
+                "input_tokens": 1000, "output_tokens": 500,
+                "cache_read_tokens": 100, "cache_write_tokens": 10,
+            }
+            status, second, _ = call(base, "/decide", payload)
+            assert status == 200 and second["backend_id"] == backend
+        assert_view(base, 2, 0, None)
+    usage = [event for line in trace.read_text().splitlines()
+             if (event := json.loads(line))["event"] == "usage"]
+    assert len(usage) == 2 and all(e["cost_usd"] is None for e in usage)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="llmrouter-cost-coverage-") as temp:
         for runtime in ("python", "node"):
             scenario(runtime, Path(temp))
-            print(f"{runtime}: LIVE COST COVERAGE OK (CLI, state restore, trace on/off)")
+            pair_tariff_scenario(runtime, Path(temp))
+            print(f"{runtime}: LIVE COST COVERAGE OK (CLI, state restore, trace on/off, explicit pair tariffs)")
 
 
 if __name__ == "__main__":

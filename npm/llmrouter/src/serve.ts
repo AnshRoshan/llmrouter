@@ -392,7 +392,10 @@ function decideOne(
       const validRates = [card.inputPerMtok, card.outputPerMtok,
         card.cache.readMult, card.cache.writeMult5m, card.cache.writeMult1h]
         .every((rate) => Number.isFinite(rate) && rate >= 0);
-      const price = usage.billableCountersKnown && validRates
+      // Legacy feedback cannot establish which exact pair actually served.
+      // With any absolute tariffs, leave all legacy usage costs unknown even
+      // for a presumed non-overridden pin. This does not change cache feedback.
+      const price = !engine.prices.hasPairTariffs && usage.billableCountersKnown && validRates
         ? card.inputCost(usage.inputTokens)
           + card.cacheReadCost(usage.cacheReadTokens)
           + card.cacheWriteCost(usage.cacheWriteTokens - writes1h)

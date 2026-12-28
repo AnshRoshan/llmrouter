@@ -983,7 +983,7 @@ class Router:
         # how this sidekick actually performed. Like _learn, estimate charges
         # from observed provider counters at the configured price card rates.
         card = self.prices.get(completion.model)
-        if self.lead_model is not None and card is not None:
+        if self.lead_model is not None and card is not None and not self.prices.has_pair_tariffs:
             measured = card.usage_cost(completion.usage)
             self.pairs.record_outcome(
                 self.lead_model, completion.model,
@@ -1046,7 +1046,10 @@ class Router:
         counts = (usage.input_tokens, usage.output_tokens,
                   usage.cache_read_tokens, usage.cache_write_tokens)
         tier = usage.cache_write_1h_tokens
-        if (known and card is not None
+        # Legacy usage reports do not establish which exact deployment
+        # actually served a request. Do not substitute the model list price
+        # or attribute the predicted pair's tariff as if it were verified.
+        if (known and card is not None and not self.prices.has_pair_tariffs
                 and all(type(count) is int and count >= 0 for count in counts)
                 and (tier is None or (type(tier) is int
                                       and 0 <= tier <= usage.cache_write_tokens))):
