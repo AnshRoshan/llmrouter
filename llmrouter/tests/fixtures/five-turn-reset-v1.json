@@ -1,0 +1,184 @@
+{
+  "version": 1,
+  "id": "five-turn-reset",
+  "mode": "synthetic",
+  "units": "fixture units only",
+  "costs": {
+    "A": 0,
+    "B": 2,
+    "rejection": 0
+  },
+  "events": [
+    {
+      "turn": 3,
+      "when": "on_attempt",
+      "route": "A",
+      "event": "quota_rejection"
+    },
+    {
+      "turn": 5,
+      "when": "before_selection",
+      "route": "A",
+      "event": "quota_reset"
+    }
+  ],
+  "definitions": {
+    "eligible": "Known available before the first selection on this turn",
+    "selected": "First route attempted",
+    "served": "Route returning the successful reply"
+  },
+  "cases": [
+    {
+      "policy": "switch_back",
+      "turns": [
+        {
+          "turn": 1,
+          "input": "Start conversation",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [],
+          "served": "A",
+          "success": true,
+          "cost": 0
+        },
+        {
+          "turn": 2,
+          "input": "Continue on A",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [],
+          "served": "A",
+          "success": true,
+          "cost": 0
+        },
+        {
+          "turn": 3,
+          "input": "A rejects the request because its allowance is exhausted",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [
+            {
+              "route": "A",
+              "reason": "quota",
+              "cost": 0
+            }
+          ],
+          "served": "B",
+          "success": true,
+          "cost": 2
+        },
+        {
+          "turn": 4,
+          "input": "Continue while A remains unavailable",
+          "eligible": [
+            "B"
+          ],
+          "selected": "B",
+          "rejected": [],
+          "served": "B",
+          "success": true,
+          "cost": 2
+        },
+        {
+          "turn": 5,
+          "input": "Continue after A resets",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [],
+          "served": "A",
+          "success": true,
+          "cost": 0
+        }
+      ],
+      "expectedCost": 4
+    },
+    {
+      "policy": "sticky",
+      "turns": [
+        {
+          "turn": 1,
+          "input": "Start conversation",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [],
+          "served": "A",
+          "success": true,
+          "cost": 0
+        },
+        {
+          "turn": 2,
+          "input": "Continue on A",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [],
+          "served": "A",
+          "success": true,
+          "cost": 0
+        },
+        {
+          "turn": 3,
+          "input": "A rejects the request because its allowance is exhausted",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "A",
+          "rejected": [
+            {
+              "route": "A",
+              "reason": "quota",
+              "cost": 0
+            }
+          ],
+          "served": "B",
+          "success": true,
+          "cost": 2
+        },
+        {
+          "turn": 4,
+          "input": "Continue while A remains unavailable",
+          "eligible": [
+            "B"
+          ],
+          "selected": "B",
+          "rejected": [],
+          "served": "B",
+          "success": true,
+          "cost": 2
+        },
+        {
+          "turn": 5,
+          "input": "Continue after A resets",
+          "eligible": [
+            "A",
+            "B"
+          ],
+          "selected": "B",
+          "rejected": [],
+          "served": "B",
+          "success": true,
+          "cost": 2
+        }
+      ],
+      "expectedCost": 6
+    }
+  ]
+}
