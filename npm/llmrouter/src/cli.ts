@@ -7,7 +7,9 @@
 import { VERSION } from "./version.js";
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { PolicyEngine, type RouterConfig, type Weights } from "./policy.js";
+import { TextDecoder } from "node:util";
+import { loadFleetWithDigest, rejectDuplicateKeys } from "./fleet_config.js";
+import { DEFAULT_CONFIG, PolicyEngine, type RouterConfig, type Weights } from "./policy.js";
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { QualityModel } from "./learning.js";
 import { PriceRegistry } from "./pricing.js";
@@ -247,7 +249,7 @@ function tierModels(
   const qualities = new Map<string, number>();
   for (const c of engine.prices.all()) qualities.set(c.modelId, c.quality(workload));
   const values = [...new Set(qualities.values())].sort((a, b) => b - a);
-  const tiers: Record<string, Set<string>> = {};
+  const tiers: Record<string, Set<string>> = Object.create(null);
   for (const [i, q] of values.entries()) {
     const name = TIER_NAMES[i] ?? `tier${i}`;
     tiers[name] = new Set(
@@ -266,6 +268,8 @@ function p95(xs: number[]): number {
 
 export interface EvalReport {
   schema: string;
+  /** Present only for an explicitly loaded, validated custom fleet. */
+  fleet_config_sha256?: string;
   cases: number;
   routed: number;
   unroutable: number[];
@@ -291,6 +295,13 @@ export interface EvalReport {
     violations: string[];
   };
   robustness: { pairs: number; agreed: number; agreement_rate: number | null };
+}
+
+/** Configured model IDs can coincide with Object.prototype member names.
+ * Preserve the existing plain-object report API while creating own counters. */
+function incrementMix(mix: Record<string, number>, modelId: string): void {
+  if (Object.hasOwn(mix, modelId)) mix[modelId] += 1;
+  else Object.defineProperty(mix, modelId, {value: 1, writable: true, enumerable: true, configurable: true});
 }
 
 /** Run every case through the engine and produce the eval report — the TS
@@ -379,10 +390,10 @@ export function evaluateCases(
     const wl = String(decision.workload);
     const b = bucket(wl);
     b.n += 1;
-    b.mix[decision.modelId] = (b.mix[decision.modelId] ?? 0) + 1;
+    incrementMix(b.mix, decision.modelId);
     (wlQ[wl] ??= []).push(q);
 
-    mix[decision.modelId] = (mix[decision.modelId] ?? 0) + 1;
+    incrementMix(mix, decision.modelId);
     const expected = meta.expected_model ?? meta.expectedModel;
     if (expected && decision.modelId !== expected) {
       misroutes.push(`line ${lineno}: expected ${expected}, got ${decision.modelId}`);
@@ -555,13 +566,64 @@ export function baselineFailures(
   return failures;
 }
 
+function mapping(value: unknown): value is Record<string, any> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function finite(value: unknown): boolean {
+  return typeof value === "number" && Number.isFinite(value);
+}
+function optionalMetric(value: unknown): boolean { return value === null || finite(value); }
+function validScopedBaseline(value: Record<string, any>): boolean {
+  return value.schema === "llmrouter-eval-v1" && finite(value.avg_quality) &&
+    optionalMetric(value.best_selection_rate) && optionalMetric(value.savings_vs_frontier_pct) &&
+    mapping(value.robustness) && optionalMetric(value.robustness.agreement_rate) &&
+    mapping(value.stickiness) && Array.isArray(value.stickiness.violations) &&
+    ["misroutes", "tier_violations", "workload_mismatches", "unroutable"].every(key => Array.isArray(value[key])) &&
+    (!Object.hasOwn(value, "pair_violations") || Array.isArray(value.pair_violations));
+}
+
+function readBaseline(path: string): Record<string, any> {
+  // Validate before output/overwrite. Avoid parser diagnostics that can echo
+  // arbitrary input, and reject duplicate scope keys (also escaped spellings).
+  const text = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true}).decode(readFileSync(path));
+  const value: unknown = JSON.parse(text);
+  rejectDuplicateKeys(text);
+  if (!mapping(value)) throw new Error("invalid baseline mapping");
+  return value;
+}
+
 function cmdEval(args: Map<string, string>, flags: Set<string>): number {
   const minQuality = Number(args.get("min-quality") ?? 0);
-  const base = pureEngine().config;
-  const engine = pureEngine({
-    ...base,
-    weights: { ...base.weights, minQuality } as Weights,
-  }, qualityModelFrom(args));
+  const config = {
+    ...DEFAULT_CONFIG,
+    weights: { ...DEFAULT_CONFIG.weights, minQuality } as Weights,
+  };
+  const fleetPath = args.get("fleet-config");
+  let fleet: ReturnType<typeof loadFleetWithDigest> | undefined;
+  if (fleetPath !== undefined) {
+    try { fleet = loadFleetWithDigest(fleetPath); }
+    catch { console.error("error: cannot read fleet config"); return 2; }
+  }
+  const ci = flags.has("ci");
+  const baselinePath = args.get("baseline");
+  let baseline: Record<string, any> | undefined;
+  if (baselinePath !== undefined && (ci || fleet !== undefined)) {
+    try { baseline = readBaseline(baselinePath); }
+    catch { console.error("error: cannot read baseline"); return 2; }
+    const scoped = Object.hasOwn(baseline, "fleet_config_sha256");
+    if (fleet !== undefined ? !scoped || baseline.fleet_config_sha256 !== fleet.digest : scoped) {
+      console.error("error: baseline fleet scope does not match selected fleet");
+      return 2;
+    }
+    if (fleet !== undefined && !validScopedBaseline(baseline)) {
+      console.error("error: cannot read baseline");
+      return 2;
+    }
+  }
+  const qualityModel = qualityModelFrom(args);
+  const engine = fleet === undefined ? pureEngine(config, qualityModel) : new PolicyEngine(
+    fleet.prices, fleet.backends, new WorkloadResolver(), config, null, qualityModel,
+  );
   const cases = loadCases(args.get("data")!);
   if (cases.length === 0) {
     console.error("no cases found in", args.get("data"));
@@ -569,6 +631,7 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
   }
 
   const report = evaluateCases(engine, cases, args.get("workload") ?? "auto");
+  if (fleet !== undefined) report.fleet_config_sha256 = fleet.digest;
 
   const writeBaseline = args.get("write-baseline");
   if (writeBaseline) {
@@ -577,6 +640,7 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
     // stable, diffable artifact.
     const baselineObj = {
       schema: report.schema,
+      ...(fleet !== undefined ? {fleet_config_sha256: fleet.digest} : {}),
       cases: report.cases,
       routed: report.routed,
       unroutable: report.unroutable,
@@ -643,7 +707,6 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
     }
   }
 
-  const ci = flags.has("ci");
   if (ci) {
     const failures: string[] = [];
     if (report.routed > 0 && report.avg_quality < Number(args.get("quality-floor") ?? 0.75)) {
@@ -679,18 +742,8 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
       );
     }
 
-    const baselinePath = args.get("baseline");
     let gateLabel = "CI gate";
-    if (baselinePath) {
-      let baseline: Record<string, any>;
-      try {
-        baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
-      } catch (err) {
-        console.error(
-          `error: cannot read baseline ${baselinePath}: ${err instanceof Error ? err.message : err}`,
-        );
-        return 2;
-      }
+    if (baseline !== undefined) {
       failures.push(...baselineFailures(report, baseline));
       gateLabel = `CI gate vs baseline ${baselinePath}`;
     }
@@ -790,6 +843,36 @@ export function runCli(argv: string[]): number {
   const flags = new Set<string>();
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
+    // The eval scope must never silently fall back to bundled cards. Support
+    // both explicit option spellings, and reject empty/missing values and
+    // duplicate scoped fleet options, including mixed spellings.
+    if (command === "eval") {
+      const name = a.split("=", 1)[0];
+      if (name !== "--fleet-config" && name.length > 2 &&
+          ("--fleet-config".startsWith(name) || name.startsWith("--fleet"))) {
+        console.error("error: specify --fleet-config exactly once with a file path");
+        return 2;
+      }
+      const match = /^--(fleet-config|baseline|write-baseline)(?:=([\s\S]*))?$/.exec(a);
+      if (match) {
+        const key = match[1];
+        if (key === "fleet-config" && args.has(key)) {
+          console.error("error: --fleet-config must be supplied once");
+          return 2;
+        }
+        const value = match[2] !== undefined ? match[2] : rest[i + 1];
+        if (!value || (match[2] === undefined && value.startsWith("--"))) {
+          console.error(`error: --${key} requires one path`);
+          return 2;
+        }
+        args.set(key, value);
+        if (match[2] === undefined) i++;
+        continue;
+      }
+    } else if ((command === "explain" || command === "calibrate") && /^--fleet-config(?:=|$)/.test(a)) {
+      console.error("error: --fleet-config is supported by eval and serve only");
+      return 2;
+    }
     if (a.startsWith("--")) {
       if (i + 1 < rest.length && !rest[i + 1].startsWith("--")) {
         args.set(a.slice(2), rest[i + 1]);
@@ -815,7 +898,7 @@ export function runCli(argv: string[]): number {
         if (!args.has("data")) {
           console.error(
             "usage: llmrouter eval --data cases.jsonl [--ci] [--json] [--quality-floor 0.75] " +
-              "[--baseline report.json] [--write-baseline report.json] [--quality-model ckpt.json]",
+              "[--baseline report.json] [--write-baseline report.json] [--quality-model ckpt.json] [--fleet-config path]",
           );
           return 2;
         }

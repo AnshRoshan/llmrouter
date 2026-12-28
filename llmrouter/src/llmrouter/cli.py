@@ -39,12 +39,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import sys
 from dataclasses import replace
 from typing import Any, Iterable, Mapping, Sequence
 
+from .fleet_config import load_fleet_with_digest
 from .learning import (CHECKPOINT_FORMAT, PORTABLE_CHECKPOINT_FORMAT,
                        QualityModel, load_feedback, train_heads)
 from .policy import PolicyEngine, RouterConfig, Weights
@@ -588,11 +590,93 @@ def _baseline_failures(report: Mapping[str, Any],
     return failures
 
 
+def _unique_baseline_fields(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError("duplicate baseline field")
+        result[key] = value
+    return result
+
+
+def _read_baseline(path: str) -> dict[str, Any]:
+    def nonfinite(_value: str) -> None:
+        raise ValueError("invalid baseline number")
+
+    with open(path, encoding="utf-8") as stream:
+        baseline = json.load(stream, object_pairs_hook=_unique_baseline_fields,
+                             parse_constant=nonfinite)
+    if not isinstance(baseline, dict):
+        raise ValueError("baseline must be an object")
+    return baseline
+
+
+def _valid_scoped_baseline(baseline: Mapping[str, Any]) -> bool:
+    """Require the drift-bearing fields, not merely a matching fingerprint."""
+    def number(value: Any) -> bool:
+        try:
+            return type(value) in (float, int) and math.isfinite(value)
+        except OverflowError:
+            return False
+
+    def metric(row: Mapping[str, Any], key: str) -> bool:
+        return key in row and (row[key] is None or number(row[key]))
+
+    robust, sticky = baseline.get("robustness"), baseline.get("stickiness")
+    return (
+        baseline.get("schema") == "llmrouter-eval-v1"
+        and number(baseline.get("avg_quality"))
+        and metric(baseline, "best_selection_rate")
+        and metric(baseline, "savings_vs_frontier_pct")
+        and isinstance(robust, dict) and metric(robust, "agreement_rate")
+        and isinstance(sticky, dict) and isinstance(sticky.get("violations"), list)
+        and all(isinstance(baseline.get(key), list)
+                for key in ("misroutes", "tier_violations", "workload_mismatches", "unroutable"))
+        and isinstance(baseline.get("pair_violations", []), list)
+    )
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
-    base = pure_engine().config
-    router = Router.pure(config=RouterConfig(
-        weights=replace(base.weights, min_quality=args.min_quality)),
-        quality_model=_quality_model_from(args))
+    paths = args.fleet_config or []
+    if len(paths) > 1 or (paths and not paths[0]):
+        print("error: --fleet-config requires one path", file=sys.stderr)
+        return 2
+    if args.baseline == "" or args.write_baseline == "":
+        print("error: baseline options require a file path", file=sys.stderr)
+        return 2
+
+    base = RouterConfig() if paths else pure_engine().config
+    config = RouterConfig(weights=replace(base.weights, min_quality=args.min_quality))
+    fleet_digest = None
+    if paths:
+        try:
+            prices, backends, fleet_digest = load_fleet_with_digest(paths[0])
+        except (OSError, ValueError, RecursionError):
+            print("error: cannot read fleet config", file=sys.stderr)
+            return 2
+        router = Router(prices=prices, backends=backends, config=config,
+                        quality_model=_quality_model_from(args))
+    else:
+        router = Router.pure(config=config, quality_model=_quality_model_from(args))
+
+    # Read the comparison baseline before writing anything. The input and
+    # output paths may be the same, and a scoped baseline must not be replaced
+    # merely because a different fleet was accidentally selected.
+    baseline = None
+    if args.baseline and (args.ci or fleet_digest is not None):
+        try:
+            baseline = _read_baseline(args.baseline)
+        except (OSError, ValueError, RecursionError):
+            print("error: cannot read baseline", file=sys.stderr)
+            return 2
+        if (fleet_digest is None and "fleet_config_sha256" in baseline
+                or fleet_digest is not None and baseline.get("fleet_config_sha256") != fleet_digest):
+            print("error: baseline fleet scope does not match selected fleet", file=sys.stderr)
+            return 2
+        if fleet_digest is not None and not _valid_scoped_baseline(baseline):
+            print("error: cannot read baseline", file=sys.stderr)
+            return 2
+
     cases = load_cases(args.data)
     if not cases:
         print("no cases found in", args.data, file=sys.stderr)
@@ -600,6 +684,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     report = evaluate_cases(router, cases, default_workload=args.workload,
                             verbose=args.verbose)
+    if fleet_digest is not None:
+        report["fleet_config_sha256"] = fleet_digest
 
     if args.write_baseline:
         with open(args.write_baseline, "w", encoding="utf-8") as f:
@@ -676,14 +762,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             failures.append(
                 f"decision p50 {p50:.2f}ms > {DECISION_LATENCY_ALARM_MS:.0f}ms")
 
-        if args.baseline:
-            try:
-                with open(args.baseline, encoding="utf-8") as f:
-                    baseline = json.load(f)
-            except (OSError, json.JSONDecodeError) as exc:
-                print(f"error: cannot read baseline {args.baseline}: {exc}",
-                      file=sys.stderr)
-                return 2
+        if baseline is not None:
             failures.extend(_baseline_failures(report, baseline))
             gate_label = f"CI gate vs baseline {args.baseline}"
         else:
@@ -890,7 +969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=cmd_calibrate)
 
-    p = sub.add_parser("eval",
+    p = sub.add_parser("eval", allow_abbrev=False,
                        help="run labeled cases; --ci gates on the quality floor")
     p.add_argument("--data", required=True)
     p.add_argument("--workload", default="auto",
@@ -914,6 +993,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--quality-model", default=None,
                    help="score with trained quality heads from a checkpoint")
+    p.add_argument("--fleet-config", action="append", default=None, metavar="FILE",
+                   help="evaluate a validated local fleet instead of bundled defaults")
     p.set_defaults(func=cmd_eval)
 
     p = sub.add_parser("train",
