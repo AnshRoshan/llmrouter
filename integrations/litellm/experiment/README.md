@@ -68,7 +68,61 @@ native shuffle choices, local timing or sidecar CPU scheduling. All arms
 execute sequentially at concurrency one; never pool the two paired reports as
 independent replications (they share the same physical sidecar run).
 
+## Tariff and cache scenarios
+
+The replay above has no request cost. `--scenario NAME` replays the same 13
+prompts with one of five declared tariffs, and `--tariff-suite` replays all
+five, one after another:
+
+```sh
+python -B integrations/litellm/experiment/run.py --seed 11 --tariff-suite --out ./tariff-fixture-suite
+LLMROUTER_TARIFF_SUITE_DIR=./tariff-fixture-suite \
+  python -B -m unittest discover -s integrations/litellm/experiment -p test_tariff_replay.py -v
+python -B llmrouter/eval/gateway/report.py ./tariff-fixture-suite/observations.jsonl
+```
+
+| Scenario | What is declared |
+|---|---|
+| `equal-neutral` | Every input bucket costs the same on both backends: no route can win on cost |
+| `warm-expensive-cold-cheap` | The backend at twice the price already holds both long prefixes; the cheap one is cold |
+| `mixed-ttl` | 5m entries against 1h entries, with other read and write rates, and a pause of 20 virtual minutes |
+| `below-minimum` | Every prefix is under the minimum of one backend; the other caches nothing |
+| `hidden-expiry` | Each turn comes after the 5m entry expired, so the caching backend charges its write premium every time |
+
+[`tariffs.py`](tariffs.py) holds the cards. They are fixed before a run and
+never chosen by its outcome; report all five, the neutral and the adverse
+ones included. The sidecar's fleet file (exact `pair_tariffs`) and the SDK's
+deployment rates come from the same card.
+
+**Usage.** The fixture counts ordinary input, cache reads, cache writes and
+output as disjoint buckets, and 1h writes as a part of the writes. Each
+backend has one fixed lifetime, renewed by a read, on a virtual clock that the
+harness sets before each request. Prewarmed entries are set before the first
+request, the same for each policy, and are neither charged nor counted. No
+policy can observe the clock, an expiry or a prewarmed entry: the v1 bridge
+only narrows the candidates and enforces no provider TTL. So the sidecar can
+believe in a cache that has expired, or miss one that is warm.
+
+**Charge.** `cost` is a synthetic `fixture` amount: the logged counters of the
+backend that really served, at its declared rates. It is no provider price,
+invoice or saving. When a counter or a rate is missing or invalid, or the
+amount is too large for a float, the row has no cost. The terminal 503 costs a
+known zero, because this fixture answers it before any inference and logs no
+usage; one with usage has no cost, and a real failure needs its own billing
+evidence.
+
+**Output.** The suite writes the three files above for each scenario into its
+own folder, and the aggregate `manifest.json`, `observations.jsonl` and
+`report.json` beside them only when all five are complete: 15 policy runs, 195
+requests, 260 rows and 10 matched groups. The two groups of a scenario share
+one sidecar run. Compare within a group; never add groups or scenarios up.
+[`test_tariff_replay.py`](test_tariff_replay.py) works out every bucket and
+charge again from the served route and the virtual time.
+
 ## What can (and cannot) be concluded
+
+This section is about the replay without a scenario.
+
 
 The SDK's actual returned deployment ID is cross-checked against the executed
 fixture endpoint, and fixture token usage is cross-checked against its HTTP

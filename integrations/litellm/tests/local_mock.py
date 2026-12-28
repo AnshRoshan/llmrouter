@@ -16,7 +16,7 @@ import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -25,10 +25,21 @@ SIDECAR_TOKEN = "llmrouter-loopback-test-token"
 FLEET_PATH = Path(__file__).resolve().parent / "fixtures" / "local-fleet.json"
 MAX_BODY = 1024 * 1024
 MAX_CALLS = 256
+# What a usage hook counts for a call that succeeds: disjoint input buckets, and
+# the 1h writes, a part of the writes.
+HOOK_COUNTERS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens")
+UsageHook = Callable[[str, int, int], dict[str, int]]
 
 
 def _json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def system_prefix(messages: list[dict[str, Any]]) -> tuple[str, int]:
+    """Opaque ID and toy token count of the exact system prefix."""
+    prefix = [m["content"] for m in messages if m["role"] == "system"]
+    return (hashlib.sha256(_json_bytes(prefix)).hexdigest(),
+            sum(max(1, len(s.split())) for s in prefix))
 
 
 class _ProviderHandler(BaseHTTPRequestHandler):
@@ -82,9 +93,7 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         # exact system prefix, and no cache-write billing. Simulated read
         # bucket is disjoint from ordinary input. Failure counters are zero.
         total_input = sum(max(1, len(m["content"].split())) for m in messages)
-        prefix = [m["content"] for m in messages if m["role"] == "system"]
-        prefix_tokens = sum(max(1, len(s.split())) for s in prefix)
-        prefix_id = hashlib.sha256(_json_bytes(prefix)).hexdigest()
+        prefix_id, prefix_tokens = system_prefix(messages)
         content = f"fixture response from {fixture.backend_id}"
         output_tokens = len(content.split())
         with fixture._lock:
@@ -94,16 +103,20 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             redirect = fixture._redirects.popleft() if fixture._redirects else None
             status = 307 if redirect is not None else (
                 fixture._failures.popleft() if fixture._failures else 200)
-            reads = (prefix_tokens if status == 200 and prefix_tokens >= 32
-                     and prefix_id in fixture._cache else 0)
-            if status == 200 and prefix_tokens >= 32:
-                fixture._cache.add(prefix_id)
+            if fixture._usage_hook is not None:
+                buckets = (fixture._usage_hook(prefix_id, prefix_tokens, total_input)
+                           if status == 200 else dict.fromkeys(HOOK_COUNTERS, 0))
+                reads = buckets["cache_read_tokens"]
+            else:
+                reads = (prefix_tokens if status == 200 and prefix_tokens >= 32
+                         and prefix_id in fixture._cache else 0)
+                if status == 200 and prefix_tokens >= 32:
+                    fixture._cache.add(prefix_id)
+                buckets = {"input_tokens": total_input - reads if status == 200 else 0,
+                           "cache_read_tokens": reads, "cache_write_tokens": 0}
             record = {
                 "backend": fixture.backend_id, "model": model, "stream": stream,
-                "status": status,
-                "input_tokens": total_input - reads if status == 200 else 0,
-                "cache_read_tokens": reads,
-                "cache_write_tokens": 0,
+                "status": status, **buckets,
                 "output_tokens": output_tokens if status == 200 else 0,
             }
             fixture._calls.append(record)
@@ -178,10 +191,15 @@ class _ProviderHandler(BaseHTTPRequestHandler):
 
 
 class LocalProvider:
-    """Single mocked provider/backend, listening only on IPv4 loopback."""
+    """Single mocked provider/backend, listening only on IPv4 loopback.
 
-    def __init__(self, backend_id: str):
+    `usage_hook(prefix_id, prefix_tokens, total_input)` replaces the toy cache
+    and returns HOOK_COUNTERS. It is called for successful calls only.
+    """
+
+    def __init__(self, backend_id: str, usage_hook: UsageHook | None = None):
         self.backend_id = backend_id
+        self._usage_hook = usage_hook
         self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
         self._arrivals = 0

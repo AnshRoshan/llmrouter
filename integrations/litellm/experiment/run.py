@@ -21,14 +21,16 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 INTEGRATION = HERE.parent
 GATEWAY_EVAL = ROOT / "llmrouter" / "eval" / "gateway"
+sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(INTEGRATION))
 sys.path.insert(0, str(INTEGRATION / "tests"))
 sys.path.insert(0, str(GATEWAY_EVAL))
 sys.path.insert(0, str(ROOT / "llmrouter" / "src"))
 
 from llmrouter import __version__ as CORE_VERSION
-from local_mock import FLEET_PATH, MOCK_KEY, LocalProvider, SidecarProcess
+from local_mock import FLEET_PATH, MOCK_KEY, LocalProvider, SidecarProcess, system_prefix
 from report import SCHEMA, read_jsonl, report
+from tariffs import SCENARIOS, CacheMeter, Clock, fixture_charge, scenario_fleet
 
 PIN = "1.115.1"
 VIRTUAL_MODEL = "fixture-auto"
@@ -113,8 +115,22 @@ def _route(backend: str, actual_model: str | None = None) -> Record:
     raise HarnessError("unapproved fixture backend")
 
 
+def _fleet(scenario: str | None) -> Record:
+    fleet = json.loads(FLEET_PATH.read_text(encoding="utf-8"))
+    return scenario_fleet(fleet, SCENARIOS[scenario]) if scenario else fleet
+
+
 def _sdk_rates(fleet: Record, backend: str) -> Record:
     """Explicit fictional SDK rates, matching the sidecar card for this fleet."""
+    for pair in fleet.get("pair_tariffs", ()):
+        if pair["backend_id"] == backend:
+            return {
+                "input_cost_per_token": pair["input_per_mtok"] / 1_000_000,
+                "output_cost_per_token": pair["output_per_mtok"] / 1_000_000,
+                "cache_read_input_token_cost": pair["cache_read_per_mtok"] / 1_000_000,
+                "cache_creation_input_token_cost": pair["cache_write_5m_per_mtok"] / 1_000_000,
+                "cache_creation_input_token_cost_above_1hr": pair["cache_write_1h_per_mtok"] / 1_000_000,
+            }
     card = fleet["models"][0]
     factor = next(b["cost_factor"] for b in fleet["backends"] if b["backend_id"] == backend)
     base = card["input_per_mtok"] * factor / 1_000_000
@@ -138,9 +154,12 @@ def _usage(record: Record, response: Any) -> Record:
             or observed_usage.completion_tokens != output
             or observed_usage.prompt_tokens_details.cached_tokens != read):
         raise HarnessError("SDK usage did not match actual fixture response")
-    return {"source": "fixture", "input_tokens": ordinary,
-            "cache_read_tokens": read, "cache_write_tokens": write,
-            "total_input_tokens": total, "output_tokens": output}
+    usage = {"source": "fixture", "input_tokens": ordinary,
+             "cache_read_tokens": read, "cache_write_tokens": write,
+             "total_input_tokens": total, "output_tokens": output}
+    if "cache_write_1h_tokens" in record:
+        usage["cache_write_1h_tokens"] = record["cache_write_1h_tokens"]
+    return usage
 
 
 def _env(home: Path) -> dict[str, str]:
@@ -166,7 +185,7 @@ def _env(home: Path) -> dict[str, str]:
     return env
 
 
-async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
+async def _worker(policy: str, cases: list[Record], directory: Path, scenario: str | None = None) -> Record:
     import httpx
     from bridge import AuthorizationScope, LiteLLMBridge, Route, RoutingUnavailable, SidecarClient
     from litellm import Router
@@ -180,6 +199,12 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
     outages = []
     by_session: dict[str, list[str]] = {}
     sidecar_http: list[Record] = []
+    plan = SCENARIOS[scenario] if scenario else None
+    clock = Clock()
+    meters = {backend: None for _, backend, _ in ROUTES}
+    if plan:
+        prefixes = {case["session_id"]: system_prefix(case["messages"])[0] for case in cases}
+        meters = {backend: CacheMeter.of(plan, backend, clock, prefixes) for backend in meters}
 
     class SidecarHTTPAudit(httpx.AsyncBaseTransport):
         # Real HTTP transport, same no-retry/no-proxy settings as the bridge.
@@ -207,10 +232,14 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
 
     with ExitStack() as stack:
         providers = {
-            backend: stack.enter_context(LocalProvider(backend))
+            backend: stack.enter_context(LocalProvider(backend, meters[backend]))
             for _, backend, _ in ROUTES
         }
-        fleet = json.loads(FLEET_PATH.read_text(encoding="utf-8"))
+        fleet = _fleet(scenario)
+        fleet_path = FLEET_PATH
+        if plan:
+            fleet_path = directory / "fleet.json"
+            fleet_path.write_text(json.dumps(fleet), encoding="utf-8")
         deployments = [
             {"model_name": VIRTUAL_MODEL,
              "litellm_params": {"model": model,
@@ -223,7 +252,7 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
         available = frozenset(r.pair for r in routes)
         if policy == "sidecar":
             try:
-                sidecar = stack.enter_context(SidecarProcess(FLEET_PATH, directory / "trace.jsonl"))
+                sidecar = stack.enter_context(SidecarProcess(fleet_path, directory / "trace.jsonl"))
             except RuntimeError as exc:
                 # The reusable fixture emits its own bounded process/readiness
                 # diagnostics. The subprocess SDK/provider error body is never copied.
@@ -249,6 +278,8 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
                 raise HarnessError("pinned native session-affinity settings differ")
 
         for index, case in enumerate(cases):
+            if plan:
+                clock.now_s = plan.at_s(case)
             before = {name: len(p.calls) for name, p in providers.items()}
             before_sidecar_http = len(sidecar_http)
             if case["expect_failure"]:
@@ -317,6 +348,10 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
                 outcome["selected_route"] = _route(decision["backend_id"])
                 if outcome["selected_route"] != observed_route:
                     raise HarnessError("sidecar recommendation disagreed with actual HTTP route")
+            if plan:
+                usd = fixture_charge(plan.backends[attempt["backend"]].rates, attempt)
+                if usd is not None:
+                    outcome["cost"] = {"source": "fixture", "usd": usd}
             if not failed:
                 if response._hidden_params.get("model_id") != "fixture-" + attempt["backend"]:
                     raise HarnessError("SDK served deployment differed from actual HTTP endpoint")
@@ -348,7 +383,7 @@ async def _worker(policy: str, cases: list[Record], directory: Path) -> Record:
     }
 
 
-def _run_worker(policy: str, seed: int, directory: Path) -> Record:
+def _run_worker(policy: str, seed: int, directory: Path, scenario: str | None = None) -> Record:
     directory.mkdir()
     result = directory / "result.json"
     # Fresh process isolates SDK global callbacks, caches, client state, imports,
@@ -356,6 +391,8 @@ def _run_worker(policy: str, seed: int, directory: Path) -> Record:
     # state isolate prefix-cache/session memory even if model names are identical.
     command = [sys.executable, "-B", str(Path(__file__).resolve()),
                "--worker", policy, "--seed", str(seed), "--out", str(result)]
+    if scenario:
+        command += ["--scenario", scenario]
     try:
         subprocess.run(command, env=_env(directory), cwd=ROOT, timeout=WORKER_DEADLINE_SECONDS,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -377,7 +414,11 @@ def _run_worker(policy: str, seed: int, directory: Path) -> Record:
     return json.loads(result.read_text(encoding="utf-8"))
 
 
-def run(seed: int, out: Path) -> Record:
+def _write_json(path: Path, value: Record) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def run(seed: int, out: Path, scenario: str | None = None) -> Record:
     if version("litellm") != PIN:
         raise HarnessError("install the pinned LiteLLM integration version")
     try:
@@ -392,8 +433,9 @@ def run(seed: int, out: Path) -> Record:
     order = list(POLICIES)
     random.Random(seed).shuffle(order)
     with tempfile.TemporaryDirectory(prefix="llmrouter-experiment-") as tmp:
-        results = {policy: _run_worker(policy, seed, Path(tmp) / policy) for policy in order}
+        results = {policy: _run_worker(policy, seed, Path(tmp) / policy, scenario) for policy in order}
 
+    name = f"loopback-{scenario}" if scenario else "loopback"
     # The same executed sidecar replay is paired with each native run in its
     # own experiment group. Do not pool those groups as independent trials.
     observations = []
@@ -402,14 +444,14 @@ def run(seed: int, out: Path) -> Record:
             for row in results[policy]["observations"]:
                 observations.append({
                     "schema": SCHEMA,
-                    "experiment_id": f"loopback-{baseline}-v1-seed-{seed}",
+                    "experiment_id": f"{name}-{baseline}-v1-seed-{seed}",
                     "gateway": f"litellm-sdk-{PIN}", "evidence": "synthetic",
                     "arm": "sidecar" if policy == "sidecar" else "native_baseline",
                     **row,
                 })
     encoded = [json.dumps(row, sort_keys=True, allow_nan=False) for row in observations]
     scorecard = report(read_jsonl(encoded))
-    fleet = json.loads(FLEET_PATH.read_text(encoding="utf-8"))
+    fleet = _fleet(scenario)
     manifest = {
         "schema": "llmrouter-loopback-experiment-v1",
         "evidence": "synthetic",
@@ -439,18 +481,61 @@ def run(seed: int, out: Path) -> Record:
         "failure_case": "final request queues 503 on both eligible endpoints; no implicit retry/fallback",
         "timing_boundary": "local SDK logical async request wall time, includes sidecar RPC when enabled, excludes startup; not provider latency/SLA/throughput",
         "missing_evidence": [
-            "per-request cost and paid billing (all rows)", "quality judgments (all rows)",
+            "paid billing (all rows)" if scenario else "per-request cost and paid billing (all rows)",
+            "quality judgments (all rows)",
             "TTFT and separately timed sidecar RPC (all rows)",
             "native pre-dispatch prediction (all native rows)",
-            "served inference/usage for expected 503 failures", "cache expiry, load, real provider behavior",
+            "served inference/usage for expected 503 failures",
+            "load, real provider behavior" if scenario else "cache expiry, load, real provider behavior",
         ],
         "policy_audit": {p: results[p]["audit"] for p in POLICIES},
     }
+    if scenario:
+        plan = SCENARIOS[scenario]
+        manifest.update({
+            "scenario": scenario, "scenario_card": plan.card(),
+            "case_at_virtual_s": {c["case_id"]: plan.at_s(c) for c in cases},
+            "pair_tariffs": fleet["pair_tariffs"],
+            "cache_assumptions": (
+                f"backend-local toy exact-system-prefix caches, min {plan.min_cacheable_tokens} whitespace words, one "
+                "fixed TTL per backend, renewed by each read, on a virtual clock; prewarmed entries are set before "
+                "the first request, the same for each policy, and are neither charged nor counted"),
+            "cost": (
+                "synthetic charge of the counters logged by the backend that served, at the rates of the scenario; "
+                "a terminal 503 is a known zero, since the fixture answers it before any inference"),
+            "not_observable_by_any_policy": "the virtual clock, expiry and prewarmed entries",
+        })
     (out / "observations.jsonl").write_text("\n".join(encoded) + "\n", encoding="utf-8")
-    (out / "report.json").write_text(json.dumps(scorecard, indent=2, sort_keys=True, allow_nan=False) + "\n",
-                                      encoding="utf-8")
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
-                                        encoding="utf-8")
+    _write_json(out / "report.json", scorecard)
+    _write_json(out / "manifest.json", manifest)
+    return manifest
+
+
+def run_suite(seed: int, out: Path) -> Record:
+    """Every declared scenario, one after another. The aggregate files are written only when all are complete."""
+    out.mkdir(parents=True, exist_ok=False)
+    manifests = {name: run(seed, out / name, name) for name in SCENARIOS}
+    lines = [line for name in SCENARIOS
+             for line in (out / name / "observations.jsonl").read_text(encoding="utf-8").splitlines()]
+    scorecard = report(read_jsonl(lines))
+    for group in scorecard["groups"]:
+        if (not group["paired_comparison"]["complete_pair_coverage"]
+                or any(arm["cost"]["rows_without_cost"] for arm in group["arms"].values())):
+            raise HarnessError(f"{group['experiment_id']}: incomplete pairs or fixture charges")
+    if len(scorecard["groups"]) != 2 * len(SCENARIOS):
+        raise HarnessError("expected two separate groups per scenario")
+    manifest = {
+        "schema": "llmrouter-loopback-tariff-suite-v1", "evidence": "synthetic", "seed": seed,
+        "scenarios": list(manifests),
+        "physical_policy_runs": sum(m["physical_policy_runs"] for m in manifests.values()),
+        "logical_requests": sum(m["physical_policy_runs"] * m["cases_per_policy"] for m in manifests.values()),
+        "logical_rows": len(lines), "matched_groups": len(scorecard["groups"]),
+        "sidecar_replay_reused_across_pairwise_groups": True,
+        "reading": "one synthetic run per scenario; compare within a group, never pool groups or scenarios",
+    }
+    (out / "observations.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _write_json(out / "report.json", scorecard)
+    _write_json(out / "manifest.json", manifest)
     return manifest
 
 
@@ -458,6 +543,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for normalized outputs")
     parser.add_argument("--seed", type=int, default=11, help="workload/arm-order seed")
+    which = parser.add_mutually_exclusive_group()
+    which.add_argument("--scenario", choices=tuple(SCENARIOS), help="replay one declared tariff scenario")
+    which.add_argument("--tariff-suite", action="store_true", help="replay every declared tariff scenario")
     parser.add_argument("--worker", choices=POLICIES, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not 0 <= args.seed <= 2**32 - 1:
@@ -467,7 +555,8 @@ def main(argv: list[str] | None = None) -> int:
             if os.environ.get("LITELLM_OFFLINE_MODE") != "True" or os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") != "True":
                 raise HarnessError("use the parent command; workers require offline fixture mode")
             try:
-                result = asyncio.run(_worker(args.worker, workload(args.seed), args.out.parent))
+                result = asyncio.run(_worker(args.worker, workload(args.seed), args.out.parent,
+                                             args.scenario))
             except Exception as exc:
                 # Only messages composed by this harness are safe to publish.
                 # Some SDK exceptions include headers, credentials or payloads.
@@ -476,7 +565,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             args.out.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
             return 0
-        manifest = run(args.seed, args.out)
+        if args.tariff_suite:
+            manifest = run_suite(args.seed, args.out)
+            print(f"Synthetic tariff suite: {len(manifest['scenarios'])} scenarios, "
+                  f"{manifest['physical_policy_runs']} isolated policy runs, {manifest['logical_rows']} rows in "
+                  f"{manifest['matched_groups']} separate groups; wrote one folder per scenario and the aggregate files.")
+            return 0
+        manifest = run(args.seed, args.out, args.scenario)
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"experiment failed: {exc}", file=sys.stderr)
         return 2
