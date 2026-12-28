@@ -1,0 +1,16 @@
+{
+  "schema": "llmrouter-v2-host-manifest-v1",
+  "experiment_id": "tier-fixture-only",
+  "gateway": "example-gateway-v2",
+  "evidence": "synthetic",
+  "routes": [
+    {"model_id": "primary", "backend_id": "node-a", "provider": "example"},
+    {"model_id": "alternate", "backend_id": "node-b", "provider": "example"}
+  ],
+  "requests": [
+    {"request_id": "t1", "case_id": "tier-01", "arm": "sidecar", "usage_source": "fixture"},
+    {"request_id": "t2", "case_id": "tier-02", "arm": "sidecar", "usage_source": "fixture"},
+    {"request_id": "t3", "case_id": "tier-03", "arm": "sidecar", "usage_source": "fixture"},
+    {"request_id": "t4", "case_id": "tier-04", "arm": "sidecar", "usage_source": "fixture"}
+  ]
+}
