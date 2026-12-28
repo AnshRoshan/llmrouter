@@ -1,0 +1,11 @@
+{
+  "schema": "llmrouter-gateway-task-manifest-v1",
+  "experiment_id": "whole-task-fixture",
+  "gateway": "example-gateway",
+  "evidence": "synthetic",
+  "tasks": [
+    {"task_id": "recovery", "case_ids": ["turn-01", "turn-02"]},
+    {"task_id": "correctness", "case_ids": ["turn-03", "turn-04"]},
+    {"task_id": "cancelled", "case_ids": ["turn-05"]}
+  ]
+}

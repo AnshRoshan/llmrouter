@@ -141,6 +141,88 @@ class LoopbackGateway(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("tenant-test-a", str(rows))
             self.assertNotIn("synthetic turn one", str(rows))
 
+    async def test_quota_rejection_and_host_restored_eligibility(self):
+        await self.check_quota_episode(restore_on=5)
+
+    async def test_retry_hint_does_not_restore_host_eligibility(self):
+        # Negative control: the Retry-After: 0 wait has already elapsed, yet A
+        # remains excluded for another turn. No sleeps or SDK cooldown edits.
+        await self.check_quota_episode(restore_on=6)
+
+    async def check_quota_episode(self, *, restore_on):
+        from litellm import RateLimitError
+
+        async with self.gateway() as (call, scope, primary, alternate, denied, sidecar):
+            endpoints = {PRIMARY: primary, ALT: alternate, DENIED: denied}
+            history = [{"role": "system", "content": SYSTEM}]
+            request_ids = set()
+            attempts = []
+
+            async def attempt(turn, allowed, expected_status=200):
+                before = {r: (ep.arrivals, len(ep.calls)) for r, ep in endpoints.items()}
+                row_count = len(sidecar.decision_rows())
+                reply = None
+                if expected_status == 429:
+                    with self.assertRaises(RateLimitError) as caught:
+                        await call(messages=history, scope=scope(allowed))
+                    self.assertEqual(caught.exception.status_code, 429)
+                    self.assertEqual(caught.exception.response.headers.get("Retry-After"), "0")
+                else:
+                    reply = await call(messages=history, scope=scope(allowed))
+
+                # Independent observations: CLI recommendation vs each endpoint's
+                # actual HTTP traffic, including arrivals rejected before logging.
+                rows = sidecar.decision_rows()[row_count:]
+                self.assertEqual(len(rows), 1)
+                selected = (rows[0]["model_id"], rows[0]["backend_id"])
+                self.assertNotIn(rows[0]["request_id"], request_ids)
+                request_ids.add(rows[0]["request_id"])
+                received = []
+                for route, ep in endpoints.items():
+                    arrivals, start = before[route]
+                    new = ep.calls[start:]
+                    self.assertEqual(ep.arrivals - arrivals, len(new))
+                    received.extend((route, record) for record in new)
+                self.assertEqual(len(received), 1)
+                actual, record = received[0]
+                self.assertIn(actual, allowed)
+                self.assertEqual(actual.pair, selected)
+                self.assertEqual(record["status"], expected_status)
+                self.assertEqual(record["model"], actual.deployment_model.split("/", 1)[1])
+                if reply is not None:
+                    self.assertEqual(reply._hidden_params.get("model_id"), "fixture-" + actual.backend_id)
+                    self.assertEqual(reply.choices[0].message.content, "fixture response from " + actual.backend_id)
+                    history.append({"role": "assistant", "content": reply.choices[0].message.content})
+                attempts.append((turn, actual, record["status"]))
+                return actual
+
+            for turn in range(1, restore_on + 1):
+                history.append({"role": "user", "content": f"synthetic quota turn {turn}"})
+                if turn == 3:
+                    primary.fail_next(429)
+                    self.assertEqual(await attempt(turn, (PRIMARY, ALT), 429), PRIMARY)
+                    # A new authorized host call for the same logical turn, not
+                    # implicit SDK or sidecar failover; only B may be dispatched.
+                    await attempt(turn, (ALT,))
+                else:
+                    await attempt(turn, (ALT,) if 4 <= turn < restore_on else (PRIMARY, ALT))
+
+            self.assertEqual(attempts[:5], [
+                (1, PRIMARY, 200), (2, PRIMARY, 200), (3, PRIMARY, 429),
+                (3, ALT, 200), (4, ALT, 200),
+            ])
+            # Do not prescribe A or B after eligibility is restored. Observe the
+            # actual pick and demand independently corroborated dispatch instead.
+            self.assertEqual(attempts[5:-1], [(t, ALT, 200) for t in range(5, restore_on)])
+            self.assertEqual(len(attempts), restore_on + 1)
+            self.assertEqual([t for t, _, status in attempts if status == 200],
+                             list(range(1, restore_on + 1)))
+            self.assertEqual(denied.arrivals, 0)
+            if os.environ.get("LLMROUTER_PRINT_QUOTA_TRACE") == "1":
+                # Only fixture labels and independently matched HTTP statuses.
+                ledger = ", ".join(f"t{n} {r.backend_id}:{s}" for n, r, s in attempts)
+                print(f"quota loopback (host restores A+B on turn {restore_on}): {ledger}")
+
     async def test_close_stream_after_first_text_then_send_normal_request(self):
         async with self.gateway() as (call, scope, primary, alternate, denied, _):
             messages = [{"role": "user", "content": "synthetic early close"}]

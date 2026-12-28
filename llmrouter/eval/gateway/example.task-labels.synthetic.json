@@ -1,0 +1,17 @@
+{
+  "schema": "llmrouter-gateway-task-labels-v1",
+  "experiment_id": "whole-task-fixture",
+  "gateway": "example-gateway",
+  "evidence": "synthetic",
+  "source": "fixture",
+  "evaluator": "invented-adjudicator-v1",
+  "rubric": "invented-task-correctness-v1",
+  "labels": [
+    {"arm": "native_baseline", "task_id": "recovery", "request_ids": ["n-01", "n-02"], "verdict": "success", "score": 1},
+    {"arm": "sidecar", "task_id": "recovery", "request_ids": ["s-01", "s-02"], "verdict": "failure", "score": 0.1},
+    {"arm": "native_baseline", "task_id": "correctness", "request_ids": ["n-03", "n-04"], "verdict": "failure", "score": 0.2},
+    {"arm": "sidecar", "task_id": "correctness", "request_ids": ["s-03", "s-04"], "verdict": "success", "score": 0.8},
+    {"arm": "native_baseline", "task_id": "cancelled", "request_ids": ["n-05"], "verdict": "cancelled", "score": 0},
+    {"arm": "sidecar", "task_id": "cancelled", "request_ids": ["s-05"], "verdict": "cancelled", "score": 0}
+  ]
+}

@@ -110,7 +110,7 @@ These adapters have deliberately different scopes. A pinned host and loopback pr
 
 A recommendation, an HTTP 200 and a successfully served response are three different things. For an evaluation, join actual gateway attempts and final delivery with observed usage, latency and independent task-quality labels. Use the [offline scorecard](llmrouter/eval/gateway/) to compare matched workloads against native defaults **and** tuned native routing at a comparable quality floor. Keep the fleet, eligibility and retry policy fixed.
 
-For a keyless first trial, [replay a five-turn quota reset](llmrouter/eval/trials/). Compare returning to the preferred route with staying on the fallback under three declared tariffs. Results are simulated fixture units, not provider bills.
+For a keyless first trial, [replay a five-turn quota reset](llmrouter/eval/trials/). Compare returning to the preferred route with staying on the fallback under three declared tariffs. Results are simulated fixture units, not provider bills. For multi-turn observations, [audit whole-task evidence](llmrouter/eval/gateway/task-evidence.md) using independently labeled outcomes. The [synthetic cache-evidence diagnostic](llmrouter/eval/trials/cache-evidence.md) distinguishes fresh declarations, estimates, and missing or expired evidence; it does not change routing.
 
 Local `eval --ci` checks routing regressions; synthetic fixtures do not demonstrate production savings or answer quality. Price cards and migration payback estimates are not provider bills, and the cache-prefix model does not predict a complete task's realized cost.
 

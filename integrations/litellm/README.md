@@ -53,6 +53,22 @@ alternate-authorized host call. The sidecar trace records the recommendation,
 not proof of actual upstream execution: the separate HTTP call records prove
 which fixture endpoint received it.
 
+The same suite includes `test_quota_rejection_and_host_restored_eligibility`:
+A serves turns 1–2; on turn 3 its **actual loopback HTTP 429** ends that SDK
+call. The host starts a fresh B-only call for the same logical turn, keeps B
+as the sole eligible pair on turn 4, then restores eligibility to A and B
+on turn 5. Each of the six calls has its own redacted CLI decision and exactly
+one endpoint arrival. A successful SDK deployment ID must match that endpoint;
+the cheaper unauthorized C must see zero traffic. Restoring A does **not**
+require selecting A. This tests host-declared eligibility, not autonomous
+SDK cooldown expiry, native-policy parity, provider billing, or client delivery.
+A separate negative control keeps turn 5 B-only even after an actual
+`Retry-After: 0` response; only on turn 6 does the host restore A. A retry
+delay is not a grant of eligibility ([RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3)).
+Native retries and fallbacks remain disabled; there is no outcome feedback.
+Set `LLMROUTER_PRINT_QUOTA_TRACE=1` when running the loopback suite above to
+print the observed per-turn backend/status ledger for both episodes.
+
 The early-close test pauses the synthetic provider after its first non-empty
 text delta. It closes the pinned SDK stream with `await stream.aclose()` while
 the provider is still paused, then checks that a normal request succeeds.
