@@ -114,6 +114,8 @@ For a keyless first trial, [replay a five-turn quota reset](llmrouter/eval/trial
 
 The [offline quality-score diagnostic](llmrouter/eval/quality/) compares the existing portable-v2 deployed score against explicit priors and independently adjudicated held-out binary outcomes. It reports reliability and group coverage without changing selection or claiming calibrated probabilities.
 
+The [routing microbenchmark](llmrouter/eval/routing/) times the decision itself on synthetic fleets of 2 to 100 pairs, in Python and in Node. It calls no provider and says nothing about provider speed.
+
 Local `eval --ci` checks routing regressions; synthetic fixtures do not demonstrate production savings or answer quality. Price cards and migration payback estimates are not provider bills, and the cache-prefix model does not predict a complete task's realized cost.
 
 <details>

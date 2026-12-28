@@ -1,0 +1,18 @@
+[
+  {"case": "short", "eligible_pairs": 2, "mode": "cold", "chosen_pair": ["synthetic/model-000", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 2, "mode": "warm", "chosen_pair": ["synthetic/model-000", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 10, "mode": "cold", "chosen_pair": ["synthetic/model-004", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 10, "mode": "warm", "chosen_pair": ["synthetic/model-004", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 50, "mode": "cold", "chosen_pair": ["synthetic/model-008", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 50, "mode": "warm", "chosen_pair": ["synthetic/model-008", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 100, "mode": "cold", "chosen_pair": ["synthetic/model-035", "synthetic-a"]},
+  {"case": "short", "eligible_pairs": 100, "mode": "warm", "chosen_pair": ["synthetic/model-035", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 2, "mode": "cold", "chosen_pair": ["synthetic/model-000", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 2, "mode": "warm", "chosen_pair": ["synthetic/model-000", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 10, "mode": "cold", "chosen_pair": ["synthetic/model-004", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 10, "mode": "warm", "chosen_pair": ["synthetic/model-004", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 50, "mode": "cold", "chosen_pair": ["synthetic/model-008", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 50, "mode": "warm", "chosen_pair": ["synthetic/model-008", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 100, "mode": "cold", "chosen_pair": ["synthetic/model-035", "synthetic-a"]},
+  {"case": "long", "eligible_pairs": 100, "mode": "warm", "chosen_pair": ["synthetic/model-035", "synthetic-a"]}
+]
