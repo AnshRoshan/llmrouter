@@ -99,13 +99,13 @@ npx llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5
 
 `eval --ci` exits non-zero when estimated quality drops below the floor, cases become
 unroutable, any case assertion fails (`expected_model`, `expected_workload`,
-`expected_tier`, session stickiness, perturbation pairs), or decision p50
-exceeds 10 ms — the CI fixture gate for routing changes. `--baseline
-report.json` adds the drift gate: the metrics may not regress against a
-committed report (`--write-baseline` accepts an intentional change). The TS
-harness is the numeric mirror of Python's `evaluate_cases` — the committed
-suite in [`../../llmrouter/eval/v0/`](../../llmrouter/eval/v0/README.md) is
-parity-checked across both runtimes, metric report included.
+`expected_tier`, `expected_backend`, `expected_candidate_pairs`, session stickiness,
+perturbation pairs), or decision p50 exceeds 10 ms — the CI fixture gate for routing
+changes. `--baseline report.json` adds the drift gate: the metrics may not regress
+against a committed report (`--write-baseline` accepts an intentional change). The TS
+harness is the numeric mirror of Python's `evaluate_cases` — the committed suite in
+[`../../llmrouter/eval/v0/`](../../llmrouter/eval/v0/README.md) is parity-checked across
+both runtimes, metric report included.
 
 `npx llmrouter serve --trace trace.jsonl` appends recorded decision/usage events
 to the same JSONL flight-recorder format the Python sidecar writes

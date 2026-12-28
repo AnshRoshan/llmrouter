@@ -335,6 +335,7 @@ python -m llmrouter serve --port 8787   # HTTP decide-sidecar for your gateway
   per-workload quality, robustness on perturbation pairs, and decision
   latency. Cases can assert `expected_tier` (`strong`/`mid`/`weak` — the
   quality-prior rank), `expected_workload` (tests the classifier ladder),
+  `expected_backend` / `expected_candidate_pairs` (exact model/backend pairs),
   `expect_reused_session` / `expect_switch` (affinity on session sequences),
   and `pair_id`+`perturbed` (surface perturbations must not flip the pick).
   With `--ci` it **exits non-zero** when estimated quality drops below the floor, cases
