@@ -144,8 +144,11 @@ def _calibrate(decision: Record, final: Record, usage: Record | None,
     # Both derived figures need the split that the provider reported (or a synthetic fixture).
     usage = usage or {}
     writes, writes_1h = usage.get("cache_write_tokens"), usage.get("cache_write_1h_tokens")
-    if writes_1h and "1h" not in decision["capabilities"].get("ttl_options", TTLS):
-        raise ValueError("accepted 1h writes contradict the stated ttl_options")
+    if writes_1h is not None:  # an unknown split contradicts nothing
+        options = decision["capabilities"].get("ttl_options", TTLS)
+        for ttl, tokens in (("5m", writes - writes_1h), ("1h", writes_1h)):
+            if tokens and ttl not in options:
+                raise ValueError(f"accepted {ttl} writes contradict the stated ttl_options")
     split_unknown = []
     if not usage:
         split_unknown.append("usage_unknown")

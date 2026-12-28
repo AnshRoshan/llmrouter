@@ -218,8 +218,9 @@ and `evidence`, and a `decisions` array:
 An optional top-level `write_tariffs` array gives known effective rates of a
 pair: `model_id`, `backend_id`, `usd_per_mtok_5m`, `usd_per_mtok_1h`. Leave out a
 pair when either rate is unknown. Unknown fields, a layout beyond the stated
-capabilities or with a 1h breakpoint after a 5m one, and records that
-contradict each other are errors.
+capabilities or with a 1h breakpoint after a 5m one, accepted writes in a tier
+outside `ttl_options` when their 1h subset is known, and records that contradict
+each other are errors.
 
 A request matches only when its accepted successful final names this decision
 and its recommended pair is both the planned and the served one. Every other

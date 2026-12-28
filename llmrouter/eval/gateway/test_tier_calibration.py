@@ -195,12 +195,39 @@ class TierCalibrationTest(unittest.TestCase):
         self.decision("t2")["request_id"] = "t1"
         with self.assertRaises(ValueError):
             self.run_report()
-        # Accepted 1h writes contradict a pair that is said to have no 1h tier.
-        self.setUp()
-        del self.decision("t2")["layout"]
-        self.decision("t2")["capabilities"]["ttl_options"] = ["5m"]
-        with self.assertRaises(ValueError):
-            self.run_report()
+
+    def test_accepted_writes_contradict_an_unavailable_tier(self):
+        # 8,000 accepted write tokens: `long` at 1h, so the rest at 5m; None is an unknown split.
+        for options, long, refused in (
+            (["1h"], 4000, True), (["1h"], 0, True), (["1h"], 8000, False), (["1h"], None, False),
+            (["5m"], 4000, True), (["5m"], 8000, True), (["5m"], 0, False), (["5m"], None, False),
+        ):
+            for price in (1.25, 0):  # a free tier is still a tier that the pair lacks
+                self.setUp()
+                self.decisions["write_tariffs"][0].update(usd_per_mtok_5m=price, usd_per_mtok_1h=price)
+                decision, usage = self.decision("t2"), self.event(event_id="e2")["usage"]
+                del decision["layout"]
+                decision["capabilities"]["ttl_options"] = options
+                usage["cache_write_1h_tokens"] = long
+                if long is None:
+                    del usage["cache_write_1h_tokens"]
+                with self.subTest(options=options, long=long, price=price):
+                    if refused:
+                        with self.assertRaises(ValueError):
+                            self.run_report()
+                    elif long is None:
+                        self.assertEqual(self.withheld(), (["write_1h_unknown"],) * 2)
+                    else:
+                        self.assertEqual(self.request("t2")["modeled_write_only_charge"],
+                                         {"usd": 8000 * price / 1_000_000, "withheld": []})
+        for options in (["5m"], ["1h"]):
+            self.setUp()
+            decision, usage = self.decision("t2"), self.event(event_id="e2")["usage"]
+            del decision["layout"]
+            decision["capabilities"]["ttl_options"] = options
+            usage.update(cache_write_tokens=0, cache_write_1h_tokens=0)
+            with self.subTest(options=options, writes=0):
+                self.assertEqual(self.withheld(), (["no_cache_writes"], []))
 
     def test_exporter_rows_have_no_calibration_fields(self):
         rows, _ = export_v2.export(self.host, map(json.dumps, self.trace))
