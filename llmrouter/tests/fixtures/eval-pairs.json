@@ -1,0 +1,43 @@
+{
+  "description": "Pair assertions of the offline eval: one model on two synthetic backends. Python and Node read this file.",
+  "backends": [
+    {"id": "a", "models": ["gpt-mini-class"], "cost_factor": 0.1},
+    {"id": "b", "models": ["gpt-mini-class"], "cost_factor": 1.0}
+  ],
+  "cases": [
+    {"text": "both backends", "system": "p1", "workload": "chat", "expected_backend": "a",
+     "expected_candidate_pairs": [{"model_id": "gpt-mini-class", "backend_id": "b"}, {"model_id": "gpt-mini-class", "backend_id": "a"}]},
+    {"text": "one allowed pair", "system": "p2", "workload": "chat", "expected_model": "gpt-mini-class", "expected_backend": "b",
+     "constraints": {"allowed_pairs": [{"model_id": "gpt-mini-class", "backend_id": "b"}]},
+     "expected_candidate_pairs": [{"model_id": "gpt-mini-class", "backend_id": "b"}]},
+    {"text": "no allowed pair", "system": "p3", "workload": "chat", "expected_backend": "a",
+     "constraints": {"allowed_pairs": []}},
+    {"text": "wrong expectations", "system": "p4", "workload": "chat", "expected_backend": "a",
+     "constraints": {"allowed_pairs": [{"model_id": "gpt-mini-class", "backend_id": "b"}]},
+     "expected_candidate_pairs": [{"model_id": "gpt-mini-class", "backend_id": "b"}, {"model_id": "gpt-mini-class", "backend_id": "a"}]},
+    {"text": "one pair whose backend reads like two pairs", "system": "p5", "workload": "chat",
+     "expected_candidate_pairs": [{"model_id": "gpt-mini-class", "backend_id": "a, gpt-mini-class@b"}]},
+    {"text": "quotes, brackets and other scripts in an ID", "system": "p6", "workload": "chat", "expected_backend": "a\", got \"b",
+     "expected_candidate_pairs": [{"model_id": "gpt-mini-class", "backend_id": "\ud83d\ude00"}, {"model_id": "gpt-mini-class", "backend_id": "\uff5e"}, {"model_id": "gpt-mini-class", "backend_id": "a\"],[\"b"}]}
+  ],
+  "report": {
+    "cases": 6,
+    "routed": 5,
+    "unroutable": [3],
+    "misroutes": [],
+    "pair_violations": [
+      "line 4: expected backend \"a\", got \"b\"",
+      "line 4: expected candidate pairs [[\"gpt-mini-class\",\"a\"],[\"gpt-mini-class\",\"b\"]], got [[\"gpt-mini-class\",\"b\"]]",
+      "line 5: expected candidate pairs [[\"gpt-mini-class\",\"a, gpt-mini-class@b\"]], got [[\"gpt-mini-class\",\"a\"],[\"gpt-mini-class\",\"b\"]]",
+      "line 6: expected backend \"a\\\", got \\\"b\", got \"a\"",
+      "line 6: expected candidate pairs [[\"gpt-mini-class\",\"a\\\"],[\\\"b\"],[\"gpt-mini-class\",\"\ud83d\ude00\"],[\"gpt-mini-class\",\"\uff5e\"]], got [[\"gpt-mini-class\",\"a\"],[\"gpt-mini-class\",\"b\"]]"
+    ]
+  },
+  "invalid": [
+    [{"constraints": {"allowed_pairs": null}}, "line 2: constraints.allowed_pairs must be an array"],
+    [{"constraints": {"allowed_pairs": [{"model_id": "gpt-mini-class"}]}}, "line 2: allowed_pairs items must contain model_id and backend_id"],
+    [{"constraints": {"allowed_pairs": [{"model_id": "gpt-mini-class", "backend_id": "c"}]}}, "line 2: allowed_pairs contains unknown model/backend pair gpt-mini-class@c"],
+    [{"expected_candidate_pairs": "a"}, "line 2: expected_candidate_pairs must be an array of model_id/backend_id pairs"],
+    [{"expected_backend": 1}, "line 2: expected_backend must be a backend ID"]
+  ]
+}

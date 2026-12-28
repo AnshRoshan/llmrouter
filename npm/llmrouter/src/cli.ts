@@ -14,6 +14,7 @@ import { PriceRegistry } from "./pricing.js";
 import { serveMain } from "./serve.js";
 import { WorkloadResolver } from "./signals.js";
 import {
+  type AllowedPair,
   type Constraints,
   DeploymentClass,
   Message,
@@ -77,9 +78,12 @@ interface CaseMeta {
     max_latency_ms?: number | null;
     require_tools?: boolean;
     allowed_models?: string[] | null;
+    allowed_pairs?: unknown;
   };
   expected_model?: string;
   expectedModel?: string;
+  expected_backend?: string;
+  expected_candidate_pairs?: unknown;
   expected_workload?: string;
   expectedWorkload?: string;
   expected_tier?: string;
@@ -126,9 +130,47 @@ export function loadCases(path: string): { lineno: number; meta: CaseMeta; messa
       }
       messages = [new Message("user", text)];
     }
+    checkPairFields(lineno, obj);
     cases.push({ lineno, meta: obj, messages });
   }
   return cases;
+}
+
+/** Read a list of pairs exactly as the wire's `constraints.allowed_pairs`. */
+function pairsFrom(raw: unknown): readonly AllowedPair[] {
+  return RoutingRequest.fromPayload({
+    messages: [{}], constraints: { allowed_pairs: raw },
+  }).constraints.allowedPairs!;
+}
+
+function checkPairFields(lineno: number, meta: CaseMeta): void {
+  const constraints = meta.constraints ?? {};
+  if ("allowed_pairs" in constraints) {
+    try {
+      pairsFrom(constraints.allowed_pairs);
+    } catch (err) {
+      throw new Error(`line ${lineno}: ${(err as Error).message}`);
+    }
+  }
+  if ("expected_candidate_pairs" in meta) {
+    try {
+      pairsFrom(meta.expected_candidate_pairs);
+    } catch {
+      throw new Error(
+        `line ${lineno}: expected_candidate_pairs must be an array of model_id/backend_id pairs`,
+      );
+    }
+  }
+  if ("expected_backend" in meta
+    && (typeof meta.expected_backend !== "string" || !meta.expected_backend)) {
+    throw new Error(`line ${lineno}: expected_backend must be a backend ID`);
+  }
+}
+
+/** The set of pairs as JSON. An ID may hold any separator, so only equal sets give equal text. */
+function pairSetJson(pairs: readonly { modelId: string; backendId: string }[]): string {
+  const keys = pairs.map((p) => JSON.stringify([p.modelId, p.backendId]));
+  return `[${[...new Set(keys)].sort().join(",")}]`;
 }
 
 function caseRequest(meta: CaseMeta, messages: Message[], defaultWorkload: string): RoutingRequest {
@@ -150,6 +192,7 @@ function caseRequest(meta: CaseMeta, messages: Message[], defaultWorkload: strin
     maxLatencyMs: c.max_latency_ms ?? null,
     requireTools: Boolean(c.require_tools),
     allowedModels: c.allowed_models ?? null,
+    ...("allowed_pairs" in c ? { allowedPairs: pairsFrom(c.allowed_pairs) } : {}),
   };
   return new RoutingRequest(
     msgs,
@@ -241,6 +284,8 @@ export interface EvalReport {
   misroutes: string[];
   workload_mismatches: string[];
   tier_violations: string[];
+  /** Only with a pair assertion, so that other reports keep their fields. */
+  pair_violations?: string[];
   stickiness: {
     asserted_turns: number; reused: number; switched: number;
     violations: string[];
@@ -269,6 +314,7 @@ export function evaluateCases(
   const misroutes: string[] = [];
   const workload_mismatches: string[] = [];
   const tier_violations: string[] = [];
+  const pair_violations: string[] = [];
   const unroutable: number[] = [];
   let reused = 0;
   let switched = 0;
@@ -285,6 +331,11 @@ export function evaluateCases(
 
   for (const { lineno, meta, messages } of cases) {
     const req = caseRequest(meta, messages, defaultWorkload);
+    try {
+      engine.validateAllowedPairs(req);
+    } catch (err) {
+      throw new Error(`line ${lineno}: ${(err as Error).message}`);
+    }
     let decision;
     try {
       decision = engine.decide(req);
@@ -336,6 +387,19 @@ export function evaluateCases(
     if (expected && decision.modelId !== expected) {
       misroutes.push(`line ${lineno}: expected ${expected}, got ${decision.modelId}`);
       b.misroutes += 1;
+    }
+    if (meta.expected_backend && decision.backendId !== meta.expected_backend) {
+      pair_violations.push(
+        `line ${lineno}: expected backend ${JSON.stringify(meta.expected_backend)}, `
+          + `got ${JSON.stringify(decision.backendId)}`,
+      );
+    }
+    if ("expected_candidate_pairs" in meta) {
+      const want = pairSetJson(pairsFrom(meta.expected_candidate_pairs));
+      const got = pairSetJson(decision.candidates);
+      if (got !== want) {
+        pair_violations.push(`line ${lineno}: expected candidate pairs ${want}, got ${got}`);
+      }
     }
     const expectedWl = meta.expected_workload ?? meta.expectedWorkload;
     if (expectedWl && String(decision.workload) !== expectedWl) {
@@ -433,6 +497,8 @@ export function evaluateCases(
       agreed: pairAgreed,
       agreement_rate: pairPicks.size > 0 ? round(pairAgreed / pairPicks.size, 4) : null,
     },
+    ...(cases.some(({ meta }) => "expected_backend" in meta || "expected_candidate_pairs" in meta)
+      ? { pair_violations } : {}),
   };
 }
 
@@ -470,7 +536,8 @@ export function baselineFailures(
       `robustness agreement regressed: ${report.robustness.agreement_rate} < baseline ${ra}`,
     );
   }
-  for (const key of ["misroutes", "tier_violations", "workload_mismatches", "unroutable"]) {
+  for (const key of ["misroutes", "tier_violations", "workload_mismatches", "pair_violations",
+    "unroutable"]) {
     const b = baseline[key] ?? [];
     // Report keys are snake_case on the wire (same convention as the
     // baseline), so baseline keys are report keys directly.
@@ -527,6 +594,7 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
       tier_violations: report.tier_violations,
       stickiness: report.stickiness,
       robustness: report.robustness,
+      ...(report.pair_violations ? { pair_violations: report.pair_violations } : {}),
     };
     writeFileSync(writeBaseline, sortedJson(baselineObj) + "\n", "utf8");
     console.log(`baseline written -> ${writeBaseline}`);
@@ -559,6 +627,7 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
       [report.misroutes, "misroutes"],
       [report.workload_mismatches, "workload mismatches"],
       [report.tier_violations, "tier violations"],
+      [report.pair_violations ?? [], "pair violations"],
     ] as [string[], string][]) {
       if (items.length > 0) {
         console.log(`${label} (${items.length}):`);
@@ -591,6 +660,9 @@ function cmdEval(args: Map<string, string>, flags: Set<string>): number {
     }
     if (report.workload_mismatches.length > 0) {
       failures.push(`${report.workload_mismatches.length} workload mismatch(es)`);
+    }
+    if (report.pair_violations?.length) {
+      failures.push(`${report.pair_violations.length} pair violation(s)`);
     }
     if (report.stickiness.violations.length > 0) {
       failures.push(`${report.stickiness.violations.length} stickiness violation(s)`);

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import io
 import json
+from pathlib import Path
 
 import pytest
 
-from llmrouter.cli import main
+from llmrouter import BackendRegistry, BackendSpec, PriceRegistry, Router
+from llmrouter.cli import evaluate_cases, load_cases, main
 
 
 CASES = (
@@ -275,3 +277,50 @@ def test_eval_missing_baseline_file_errors(tmp_path, capsys):
                "--baseline", str(tmp_path / "nope.json")])
     assert rc == 2
     assert "cannot read baseline" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
+# model/backend pair assertions
+# --------------------------------------------------------------------------- #
+PAIRS = json.loads((Path(__file__).parent / "fixtures" / "eval-pairs.json").read_text(encoding="utf-8"))
+
+
+def _evaluate_pairs(tmp_path, cases):
+    path = tmp_path / "cases.jsonl"
+    path.write_text("".join(json.dumps(case) + "\n" for case in cases), encoding="utf-8")
+    router = Router(PriceRegistry(), BackendRegistry([
+        BackendSpec(b["id"], models=tuple(b["models"]), cost_factor=b["cost_factor"])
+        for b in PAIRS["backends"]]))
+    return evaluate_cases(router, load_cases(str(path)), measure_latency=False)
+
+
+def test_eval_pair_assertions_match_the_shared_fixture(tmp_path):
+    report = _evaluate_pairs(tmp_path, PAIRS["cases"])
+    assert {key: report.get(key) for key in PAIRS["report"]} == PAIRS["report"]
+
+
+@pytest.mark.parametrize("fields, error", PAIRS["invalid"])
+def test_eval_names_the_line_of_an_invalid_pair_field(tmp_path, fields, error):
+    with pytest.raises(ValueError) as caught:
+        _evaluate_pairs(tmp_path, [{"text": "valid"}, {"text": "invalid", **fields}])
+    assert str(caught.value) == error
+
+
+def test_eval_pair_violation_fails_gate_and_drift(tmp_path, capsys):
+    path, baseline = tmp_path / "cases.jsonl", tmp_path / "baseline.json"
+    case = {"text": "hi", "workload": "chat", "constraints": {"allowed_models": ["gpt-mini-class"]}}
+
+    def run(expected, *flags):
+        path.write_text(json.dumps({**case, **expected}) + "\n", encoding="utf-8")
+        rc = main(["eval", "--data", str(path), "--quality-floor", "0", *flags])
+        return rc, capsys.readouterr().out
+
+    rc, out = run({}, "--json", "--write-baseline", str(baseline))
+    assert rc == 0 and "pair_violations" not in out
+    rc, out = run({"expected_backend": "openai"}, "--ci", "--baseline", str(baseline))
+    assert rc == 0 and "pair violations" not in out
+    rc, out = run({"expected_backend": "anthropic"}, "--ci", "--baseline", str(baseline))
+    assert rc == 1
+    assert 'line 1: expected backend "anthropic", got "openai"' in out
+    assert "1 pair violation(s)" in out
+    assert "pair_violations grew: 1 vs baseline 0" in out

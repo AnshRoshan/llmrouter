@@ -73,11 +73,20 @@ Per line (all optional, one JSON object; `#` lines are comments):
 | `session_id` | joins a multi-line session sequence |
 | `expected_workload` | resolved workload class (tests the classifier ladder) |
 | `expected_model` | exact pick |
+| `expected_backend` | the backend of the pick |
+| `expected_candidate_pairs` | the exact set of eligible pairs, `[{"model_id": ..., "backend_id": ...}]`, in any order |
 | `expected_tier` | `strong` / `mid` / `weak` — the quality-PRIOR rank (stable against price-card edits; tiers group cards sharing the top prior for the workload) |
 | `expect_reused_session` | session was already pinned (turn 2+) |
 | `expect_switch` | the decision did (or did not, with `false`) switch models |
 | `pair_id` + `perturbed` | a robustness pair: both members must pick identically |
-| `constraints` | `allowed_models`, `require_tools` — hard constraints under test |
+| `constraints` | `allowed_models`, `allowed_pairs`, `require_tools` — hard constraints under test |
+
+`allowed_pairs` has the shape of `expected_candidate_pairs`. An empty list allows
+no route, so the case is `unroutable`; a pair that the fleet does not have is an
+error. Wrong backends and candidate sets are listed in `pair_violations`, which is
+in the report only when a case makes such an assertion. The `eval` command has one
+backend for each model; to assert on more, pass your own fleet to
+`evaluate_cases` (Python) or `evaluateCases` (Node).
 
 ## Metrics in the report
 

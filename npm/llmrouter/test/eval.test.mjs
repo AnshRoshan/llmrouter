@@ -123,6 +123,56 @@ test("eval full suite: stickiness, robustness and tier assertions hold", () => {
   assert.equal(report.robustness.agreement_rate, 1.0);
 });
 
+const PAIRS = JSON.parse(readFileSync(new URL(
+  "../../../llmrouter/tests/fixtures/eval-pairs.json", import.meta.url), "utf8"));
+
+function evaluatePairs(t, cases) {
+  const dir = mkdtempSync(join(tmpdir(), "llmrouter-pairs-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "cases.jsonl");
+  writeFileSync(path, cases.map((c) => JSON.stringify(c) + "\n").join(""));
+  const engine = new PolicyEngine(new PriceRegistry(), new BackendRegistry(
+    PAIRS.backends.map((b) => new BackendSpec(b.id, { models: b.models, costFactor: b.cost_factor })),
+  ), new WorkloadResolver());
+  return evaluateCases(engine, loadCases(path), "auto", false);
+}
+
+test("eval pair assertions match the fixture shared with Python", (t) => {
+  const report = evaluatePairs(t, PAIRS.cases);
+  assert.deepEqual(Object.fromEntries(
+    Object.keys(PAIRS.report).map((key) => [key, report[key]])), PAIRS.report);
+  assert.equal("pair_violations" in evaluatePairs(t, [{ text: "no pair assertion" }]), false);
+});
+
+test("eval names the line of an invalid pair field", (t) => {
+  for (const [fields, message] of PAIRS.invalid) {
+    assert.throws(() => evaluatePairs(t, [{ text: "valid" }, { text: "invalid", ...fields }]),
+      { message });
+  }
+});
+
+test("eval pair violation fails the gate and the drift gate", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "llmrouter-pair-gate-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cli = join(import.meta.dirname, "..", "dist", "cli.js");
+  const [path, baseline] = [join(dir, "cases.jsonl"), join(dir, "baseline.json")];
+  const run = (expected, ...flags) => {
+    writeFileSync(path, JSON.stringify({
+      text: "hi", workload: "chat", constraints: { allowed_models: ["gpt-mini-class"] }, ...expected,
+    }));
+    return spawnSync(process.execPath,
+      [cli, "eval", "--data", path, "--quality-floor", "0", ...flags], { encoding: "utf8" });
+  };
+  assert.equal(run({}, "--write-baseline", baseline).status, 0);
+  assert.equal(readFileSync(baseline, "utf8").includes("pair_violations"), false);
+  assert.equal(run({ expected_backend: "openai" }, "--ci", "--baseline", baseline).status, 0);
+  const failed = run({ expected_backend: "anthropic" }, "--ci", "--baseline", baseline);
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stdout, /line 1: expected backend "anthropic", got "openai"/);
+  assert.match(failed.stdout, /1 pair violation\(s\)/);
+  assert.match(failed.stdout, /pair_violations grew: 1 vs baseline 0/);
+});
+
 test("eval drift gate: regressions against the committed baseline fail", () => {
   const baseline = JSON.parse(
     readFileSync(join(EVAL_DIR, "baseline.json"), "utf8"),

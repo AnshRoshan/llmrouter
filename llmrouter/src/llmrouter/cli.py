@@ -43,7 +43,7 @@ import os
 import statistics
 import sys
 from dataclasses import replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from .learning import (CHECKPOINT_FORMAT, PORTABLE_CHECKPOINT_FORMAT,
                        QualityModel, load_feedback, train_heads)
@@ -140,8 +140,34 @@ def load_cases(path: str) -> list[tuple[int, Mapping[str, Any], tuple[Message, .
                     f"line {lineno}: case needs 'messages' or 'text'"
                 )
             msgs = (Message("user", str(text)),)
+        _check_pair_fields(lineno, obj)
         cases.append((lineno, obj, msgs))
     return cases
+
+
+def _pairs(raw: Any) -> frozenset[tuple[str, str]]:
+    """Read a list of pairs exactly as the wire's `constraints.allowed_pairs`."""
+    return RoutingRequest.from_payload({
+        "messages": [{}], "constraints": {"allowed_pairs": raw},
+    }).constraints.allowed_pairs
+
+
+def _check_pair_fields(lineno: int, meta: Mapping[str, Any]) -> None:
+    constraints = meta.get("constraints") or {}
+    if "allowed_pairs" in constraints:
+        try:
+            _pairs(constraints["allowed_pairs"])
+        except ValueError as exc:
+            raise ValueError(f"line {lineno}: {exc}") from None
+    if "expected_candidate_pairs" in meta:
+        try:
+            _pairs(meta["expected_candidate_pairs"])
+        except ValueError:
+            raise ValueError(f"line {lineno}: expected_candidate_pairs must be an "
+                             "array of model_id/backend_id pairs") from None
+    if "expected_backend" in meta and not (
+            isinstance(meta["expected_backend"], str) and meta["expected_backend"]):
+        raise ValueError(f"line {lineno}: expected_backend must be a backend ID")
 
 
 def _case_request(meta: Mapping[str, Any], msgs: tuple[Message, ...],
@@ -162,6 +188,7 @@ def _case_request(meta: Mapping[str, Any], msgs: tuple[Message, ...],
         max_latency_ms=c.get("max_latency_ms"),
         require_tools=bool(c.get("require_tools")),
         allowed_models=frozenset(str(m) for m in (c.get("allowed_models") or ())),
+        allowed_pairs=_pairs(c["allowed_pairs"]) if "allowed_pairs" in c else None,
     )
     return RoutingRequest(
         messages=msgs,
@@ -294,6 +321,16 @@ def _fmt(value: float | None, spec: str = ".3f") -> str:
     return f"{value:{spec}}" if value is not None else "n/a"
 
 
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _pair_set_json(pairs: Iterable[tuple[str, str]]) -> str:
+    """The set of pairs as JSON, in the order of Node's sort (UTF-16)."""
+    return "[" + ",".join(sorted(map(_compact_json, pairs),
+                                 key=lambda pair: pair.encode("utf-16-be"))) + "]"
+
+
 def _p95(values: Sequence[float]) -> float:
     """Nearest-rank p95 (the plain quantiles() interpolation surprises nobody
     with small n)."""
@@ -332,6 +369,7 @@ def evaluate_cases(router: Router,
     misroutes: list[str] = []
     workload_mismatches: list[str] = []
     tier_violations: list[str] = []
+    pair_violations: list[str] = []
     unroutable: list[int] = []
     reused = switched = sequence_turns = 0
     stickiness_violations: list[str] = []
@@ -345,6 +383,10 @@ def evaluate_cases(router: Router,
 
     for lineno, meta, msgs in cases:
         req = _case_request(meta, msgs, default_workload)
+        try:
+            router.engine.validate_allowed_pairs(req)
+        except ValueError as exc:
+            raise ValueError(f"line {lineno}: {exc}") from None
         try:
             d = router.decide(req)
         except RuntimeError as exc:
@@ -397,6 +439,18 @@ def evaluate_cases(router: Router,
         if expected and d.model_id != expected:
             misroutes.append(f"line {lineno}: expected {expected}, got {d.model_id}")
             bucket["misroutes"] += 1
+        expected_backend = meta.get("expected_backend")
+        if expected_backend and d.backend_id != expected_backend:
+            pair_violations.append(
+                f"line {lineno}: expected backend {_compact_json(expected_backend)}, "
+                f"got {_compact_json(d.backend_id)}")
+        if "expected_candidate_pairs" in meta:
+            want = _pairs(meta["expected_candidate_pairs"])
+            got = {(c.model_id, c.backend_id) for c in d.candidates}
+            if got != want:
+                pair_violations.append(
+                    f"line {lineno}: expected candidate pairs "
+                    f"{_pair_set_json(want)}, got {_pair_set_json(got)}")
         expected_wl = meta.get("expected_workload")
         if expected_wl and d.workload.value != str(expected_wl):
             workload_mismatches.append(
@@ -478,6 +532,10 @@ def evaluate_cases(router: Router,
                               if pair_picks else None,
         },
     }
+    # Only with a pair assertion, so that other reports keep their fields.
+    if any("expected_backend" in meta or "expected_candidate_pairs" in meta
+           for _, meta, _ in cases):
+        report["pair_violations"] = pair_violations
     return report
 
 
@@ -516,7 +574,7 @@ def _baseline_failures(report: Mapping[str, Any],
         failures.append(f"robustness agreement regressed: {rr} < baseline {ra}")
 
     for key in ("misroutes", "tier_violations", "workload_mismatches",
-                "unroutable"):
+                "pair_violations", "unroutable"):
         b, c = base(key) or [], cur(key) or []
         if len(c) > len(b):
             failures.append(f"{key} grew: {len(c)} vs baseline {len(b)}")
@@ -569,8 +627,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
               f"p95: {_fmt(report['decision_p95_ms'], '.2f')}ms")
         for key, label in (("misroutes", "misroutes"),
                            ("workload_mismatches", "workload mismatches"),
-                           ("tier_violations", "tier violations")):
-            items = report[key]
+                           ("tier_violations", "tier violations"),
+                           ("pair_violations", "pair violations")):
+            items = report.get(key)
             if items:
                 print(f"{label} ({len(items)}):")
                 for m in items[:10]:
@@ -602,6 +661,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if report["workload_mismatches"]:
             failures.append(
                 f"{len(report['workload_mismatches'])} workload mismatch(es)")
+        if report.get("pair_violations"):
+            failures.append(
+                f"{len(report['pair_violations'])} pair violation(s)")
         s = report["stickiness"]
         if s["violations"]:
             failures.append(f"{len(s['violations'])} stickiness violation(s)")
