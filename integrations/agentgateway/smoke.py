@@ -1,4 +1,6 @@
-"""Run Agentgateway v1.8.1 against loopback-only mocks and the real decision sidecar.
+"""Run Agentgateway v1.8.1 against loopback-only mocks and the real decision sidecars.
+
+The Python sidecar always runs; --node-sidecar adds the built Node one.
 
 No provider/network credentials are accepted by the harness. It creates an
 ephemeral gateway config from config.example.json with synthetic credentials.
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.error
 import urllib.request
 
@@ -252,6 +255,88 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False):
                "gateway logs contained synthetic credentials or private prompt marker")
 
 
+def call_sidecar(port, path, payload=None, key=None):
+    headers = {"Content-Type": "application/json"}
+    if key is not None:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}",
+                                 data=None if payload is None else json.dumps(payload).encode(),
+                                 headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.load(resp), resp.headers
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.load(exc), exc.headers
+
+
+@contextlib.contextmanager
+def node_sidecar(cli):
+    """The built Node CLI as a child process: healthy within a deadline, always stopped."""
+    token = KEYS["LLMROUTER_TOKEN"]
+    with tempfile.TemporaryDirectory(prefix="llmrouter-node-sidecar-") as tmp:
+        port = free_port()
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "TMPDIR": tmp}
+        logpath = pathlib.Path(tmp) / "sidecar.log"
+        with logpath.open("w") as log:
+            proc = subprocess.Popen(["node", str(cli), "serve", "--host", "127.0.0.1", "--port", str(port),
+                                     "--token", token], env=env, cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
+            try:
+                end = time.monotonic() + 15
+                while True:
+                    ensure(proc.poll() is None, "Node sidecar exited")
+                    ensure(time.monotonic() < end, "Node sidecar not healthy within deadline")
+                    try:
+                        status, health, _ = call_sidecar(port, "/healthz", key=token)
+                        break
+                    except (OSError, TimeoutError):
+                        time.sleep(.1)
+                ensure(status == 200 and health["ok"] is True and "allowed_pairs_v1" in health["capabilities"],
+                       "Node sidecar health check failed")
+                ensure(call_sidecar(port, "/healthz")[0] == 401, "Node sidecar health check is not authenticated")
+                yield types.SimpleNamespace(server_port=port)
+            except BaseException:
+                log.flush()
+                print("Node sidecar output:", logpath.read_text(errors="replace")[-6000:].replace(token, "[redacted synthetic marker]"),
+                      file=sys.stderr)
+                raise
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        logs = logpath.read_text(errors="replace")
+        ensure(all(value not in logs for value in (token, PROMPT_MARKER)), "Node sidecar logged its token or a prompt")
+
+
+def smoke_node(binary, cli):
+    providers = {"openai": "a", "anthropic": "b"}
+    with mock("a") as a, mock("b") as b, node_sidecar(cli) as sidecar:
+        # The proof has to stand in the response that has the pair: a health check cannot replace it.
+        status, decision, headers = call_sidecar(sidecar.server_port, "/decide", {
+            "messages": [{"role": "user", "content": PROMPT_MARKER}], "session_id": "s", "request_id": "r",
+            "constraints": {"allowed_models": [pair["model_id"] for pair in EXPECTED_PAIRS],
+                            "allowed_pairs": EXPECTED_PAIRS}}, KEYS["LLMROUTER_TOKEN"])
+        pair = {name: decision.get(name) for name in ("model_id", "backend_id")}
+        ensure(status == 200 and decision.get("error") is None and pair in EXPECTED_PAIRS,
+               "Node /decide gave no eligible pair")
+        ensure("allowed_pairs_v1" in [cap.strip() for cap in headers.get("X-LLMRouter-Capabilities", "").split(",")],
+               "Node /decide response has no allowed_pairs_v1 proof")
+
+        with gateway(binary, sidecar, a, b) as port:
+            status, text = request(port, chat(PROMPT_MARKER), KEYS["AGENTGATEWAY_CLIENT_KEY"])
+            ensure(status == 200, "Node /decide could not select one concrete model")
+        dispatched = [(server.kind, payload["model"]) for server in (a, b) for _, _, payload in server.calls]
+        ensure(len(dispatched) == 1, "not exactly one provider call")
+        kind, model = dispatched[0]
+        ensure(kind == providers[pair["backend_id"]], "dispatched to another pair than Node chose for the same prompt")
+        answer = json.loads(text)
+        ensure(model == "mock-model-" + kind and answer["model"] == model
+               and answer["choices"][0]["message"]["content"] == "provider-" + kind, "wrong model or content")
+    print("real authenticated Node decision sidecar -> actual gateway -> mock provider: PASS")
+
+
 def smoke(binary):
     client = KEYS["AGENTGATEWAY_CLIENT_KEY"]
     with mock("a") as a, mock("b") as b, mock("decide") as side:
@@ -338,7 +423,11 @@ def smoke(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agentgateway", type=lambda p: pathlib.Path(p).resolve(), required=True)
+    parser.add_argument("--node-sidecar", type=lambda p: pathlib.Path(p).resolve(), metavar="CLI_JS",
+                        help="also verify this built Node CLI (npm/llmrouter/dist/cli.js) as the decision sidecar")
     args = parser.parse_args()
+    ensure(args.node_sidecar is None or args.node_sidecar.is_file(),
+           "no built Node CLI there: run npm ci and npm run build in npm/llmrouter first")
     digest = hashlib.sha256()
     with args.agentgateway.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -349,3 +438,5 @@ if __name__ == "__main__":
     ensure(version["version"] == "1.8.1" and version["git_revision"] == "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
            "Agentgateway version/commit does not match the pinned release")
     smoke(args.agentgateway)
+    if args.node_sidecar is not None:
+        smoke_node(args.agentgateway, args.node_sidecar)
