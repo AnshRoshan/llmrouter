@@ -1,0 +1,15 @@
+{
+  "schema": "llmrouter.quota-workload.v1",
+  "id": "five-turn-reset",
+  "turns": 5,
+  "routes": ["A", "B"],
+  "events": [
+    {"turn": 3, "when": "on_attempt", "route": "A", "event": "quota_rejection"},
+    {"turn": 5, "when": "before_selection", "route": "A", "event": "quota_reset"}
+  ],
+  "tariffs": {
+    "reference": {"A": 0, "B": 2, "rejection": 0},
+    "equal-price": {"A": 2, "B": 2, "rejection": 0},
+    "expensive-primary": {"A": 3, "B": 2, "rejection": 0}
+  }
+}
