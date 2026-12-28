@@ -48,7 +48,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .fleet_config import load_fleet_with_digest
 from .learning import (CHECKPOINT_FORMAT, PORTABLE_CHECKPOINT_FORMAT,
-                       QualityModel, load_feedback, train_heads)
+                       QualityModel, count_split, held_out_groups, load_feedback,
+                       train_heads)
 from .policy import PolicyEngine, RouterConfig, Weights
 from . import __version__
 from .router import Router
@@ -790,7 +791,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 def cmd_train(args: argparse.Namespace) -> int:
     checkpoint_format = PORTABLE_CHECKPOINT_FORMAT if args.portable else CHECKPOINT_FORMAT
-    samples = load_feedback(args.data, checkpoint_format=checkpoint_format)
+    samples = load_feedback(args.data, checkpoint_format=checkpoint_format,
+                            require_group=args.group_holdout)
     if not samples:
         print("no feedback samples found in", args.data, file=sys.stderr)
         return 2
@@ -798,19 +800,32 @@ def cmd_train(args: argparse.Namespace) -> int:
         samples, epochs=args.epochs, lr=args.lr, l2=args.l2,
         holdout=args.holdout, min_samples=args.min_samples, seed=args.seed,
         shrinkage_k=args.shrinkage_k, checkpoint_format=checkpoint_format,
+        group_holdout=args.group_holdout,
     )
-    if not reports:
+    if not model.heads:
         print(f"no model reached min_samples={args.min_samples} — the "
               "checkpoint is empty and every decision keeps its prior",
               file=sys.stderr)
     if not args.quiet:
-        print(f"samples: {len(samples)}  heads trained: {len(reports)}\n")
+        print(f"samples: {len(samples)}  heads trained: {len(model.heads)}\n")
+        if args.group_holdout:
+            total = count_split(samples, held_out_groups(samples, holdout=args.holdout, seed=args.seed))
+            print(f"training: {total.train_rows} rows in {total.train_groups} groups  "
+                  f"held out: {total.holdout_rows} rows in {total.holdout_groups} groups\n")
         print(f"{'model':>24} {'n':>5} {'mean y':>7} "
-              f"{'train acc':>9} {'eval acc':>9}")
+              f"{'train acc':>9} {'eval acc':>9}"
+              + (f" {'train rows/groups':>18} {'held-out rows/groups':>21}" if args.group_holdout else ""))
         for r in sorted(reports, key=lambda r: r.model_id):
             ev = f"{r.eval_accuracy:.3f}" if r.eval_accuracy is not None else "  n/a"
+            ta = f"{r.train_accuracy:.3f}" if r.train_accuracy is not None else "  n/a"
+            sides = ""
+            if r.split is not None:
+                sides = (f" {f'{r.split.train_rows}/{r.split.train_groups}':>18}"
+                         f" {f'{r.split.holdout_rows}/{r.split.holdout_groups}':>21}")
+                if r.train_accuracy is None:
+                    sides += "  no head: too few training rows, keeps its prior"
             print(f"{r.model_id:>24} {r.samples:>5} {r.mean_outcome:>7.3f} "
-                  f"{r.train_accuracy:>9.3f} {ev:>9}")
+                  f"{ta:>9} {ev:>9}{sides}")
         print(f"\nmax shrinkage lambda (trust in the learned delta at the "
               f"best-sampled head): "
               f"{max((h.samples / (h.samples + model.shrinkage_k) for h in model.heads.values()), default=0.0):.2f}")
@@ -1009,7 +1024,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--epochs", type=int, default=200)
     p.add_argument("--lr", type=float, default=0.25)
     p.add_argument("--l2", type=float, default=1e-4)
-    p.add_argument("--holdout", type=float, default=0.2)
+    p.add_argument("--holdout", type=float, default=0.2,
+                   help="share held out for eval acc: rows of each model, or dataset "
+                        "groups with --group-holdout (default 0.2)")
+    p.add_argument("--group-holdout", action="store_true",
+                   help="hold out whole dataset groups, the same for every model: each row "
+                        "needs an opaque \"group\" string, and only training rows count "
+                        "for a head's samples and --min-samples")
     p.add_argument("--min-samples", type=int, default=8,
                    help="models below this sample count keep the prior")
     p.add_argument("--shrinkage-k", type=float, default=20.0)
