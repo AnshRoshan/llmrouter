@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   BackendRegistry, BackendSpec, CacheSemantics, PolicyEngine, PriceCard, PriceRegistry,
-  RoutingRequest, SessionPolicy, WorkloadClass, WorkloadSource, affinityPrior,
+  RoutingRequest, SegmentKind, SessionPolicy, WorkloadClass, WorkloadSource, affinityPrior,
 } from "../dist/index.js";
 
 function engine() {
@@ -36,6 +36,39 @@ test("text estimate does not count image block repr or UTF-16 units", () => {
   const r = req([["user", [{type: "image"}, {type: "text", text: "describe"}]]]);
   assert.equal(e.estimateTotalTokens(r), 2);
   assert.equal(e.estimateTotalTokens(req([["user", "😀".repeat(8)]])), 2);
+});
+
+test("text sizing preserves code-point counts without per-character arrays", () => {
+  const base = engine();
+  // Use one estimated token per character so rounding cannot hide a difference.
+  const e = new PolicyEngine(base.prices, base.backends, undefined,
+    { ...base.config, estTokensPerChar: 1 });
+  const cases = ["", "a".repeat(48000), "漢".repeat(8000), "a🙂漢🧪".repeat(1000),
+    "e\u0301", "\ud800", "\udc00", "\ud800x\udc00", "\ud800\ud800\udc00", "\ud800\udc00\udc00"];
+  // Deterministic arbitrary UTF-16 units, including surrogate edge cases.
+  let seed = 123;
+  for (let n = 0; n < 256; n++) {
+    let text = "";
+    for (let i = 0; i < n % 47; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      text += String.fromCharCode((seed >>> 7) & 65535);
+    }
+    cases.push(text);
+  }
+  for (const text of cases) {
+    const r = req([["system", text], ["user", "🙂x"]]);
+    const expected = [...text].length;
+    const prefix = e.estimatePrefixTokens(r);
+    assert.equal(prefix, expected);
+    assert.equal(e.estimateTotalTokens(r), expected + 2);
+    assert.equal(e.segmentTokens(r, prefix).get(SegmentKind.System) ?? 0, expected);
+  }
+  const system = "漢🙂", tool = { name: "🧪", description: "find 文書" }, retrieved = "a🧩";
+  const r = RoutingRequest.fromPayload({messages: [{role: "system", content: system},
+    {role: "user", content: "🙂x"}], workload: "chat", tools: [tool], retrieved: [retrieved]});
+  const expected = [...system].length + [...JSON.stringify(tool)].length + [...retrieved].length;
+  assert.equal(e.estimatePrefixTokens(r), expected);
+  assert.equal(e.estimateTotalTokens(r), expected + 2);
 });
 
 test("new user and parallel tool outputs excluded from reusable prefix", () => {
