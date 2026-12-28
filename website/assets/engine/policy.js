@@ -18,9 +18,26 @@ import { extractFeatures } from "./learning.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
 import { Decision, SegmentKind, WorkloadClass, WorkloadSource, } from "./types.js";
 import { validateAllowedPairShape } from "./types.js";
-/** Count code points like Python's len, not UTF-16 units. */
+/** Count code points like Python's len, not UTF-16 units, without a
+ * per-character array allocation. Strings without high surrogates have
+ * exactly one code point per UTF-16 unit; otherwise count surrogate pairs.
+ * Lone surrogates count once, as they did with string iteration. */
 function textChars(value) {
-    return [...value].length;
+    const n = value.length;
+    if (!/[\uD800-\uDBFF]/.test(value))
+        return n;
+    let count = n;
+    for (let i = 0; i + 1 < n; i++) {
+        const high = value.charCodeAt(i);
+        if (high >= 0xD800 && high <= 0xDBFF) {
+            const low = value.charCodeAt(i + 1);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                count--;
+                i++;
+            }
+        }
+    }
+    return count;
 }
 const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text"]);
 const TOOL_CALL_TYPES = new Set(["tool_use", "tool_call", "function_call", "function"]);
