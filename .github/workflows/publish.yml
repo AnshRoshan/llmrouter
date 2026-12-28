@@ -1,66 +1,121 @@
 name: publish
 
-# Publish both packages when a version tag is pushed: `git tag v0.6.0 && git push --tags`.
-#
-# Auth: trusted publishing (OIDC) on both registries — no long-lived secrets.
-# One-time setup:
-#   PyPI  — pypi.org -> llmrouter project (or pending publisher) -> add a
-#           Trusted Publisher: owner AnshRoshan, repo llmrouter, workflow
-#           publish.yml, environment release.
-#   npm   — npmjs.com -> package llmrouter -> Settings -> Trusted Publishing:
-#           same repository/workflow; needs the package to exist (first
-#           publish can be done manually with `npm login && npm publish`,
-#           or add an NPM_TOKEN secret and restore the env line below).
-# The full test + parity suite runs as the gate; a failure blocks publishing.
-
+# Trusted publishing: PyPI/npm project llmprism; GitHub owner AnshRoshan,
+# repository llmrouter, workflow publish.yml, environment release.
+# No registry credentials or long-lived secrets. The first npm release needs
+# package ownership established before trusted publishing can be configured.
 on:
-  push:
-    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Verify packages only, or request a gated registry release'
+        type: choice
+        required: true
+        default: verify
+        options:
+          - verify
+          - pypi
+          - npm
+          - both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-release
+  cancel-in-progress: false
 
 jobs:
   test:
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/test.yml
 
-  publish-pypi:
-    runs-on: ubuntu-latest
+  build-python:
     needs: test
-    environment: release
-    permissions:
-      id-token: write  # PyPI trusted publishing
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.13"
-      - run: pip install build
+          python-version: '3.13'
+      - run: python -m pip install build twine
       - run: python -m build --wheel --sdist
         working-directory: llmrouter
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - run: python -m twine check llmrouter/dist/*
+      - name: Install and test the built distribution
+        run: |
+          python -m pip install --no-deps llmrouter/dist/*.whl
+          python -I -c "from importlib.metadata import version; import llmrouter; print(version('llmprism'))"
+          python -I -m llmrouter --help
+      - uses: actions/upload-artifact@v4
         with:
-          packages-dir: llmrouter/dist
-          # OIDC trusted publishing; to use a token instead, uncomment:
-          # password: ${{ secrets.PYPI_API_TOKEN }}
-          skip-existing: true
+          name: llmprism-python
+          path: llmrouter/dist/*
+          if-no-files-found: error
 
-  publish-npm:
-    runs-on: ubuntu-latest
+  build-npm:
     needs: test
-    environment: release
-    permissions:
-      id-token: write  # npm trusted publishing (provenance + OIDC)
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: npm/llmrouter
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm pack
+      - name: Install and test tarball outside source tree
+        run: |
+          work=$(mktemp -d)
+          npm install --prefix "$work" --no-audit --no-fund "$PWD"/llmprism-*.tgz
+          cd "$work"
+          node --input-type=module -e "import * as prism from 'llmprism'; if(typeof prism.buildEngine !== 'function') process.exit(1)"
+          ./node_modules/.bin/llmrouter version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llmprism-npm
+          path: npm/llmrouter/llmprism-*.tgz
+          if-no-files-found: error
+
+  publish-pypi:
+    if: github.ref == 'refs/heads/main' && (inputs.target == 'pypi' || inputs.target == 'both')
+    needs: [build-python, build-npm]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmprism-python
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  publish-npm:
+    if: github.ref == 'refs/heads/main' && (inputs.target == 'npm' || inputs.target == 'both')
+    needs: [build-python, build-npm]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm install --no-audit --no-fund
-      - run: npm run build
-      - run: npm publish --provenance --access public
-        # OIDC trusted publishing; if you prefer a token, uncomment:
-        # env:
-        #   NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmprism-npm
+          path: dist
+      - run: npm publish dist/llmprism-*.tgz --access public --provenance

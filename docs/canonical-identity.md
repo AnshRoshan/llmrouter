@@ -11,7 +11,7 @@ which need compatible **new** derived IDs:
 python -m llmrouter serve --port 8787 \
   --identity-scheme canonical-v2 --identity-namespace tenant-a/router-pool \
   --state ./python-tenant-a-v2.json
-npx llmrouter serve --port 8788 \
+npx llmprism serve --port 8788 \
   --identity-scheme canonical-v2 --identity-namespace tenant-a/router-pool \
   --state ./node-tenant-a-v2.json
 ```

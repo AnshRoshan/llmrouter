@@ -2,7 +2,7 @@
 
 <a href="https://anshroshan.github.io/llmrouter/"><img src="docs/assets/readme/prism-mark.svg" width="58" height="58" alt="LLM Router prism mark"></a>
 
-# LLM Router
+# LLMPrism (LLM Router)
 
 **Find the right route.**
 
@@ -43,6 +43,8 @@ Use the decision engine in **Python**, **Node.js**, or as a **private HTTP sidec
 ---
 
 ## Quick start
+
+The planned public distribution name is `llmprism` on PyPI and npm. Python imports and the existing CLI remain `llmrouter`. The GitHub repository and website paths are unchanged. Until a release is published, use the source installation below.
 
 Run a decision against the bundled example fleet. Start from source so the examples match this repository, independent of registry availability:
 

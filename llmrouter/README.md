@@ -5,8 +5,8 @@ conversational sessions sticky so the prompt cache survives, and chooses
 prompt-cache TTL **per breakpoint**.
 
 ```bash
-pip install llmrouter          # decision engine, zero dependencies
-pip install "llmrouter[http]"  # + httpx, to actually call providers
+pip install llmprism          # decision engine, zero dependencies
+pip install "llmprism[http]"  # + httpx, to actually call providers
 ```
 
 ## Why another router
@@ -644,7 +644,7 @@ no cache counters, so those sessions lean on the workload priors.
 ## Other runtimes
 
 The decision engine is also available for Node.js: [`npm/llmrouter`](../npm/llmrouter)
-(`npm install llmrouter`) is a zero-dependency TypeScript port of this package's
+(`npm install llmprism`) is a zero-dependency TypeScript port of this package's
 decision layer — shared price cards, formulas and parity checks for covered
 fixtures, not a guarantee of identical decisions for all requests or states.
 The documentation site in [`website/`](../website) covers

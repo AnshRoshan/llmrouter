@@ -8,7 +8,7 @@
   live in-browser demo running the real TypeScript engine.
 - **Visitor mode**: Persuade (landing) carrying Read sections (concepts, CLI,
   parity). Visitor: backend/ML platform engineers paying LLM bills.
-- **Action wanted**: `pip install llmrouter` / `npm install llmrouter`, open
+- **Action wanted**: `pip install llmprism` / `npm install llmprism`, open
   the playground, read the source.
 - **Proof that exists**: paired test suites and covered cross-runtime parity
   fixtures, tested formula examples (R*=4.75 subsequent turns with 5m writes

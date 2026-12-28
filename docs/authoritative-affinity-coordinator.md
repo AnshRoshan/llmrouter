@@ -66,7 +66,7 @@ plan = coordinator.issue(
 # coordinator.finalize(scope, host_attested_delivery_event)
 ```
 
-Node imports `AffinityOutcomeCoordinator` from `llmrouter` and calls
+Node imports `AffinityOutcomeCoordinator` from `llmprism` and calls
 `issue(scope, { session_ref, request_id, prompt_fingerprint, invalidators_hash,
 select })`, returning the same `{ decision, reused_session }`.
 The selector returns `{ planned, authorized_pairs, workload, source, confidence,

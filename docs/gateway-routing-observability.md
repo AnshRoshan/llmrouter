@@ -26,7 +26,7 @@ logger.info("llmrouter recommendation", extra={"routing_explanation": explanatio
 ```
 
 ```js
-import { gatewayExplanation } from "llmrouter";
+import { gatewayExplanation } from "llmprism";
 
 // response is the successful POST /decide Response.
 const explanation = gatewayExplanation(await response.json(), requestId);

@@ -1,4 +1,4 @@
-# llmrouter (Node.js)
+# LLMPrism (Node.js)
 
 Cache-aware LLM routing for JavaScript/TypeScript. Picks the **(model, backend)
 pair**, keeps sessions sticky so the prompt cache survives, and chooses
@@ -17,12 +17,12 @@ This is fixture-based validation, not a guarantee of identical output for
 every request, state or provider.
 State snapshots (`llmrouter-state-v1`) have a shared format and covered
 restore fixtures; use separate state files per process, not one concurrently
-written file. `npx llmrouter serve` exposes the HTTP decision sidecar
+written file. `npx llmprism serve` exposes the HTTP decision sidecar
 (`POST /decide`); your gateway executes the recommendation and owns
 credentials, rate limits, failover, and billing.
 
 ```bash
-npm install llmrouter
+npm install llmprism
 ```
 
 ## Decision-only quick start
@@ -42,10 +42,10 @@ state. Cache hits and final delivery require observations from the system that
 executes the request.
 
 If you have installed the published package, the same primitives are
-available from `llmrouter`:
+available from `llmprism`:
 
 ```js
-import { Message, RoutingRequest, WorkloadClass, buildEngine } from "llmrouter";
+import { Message, RoutingRequest, WorkloadClass, buildEngine } from "llmprism";
 
 // The bundled decision-only defaults register candidate backends.
 const engine = buildEngine();
@@ -92,9 +92,9 @@ execute/failover/learn loop.
 ## CLI
 
 ```bash
-npx llmrouter explain --prompt "hi" --workload chat
-npx llmrouter eval --data cases.jsonl --ci --quality-floor 0.75
-npx llmrouter calibrate --data cases.jsonl --target-strong-pct 0.5
+npx llmprism explain --prompt "hi" --workload chat
+npx llmprism eval --data cases.jsonl --ci --quality-floor 0.75
+npx llmprism calibrate --data cases.jsonl --target-strong-pct 0.5
 ```
 
 `eval --ci` exits non-zero when estimated quality drops below the floor, cases become
@@ -107,7 +107,7 @@ harness is the numeric mirror of Python's `evaluate_cases` — the committed sui
 [`../../llmrouter/eval/v0/`](../../llmrouter/eval/v0/README.md) is parity-checked across
 both runtimes, metric report included.
 
-`npx llmrouter serve --trace trace.jsonl` appends recorded decision/usage events
+`npx llmprism serve --trace trace.jsonl` appends recorded decision/usage events
 to the same JSONL flight-recorder format the Python sidecar writes
 (`llmrouter-trace-v1`) — with the same rotation + gzip history
 (`--trace-max-mb`, `--trace-files`), sampling (`--trace-sample N`) and
