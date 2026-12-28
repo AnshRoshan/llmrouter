@@ -105,9 +105,11 @@ believe in a cache that has expired, or miss one that is warm.
 
 **Charge.** `cost` is a synthetic `fixture` amount: the logged counters of the
 backend that really served, at its declared rates. It is no provider price,
-invoice or saving. When a counter or a rate is missing or invalid, the row has
-no cost. The terminal 503 costs a known zero, because this fixture answers it
-before any inference; a real failure needs its own billing evidence.
+invoice or saving. When a counter or a rate is missing or invalid, or the
+amount is too large for a float, the row has no cost. The terminal 503 costs a
+known zero, because this fixture answers it before any inference and logs no
+usage; one with usage has no cost, and a real failure needs its own billing
+evidence.
 
 **Output.** The suite writes the three files above for each scenario into its
 own folder, and the aggregate `manifest.json`, `observations.jsonl` and

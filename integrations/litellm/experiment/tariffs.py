@@ -162,7 +162,8 @@ def fixture_charge(rates: Mapping[str, Any], call: Mapping[str, Any]) -> float |
     """Synthetic USD of one logged fixture call. None: a counter or a rate is missing or invalid.
 
     The fixture answers a 503 before any inference and logs zeros for it, so
-    that charge is a known zero. Another status says nothing about its charge.
+    that charge is a known zero. A 503 with usage breaks that contract, and
+    another status says nothing about its charge: neither has a known one.
     """
     if call.get("status") not in (200, 503):
         return None
@@ -170,12 +171,20 @@ def fixture_charge(rates: Mapping[str, Any], call: Mapping[str, Any]) -> float |
     prices = [rates.get(k) for k in RATE_FIELDS]
     if any(type(n) is not int or n < 0 for n in counts):
         return None
-    if any(type(p) not in (int, float) or not math.isfinite(p) or p < 0 for p in prices):
+    if any(type(p) not in (int, float) or p < 0 for p in prices):
+        return None
+    if call["status"] == 503 and any(counts):
         return None
     ordinary, read, write, write_1h, output = counts
     if write_1h > write:
         return None
     input_, out, read_rate, write_5m_rate, write_1h_rate = prices
-    # The 1h writes are a part of the writes: each token is charged once.
-    return math.fsum((ordinary * input_, read * read_rate, (write - write_1h) * write_5m_rate,
-                      write_1h * write_1h_rate, output * out)) / 1_000_000
+    try:
+        if not all(map(math.isfinite, prices)):
+            return None
+        # The 1h writes are a part of the writes: each token is charged once.
+        total = math.fsum((ordinary * input_, read * read_rate, (write - write_1h) * write_5m_rate,
+                           write_1h * write_1h_rate, output * out)) / 1_000_000
+    except OverflowError:  # an int past the range of a float, or a sum past it
+        return None
+    return total if math.isfinite(total) else None

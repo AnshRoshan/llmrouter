@@ -118,6 +118,35 @@ class ScenarioContract(unittest.TestCase):
                     self.assertIsNone(fixture_charge({**RATES, key: bad}, CALL))
             self.assertIsNone(fixture_charge({k: v for k, v in RATES.items() if k != key}, CALL))
 
+    def test_a_503_with_usage_has_no_known_charge(self):
+        zero = {**dict.fromkeys(CALL, 0), "status": 503}
+        self.assertEqual(fixture_charge(RATES, zero), 0)
+        self.assertIsNone(fixture_charge(RATES, {**CALL, "status": 503}))
+        for key in set(CALL) - {"status"}:
+            for count in (1, 100):
+                with self.subTest(counter=key, count=count):
+                    self.assertIsNone(fixture_charge(RATES, {**zero, key: count}))
+
+    def test_a_number_too_large_for_a_charge_leaves_it_unknown(self):
+        huge = 10**400
+        zero = {**dict.fromkeys(CALL, 0), "status": 503}
+        for rates in (RATES, {k: 1 for k in RATE_FIELDS}):
+            for key in set(CALL) - {"status"}:
+                with self.subTest(counter=key, rates=rates):
+                    # The writes hold their 1h part, so that this one is refused for its size.
+                    call = {**CALL, "cache_write_tokens": huge} if key == "cache_write_1h_tokens" else CALL
+                    self.assertIsNone(fixture_charge(rates, {**call, key: huge}))
+        for key in RATE_FIELDS:
+            with self.subTest(rate=key):
+                self.assertIsNone(fixture_charge({**RATES, key: huge}, CALL))
+                self.assertIsNone(fixture_charge({**RATES, key: huge}, zero))
+                # Each of these is finite, and their product is not.
+                for rate in (1e308, 10**308):
+                    self.assertIsNone(fixture_charge({**RATES, key: rate}, CALL))
+        # Each product is finite, and their sum is not.
+        one = {**dict.fromkeys(CALL, 1), "status": 200, "cache_write_1h_tokens": 0}
+        self.assertIsNone(fixture_charge(dict.fromkeys(RATE_FIELDS, 1e308), one))
+
     def test_the_provider_logs_what_the_hook_counts_and_answers_the_inclusive_total(self):
         def post(provider, words):
             body = {"model": "m", "messages": [{"role": "system", "content": "w " * words},

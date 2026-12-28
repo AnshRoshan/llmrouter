@@ -1,7 +1,7 @@
 name: LiteLLM tariff replay
 
 # All five declared scenarios (15 policy runs), so only for a change to the
-# replay itself. The pure contracts run with the SDK integration tests.
+# replay or its contracts. Those run with the SDK integration tests.
 on:
   pull_request:
     paths:
@@ -9,6 +9,7 @@ on:
       - 'integrations/litellm/requirements.txt'
       - 'integrations/litellm/experiment/**'
       - 'integrations/litellm/tests/local_mock.py'
+      - 'integrations/litellm/tests/test_tariff_scenarios.py'
       - 'integrations/litellm/tests/fixtures/**'
       - 'llmrouter/eval/gateway/report.py'
       - '.github/workflows/litellm-tariff-replay.yml'
@@ -19,6 +20,7 @@ on:
       - 'integrations/litellm/requirements.txt'
       - 'integrations/litellm/experiment/**'
       - 'integrations/litellm/tests/local_mock.py'
+      - 'integrations/litellm/tests/test_tariff_scenarios.py'
       - 'integrations/litellm/tests/fixtures/**'
       - 'llmrouter/eval/gateway/report.py'
       - '.github/workflows/litellm-tariff-replay.yml'
