@@ -34,6 +34,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e "llmrouter[dev]"
+      - name: Feature map and dependency-free CLI journey
+        id: feature_verification
+        if: matrix.python == '3.13'
+        run: python scripts/verify_features.py
       - id: unit_tests
         run: python -m pytest
         working-directory: llmrouter
@@ -45,7 +49,9 @@ jobs:
           python -m llmrouter eval --data eval/v0/cases-learned.jsonl --quality-model eval/v0/quality-checkpoint.json --ci --json --baseline eval/v0/baseline-learned.json
       - name: Record successful Python matrix leg
         id: complete
-        if: ${{ success() && steps.unit_tests.outcome == 'success' && steps.eval_gates.outcome == 'success' }}
+        if: >-
+          ${{ success() && steps.unit_tests.outcome == 'success' && steps.eval_gates.outcome == 'success' &&
+          (matrix.python != '3.13' || steps.feature_verification.outcome == 'success') }}
         shell: bash
         env:
           MATRIX_SIZE: ${{ strategy.job-total }}
