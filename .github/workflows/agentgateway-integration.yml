@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -40,6 +42,8 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
+      - name: Limits of the harness itself
+        run: python -B -m unittest discover -s integrations/agentgateway -p 'test_*.py' -v
       - name: Fetch and verify the pinned Linux amd64 binary
         run: |
           curl --fail --silent --show-error --location --retry 2 --max-time 120 \
@@ -48,12 +52,13 @@ jobs:
           printf '%s  %s\n' '69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191' "$RUNNER_TEMP/agentgateway" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/agentgateway"
       - name: Native gateway + authenticated Python and Node sidecars + local mock providers, offline
-        # A network namespace with loopback alone: a call to anywhere else fails.
+        # Loopback test isolation: in this network namespace a call to anywhere else fails.
+        # It is no sandbox for untrusted code.
         run: |
           sudo unshare --net -- sh -ec '
             ip link set lo up
             user="$1"; shift
             exec runuser -u "$user" -- env "$@"
-          ' sh "$USER" "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" PYTHONDONTWRITEBYTECODE=1 \
+          ' sh "$(id -un)" "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" PYTHONDONTWRITEBYTECODE=1 \
             python integrations/agentgateway/smoke.py --agentgateway "$RUNNER_TEMP/agentgateway" \
             --node-sidecar npm/llmrouter/dist/cli.js

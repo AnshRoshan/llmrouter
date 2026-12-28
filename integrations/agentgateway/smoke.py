@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import http.server
 import hashlib
+import http.client
 import json
 import os
 import pathlib
@@ -39,6 +40,22 @@ EXPECTED_PAIRS = [
     {"model_id": "gpt-frontier-class", "backend_id": "openai"},
     {"model_id": "claude-sonnet-class", "backend_id": "anthropic"},
 ]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None  # so a 3xx is an HTTPError, like any other failure
+
+
+def loopback_open(req, timeout):
+    """Every request here is for 127.0.0.1: no proxy of the environment and no redirect takes it elsewhere."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect).open(req, timeout=timeout)
+
+
+def redacted(text):
+    for marker in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER):
+        text = text.replace(marker, "[redacted synthetic marker]")
+    return text
 
 
 class Mock(http.server.BaseHTTPRequestHandler):
@@ -176,7 +193,7 @@ def request(port, payload=None, key=None, extra_headers=None):
                                  data=None if payload is None else json.dumps(payload).encode(),
                                  headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with loopback_open(req, timeout=5) as resp:
             return resp.status, resp.read().decode()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read().decode()
@@ -238,9 +255,7 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False):
                 yield port
             except BaseException:
                 log.flush()
-                diagnostic = logpath.read_text(errors="replace")[-6000:]
-                for marker in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER):
-                    diagnostic = diagnostic.replace(marker, "[redacted synthetic marker]")
+                diagnostic = redacted(logpath.read_text(errors="replace"))[-6000:]
                 print("Gateway diagnostics (synthetic markers redacted):", diagnostic, file=sys.stderr)
                 raise
             finally:
@@ -255,7 +270,7 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False):
                "gateway logs contained synthetic credentials or private prompt marker")
 
 
-def call_sidecar(port, path, payload=None, key=None):
+def call_sidecar(port, path, payload=None, key=None, timeout=5):
     headers = {"Content-Type": "application/json"}
     if key is not None:
         headers["Authorization"] = "Bearer " + key
@@ -263,14 +278,14 @@ def call_sidecar(port, path, payload=None, key=None):
                                  data=None if payload is None else json.dumps(payload).encode(),
                                  headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with loopback_open(req, timeout=timeout) as resp:
             return resp.status, json.load(resp), resp.headers
     except urllib.error.HTTPError as exc:
         return exc.code, json.load(exc), exc.headers
 
 
 @contextlib.contextmanager
-def node_sidecar(cli):
+def node_sidecar(cli, deadline=15):
     """The built Node CLI as a child process: healthy within a deadline, always stopped."""
     token = KEYS["LLMROUTER_TOKEN"]
     with tempfile.TemporaryDirectory(prefix="llmrouter-node-sidecar-") as tmp:
@@ -280,26 +295,33 @@ def node_sidecar(cli):
         with logpath.open("w") as log:
             proc = subprocess.Popen(["node", str(cli), "serve", "--host", "127.0.0.1", "--port", str(port),
                                      "--token", token], env=env, cwd=tmp, stdout=log, stderr=subprocess.STDOUT)
+            end = time.monotonic() + deadline
+            # A socket timeout starts again with each byte: the kill also ends an answer that trickles in.
+            watchdog = threading.Timer(deadline, proc.kill)
+            watchdog.start()
             try:
-                end = time.monotonic() + 15
                 while True:
+                    remaining = end - time.monotonic()
+                    ensure(remaining > 0, "Node sidecar not healthy within deadline")
                     ensure(proc.poll() is None, "Node sidecar exited")
-                    ensure(time.monotonic() < end, "Node sidecar not healthy within deadline")
                     try:
-                        status, health, _ = call_sidecar(port, "/healthz", key=token)
+                        status, health, _ = call_sidecar(port, "/healthz", key=token, timeout=min(5, remaining))
                         break
-                    except (OSError, TimeoutError):
+                    except (OSError, http.client.HTTPException, ValueError):
                         time.sleep(.1)
+                watchdog.cancel()
+                ensure(time.monotonic() < end, "Node sidecar not healthy within deadline")
                 ensure(status == 200 and health["ok"] is True and "allowed_pairs_v1" in health["capabilities"],
                        "Node sidecar health check failed")
                 ensure(call_sidecar(port, "/healthz")[0] == 401, "Node sidecar health check is not authenticated")
                 yield types.SimpleNamespace(server_port=port)
             except BaseException:
                 log.flush()
-                print("Node sidecar output:", logpath.read_text(errors="replace")[-6000:].replace(token, "[redacted synthetic marker]"),
-                      file=sys.stderr)
+                print("Node sidecar output (synthetic markers redacted):",
+                      redacted(logpath.read_text(errors="replace"))[-6000:], file=sys.stderr)
                 raise
             finally:
+                watchdog.cancel()
                 proc.terminate()
                 try:
                     proc.wait(timeout=5)
@@ -313,7 +335,8 @@ def node_sidecar(cli):
 def smoke_node(binary, cli):
     providers = {"openai": "a", "anthropic": "b"}
     with mock("a") as a, mock("b") as b, node_sidecar(cli) as sidecar:
-        # The proof has to stand in the response that has the pair: a health check cannot replace it.
+        # A request of its own, which finds the one eligible target of this deterministic fixture. The proof
+        # has to stand in the response that has the pair: a health check cannot replace it.
         status, decision, headers = call_sidecar(sidecar.server_port, "/decide", {
             "messages": [{"role": "user", "content": PROMPT_MARKER}], "session_id": "s", "request_id": "r",
             "constraints": {"allowed_models": [pair["model_id"] for pair in EXPECTED_PAIRS],
@@ -330,7 +353,7 @@ def smoke_node(binary, cli):
         dispatched = [(server.kind, payload["model"]) for server in (a, b) for _, _, payload in server.calls]
         ensure(len(dispatched) == 1, "not exactly one provider call")
         kind, model = dispatched[0]
-        ensure(kind == providers[pair["backend_id"]], "dispatched to another pair than Node chose for the same prompt")
+        ensure(kind == providers[pair["backend_id"]], "not dispatched to the eligible target of this fixture")
         answer = json.loads(text)
         ensure(model == "mock-model-" + kind and answer["model"] == model
                and answer["choices"][0]["message"]["content"] == "provider-" + kind, "wrong model or content")
