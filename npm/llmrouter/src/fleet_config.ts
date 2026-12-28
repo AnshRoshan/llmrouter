@@ -229,20 +229,33 @@ export function parseFleet(value: unknown): FleetRegistries {
  * can see them. On already-valid JSON, scan structural tokens and string keys
  * (decode escaped spellings) at each object depth, rejecting duplicates. */
 export function rejectDuplicateKeys(text: string): void {
-  const tokens = /"(?:[^"\\]|\\[\s\S])*"|[{}\[\]]/g;
   const stack: (Set<string> | null)[] = [];
-  for (const match of text.matchAll(tokens)) {
-    const token = match[0];
+  // Advance a single cursor through the UTF-16 input. No regex backtracking
+  // or restarting a string scan at an escaped quote. JSON.parse has already
+  // validated all syntax; only object keys need to be decoded here.
+  for (let index = 0; index < text.length;) {
+    const token = text[index++];
     if (token === "{") stack.push(new Set());
     else if (token === "[") stack.push(null);
     else if (token === "}" || token === "]") stack.pop();
-    else if (token.startsWith('"')) {
-      let index = match.index! + token.length;
-      while (/\s/.test(text[index] ?? "")) index++;
+    else if (token === '"') {
+      const start = index - 1;
+      let closed = false;
+      while (index < text.length) {
+        const ch = text[index++];
+        if (ch === "\\") index++; // Skip the escaped code unit (which may be a quote).
+        else if (ch === '"') { closed = true; break; }
+      }
+      if (!closed) throw new Error("fleet: invalid JSON");
+      const end = index;
+      // Only JSON whitespace is valid outside a string. Advance the same
+      // cursor, so even a long gap before a colon is visited just once.
+      while (text[index] === " " || text[index] === "\t" ||
+             text[index] === "\r" || text[index] === "\n") index++;
       if (text[index] !== ":") continue;
       const keys = stack.at(-1);
       if (!keys) throw new Error("fleet: invalid JSON");
-      const key = JSON.parse(token) as string;
+      const key = JSON.parse(text.slice(start, end)) as string;
       if (keys.has(key)) throw new Error("fleet: duplicate JSON object field");
       keys.add(key);
     }

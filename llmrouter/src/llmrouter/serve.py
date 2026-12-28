@@ -76,6 +76,7 @@ _AFFINITY_OPTION_TYPES = {
 }
 CAPABILITIES = ("allowed_pairs_v1",)
 CAPABILITY_HEADER = "X-LLMRouter-Capabilities"
+_REQUEST_ID = re.compile(r"[!-~]{1,256}", re.ASCII)
 # A server instance authenticates one gateway trust domain via its bearer
 # token. Never accept a tenant or scope from an untrusted request field.
 _OUTCOME_SCOPE = "authenticated-gateway"
@@ -187,7 +188,7 @@ def _parse_request_id(value: Any) -> str | None:
     if type(value) in (int, float) and -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER:
         if int(value) == value:
             value = str(int(value))
-    if not isinstance(value, str) or not re.fullmatch(r"[!-~]{1,256}", value):
+    if not isinstance(value, str) or not _REQUEST_ID.fullmatch(value):
         raise ValueError("request_id must be a visible ASCII string of at most 256 characters or a safe integer")
     return value
 
@@ -349,16 +350,30 @@ class _Handler(BaseHTTPRequestHandler):
         if self.server.verbose:
             super().log_message(fmt, *args)
 
-    def _send(self, status: int, obj: Mapping[str, Any],
-              extra_headers: Mapping[str, str] | None = None,
-              content_type: str = "application/json") -> None:
+    def _send(self, status: int, obj: Mapping[str, Any], *,
+              content_type: str = "application/json",
+              include_capabilities: bool = False,
+              request_id: str | None = None) -> None:
+        # http.server.send_header does not reject response splitting. Keep
+        # header names fixed and enforce the request-ID contract at the wire
+        # boundary as well as at input preflight. Never silently rewrite an
+        # opaque identifier: an unexpected unsafe value is an internal error.
+        header_request_id = None
+        if request_id is not None:
+            if not isinstance(request_id, str):
+                return self._send(500, {"error": "invalid response header"})
+            header_request_id = request_id.replace("\r", "").replace("\n", "")
+            if header_request_id != request_id or not _REQUEST_ID.fullmatch(header_request_id):
+                return self._send(500, {"error": "invalid response header"})
         body = (json.dumps(obj).encode("utf-8")
                 if content_type == "application/json" else str(obj).encode("utf-8"))
         self.send_response(status)
         self.send_header("content-type", content_type)
         self.send_header("content-length", str(len(body)))
-        for k, v in (extra_headers or {}).items():
-            self.send_header(k, v)
+        if include_capabilities:
+            self.send_header(CAPABILITY_HEADER, ",".join(self.server.capabilities))
+        if header_request_id is not None:
+            self.send_header("X-Request-Id", header_request_id)
         self.end_headers()
         self.wfile.write(body)
 
@@ -553,9 +568,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(422, {"error": "unroutable"})
         except Exception:
             return self._send(500, {"error": "affinity_error"})
-        return self._send(200, result, extra_headers={
-            "X-Request-Id": rid, CAPABILITY_HEADER: ",".join(self.server.capabilities),
-        })
+        return self._send(200, result, include_capabilities=True, request_id=rid)
 
     def _feedback_affinity(self, payload: Mapping[str, Any]) -> None:
         coordinator = self.server.affinity_coordinator
@@ -575,7 +588,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._send(500, {"error": "affinity_error"})
         return self._send(200, {**receipt.to_payload(), "learning_applied": False},
-                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+                          include_capabilities=True)
 
     def _final_affinity(self, payload: Mapping[str, Any]) -> None:
         coordinator = self.server.affinity_coordinator
@@ -601,7 +614,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception:
             return self._send(500, {"error": "affinity_error"})
         return self._send(200, result,
-                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+                          include_capabilities=True)
 
     def _decide_v2(self, payload: Mapping[str, Any]) -> None:
         ledger = self.server.outcome_ledger
@@ -646,9 +659,7 @@ class _Handler(BaseHTTPRequestHandler):
         return self._send(200, {
             **decision.to_payload(), "request_id": rid,
             "decision_id": issued.decision_id, "session_learning": False,
-        }, extra_headers={
-            "X-Request-Id": rid, CAPABILITY_HEADER: ",".join(self.server.capabilities),
-        })
+        }, include_capabilities=True, request_id=rid)
 
     def _feedback_v2(self, payload: Mapping[str, Any]) -> None:
         ledger = self.server.outcome_ledger
@@ -669,7 +680,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(exc.status, {"error": exc.code})
         # Never imply durable or final-served learning from a single attempt.
         return self._send(200, {**receipt.to_payload(), "learning_applied": False},
-                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+                          include_capabilities=True)
 
     def _feedback_final_v2(self, payload: Mapping[str, Any]) -> None:
         ledger = self.server.outcome_ledger
@@ -697,7 +708,7 @@ class _Handler(BaseHTTPRequestHandler):
         # Final-served authority is recorded, but stateless v2 does not have a
         # bound session generation. No pin, affinity, cost or health update.
         return self._send(200, {**receipt.to_payload(), "learning_applied": False},
-                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+                          include_capabilities=True)
 
     def _apply(self, req: RoutingRequest, usage: Usage | None,
                request_id: str | None) -> Mapping[str, Any]:
@@ -735,10 +746,7 @@ class _Handler(BaseHTTPRequestHandler):
         except RuntimeError as exc:  # every candidate filtered out
             return self._send(422, {"error": ("unroutable"
                 if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
-        headers = {CAPABILITY_HEADER: ",".join(self.server.capabilities)}
-        if request_id is not None:
-            headers["X-Request-Id"] = request_id
-        return self._send(200, decision, extra_headers=headers)
+        return self._send(200, decision, include_capabilities=True, request_id=request_id)
 
     def _decide_batch(self, payload: Mapping[str, Any]) -> None:
         requests = payload.get("requests")
@@ -760,7 +768,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(422, {"error": ("unroutable"
                 if self.server.router.identity.scheme == CANONICAL_V2 else str(exc))})
         return self._send(200, {"decisions": decisions},
-                          extra_headers={CAPABILITY_HEADER: ",".join(self.server.capabilities)})
+                          include_capabilities=True)
 
 
 class _Sidecar(ThreadingHTTPServer):

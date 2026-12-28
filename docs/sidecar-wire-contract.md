@@ -101,8 +101,11 @@ Legacy `observed_usage` has these precise semantics:
 The batch form is `{"requests": [payload, ...]}` (1–256 items); it returns
 `{"decisions": [decision, ...]}` in input order. Both runtimes preflight
 payload shapes and usage counters for the complete batch before updating state.
-Malformed requests return 400; no eligible selection returns 422; a batch is
-not a storage transaction. A 422 from a later item can leave the successful
+Malformed requests return 400; no eligible selection returns 422. The Node
+v1 sidecar returns bounded, explicit validation guidance or a generic
+`{"error":"internal error"}` (500) for unexpected decision or persistence failures,
+rather than returning internal exceptions, paths or stack traces. A batch is
+not a storage transaction. A 422 or internal failure from a later item can leave the successful
 prefix's decision, feedback, and durable snapshot effects in place. Do not
 replay the whole batch to recover from an ambiguous response. Each successful
 row is saved when the sidecar has a configured state file.

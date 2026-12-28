@@ -10,6 +10,14 @@
 import { hash16 } from "./hash.js";
 import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, canonicalDigest, canonicalEncode, type IdentityConfig } from "./canonical_identity.js";
 
+/** Explicit caller-validation failures. Only publicMessage is deliberately
+ * safe for an HTTP client; Error.message remains useful for SDK callers. */
+export class RequestValidationError extends Error {
+  constructor(public readonly publicMessage: string, detail = publicMessage) {
+    super(detail);
+  }
+}
+
 // --------------------------------------------------------------------------- //
 // Enums
 // --------------------------------------------------------------------------- //
@@ -239,13 +247,13 @@ export class RoutingRequest {
   static fromPayload(obj: Record<string, any>, identity: IdentityConfig = DEFAULT_IDENTITY): RoutingRequest {
     const rawMessages = obj.messages;
     if (!Array.isArray(rawMessages) || rawMessages.length === 0) {
-      throw new Error("payload needs a non-empty 'messages' array");
+      throw new RequestValidationError("payload needs a non-empty 'messages' array");
     }
     if (identity.scheme === CANONICAL_V2 && rawMessages.some((m: any) =>
         typeof m !== "object" || m === null || Array.isArray(m)
         || ("role" in m && typeof m.role !== "string")
         || ("content" in m && typeof m.content !== "string" && !Array.isArray(m.content)))) {
-      throw new Error("canonical identity messages require JSON roles and content");
+      throw new RequestValidationError("canonical identity messages require JSON roles and content");
     }
     const messages = rawMessages.map(
       (m: any) => new Message(String(m.role ?? "user"), m.content ?? ""),
@@ -288,21 +296,21 @@ function validPairId(value: unknown): value is string {
 
 export function validateAllowedPairShape(value: unknown): asserts value is readonly AllowedPair[] | undefined {
   if (value === undefined) return;
-  if (!Array.isArray(value)) throw new Error("constraints.allowed_pairs must be an array");
+  if (!Array.isArray(value)) throw new RequestValidationError("constraints.allowed_pairs must be an array");
   for (const pair of value) {
     if (!pair || typeof pair !== "object" || Array.isArray(pair)
       || !validPairId(pair.modelId) || !validPairId(pair.backendId)) {
-      throw new Error("allowed_pairs must contain non-empty model/backend IDs");
+      throw new RequestValidationError("allowed_pairs must contain non-empty model/backend IDs");
     }
   }
 }
 
 function allowedPairsFromPayload(raw: unknown): readonly AllowedPair[] {
-  if (!Array.isArray(raw)) throw new Error("constraints.allowed_pairs must be an array");
+  if (!Array.isArray(raw)) throw new RequestValidationError("constraints.allowed_pairs must be an array");
   const pairs = raw.map((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)
       || Object.keys(item).length !== 2 || !("model_id" in item) || !("backend_id" in item)) {
-      throw new Error("allowed_pairs items must contain model_id and backend_id");
+      throw new RequestValidationError("allowed_pairs items must contain model_id and backend_id");
     }
     return { modelId: item.model_id, backendId: item.backend_id };
   });
@@ -316,7 +324,7 @@ function workloadFromName(value: unknown): WorkloadClass | null {
     ? (value as WorkloadClass)
     : null;
   if (value.length > 0 && hit === null) {
-    throw new Error(`unknown workload ${JSON.stringify(value)}`);
+    throw new RequestValidationError("unknown workload", `unknown workload ${JSON.stringify(value)}`);
   }
   return hit;
 }

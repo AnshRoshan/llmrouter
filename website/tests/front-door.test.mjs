@@ -44,20 +44,49 @@ test("site assets are local, Pages-relative, and independently cacheable", () =>
   assert.match(demo, /route3DSetSelected/);
 });
 
-function textContent(source) {
-  return source.replace(/<[^>]*>/g, "").replace(/&(?:amp|lt|gt|quot|#39);/g,
-    m => ({"&amp;":"&","&lt;":"<","&gt;":">","&quot;":'"',"&#39;":"'"}[m]));
+// The install examples use literal command text and flat syntax-highlight
+// spans. Validate that small grammar, rather than trying to sanitize HTML.
+function quickstartCommandText(source) {
+  const tokens = /<span class="(?:w|nb)">([^<>&]+)<\/span>|([^<>&]+)/gy;
+  let consumed = 0;
+  const parts = [];
+  for (const token of source.matchAll(tokens)) {
+    consumed += token[0].length;
+    parts.push(token[1] ?? token[2]);
+  }
+  assert.equal(consumed, source.length, "unexpected quickstart code markup");
+  return parts.join("");
 }
 
+test("quickstart code parser accepts only literal text and flat highlight spans", () => {
+  assert.equal(quickstartCommandText('git<span class="w"> </span>clone\n<span class="nb">cd</span> repo'),
+    "git clone\ncd repo");
+  for (const invalid of [
+    'git<<span class="w"> </span>>clone',
+    'git<span class="w"><span class="nb"> </span></span>clone',
+    'git<span class="w" hidden> </span>clone',
+    'git<span class="w"> clone',
+    'git </span>clone',
+    'git <script>ignored</script>clone',
+    'git <!-- ignored -->clone',
+    'git &lt;span class="w"&gt;clone',
+  ]) {
+    assert.throws(() => quickstartCommandText(invalid), /unexpected quickstart code markup/);
+  }
+});
+
 test("source-first install controls reference the exact visible code", () => {
+  const commands = {
+    pip: ["cd llmrouter", "python -m pip install ./llmrouter"],
+    npm: ["cd llmrouter/npm/llmrouter", "npm ci", "npm run build"],
+  };
   for (const panel of ["pip","npm"]) {
     const codeId = "clip-" + panel;
     assert.match(html, new RegExp('data-clip="' + codeId + '"'));
-    const code = html.match(new RegExp('<code id="' + codeId + '">([\\s\\S]*?)</code>'))[1];
-    const visible = textContent(code).trim();
-    assert.ok(visible.startsWith("git clone https://github.com/AnshRoshan/llmrouter.git\n"));
-    assert.ok(panel === "pip" ? visible.includes("python -m pip install ./llmrouter") :
-      visible.includes("cd llmrouter/npm/llmrouter\nnpm ci\nnpm run build"));
+    const code = html.match(new RegExp('<code id="' + codeId + '">([\\s\\S]*?)</code>'));
+    assert.ok(code, "missing quickstart code block " + codeId);
+    assert.equal(quickstartCommandText(code[1]),
+      ["git clone https://github.com/AnshRoshan/llmrouter.git", ...commands[panel]].join("\n"));
   }
   assert.match(script, /document\.getElementById\(b\.dataset\.clip\)\.textContent/);
 });
