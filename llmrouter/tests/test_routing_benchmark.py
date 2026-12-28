@@ -4,9 +4,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 BASE = Path(__file__).resolve().parents[1]
 SCRIPT = BASE / "eval/routing/benchmark.py"
 ROWS = BASE / "tests/fixtures/routing-benchmark.json"
+REFUSED = json.loads((BASE / "tests/fixtures/routing-benchmark-refused.json").read_text(encoding="utf-8"))
 
 
 def run(*args):
@@ -26,7 +29,9 @@ def test_smoke_reports_every_case_and_the_pairs_node_chooses():
     assert report["rows"] == json.loads(ROWS.read_text(encoding="utf-8"))
 
 
-def test_iterations_below_one_are_refused():
-    result = run("--iterations", "0")
+@pytest.mark.parametrize("option", ["--iterations", "--warmup"])
+@pytest.mark.parametrize("value", REFUSED)
+def test_a_count_out_of_range_is_refused_before_any_measurement(option, value):
+    result = run(f"{option}={value}")
     assert (result.returncode, result.stdout) == (2, "")
-    assert "must be at least 1" in result.stderr
+    assert "must be a whole number from 1 to 10000" in result.stderr

@@ -11,10 +11,11 @@ import {
 } from "../../../npm/llmrouter/dist/index.js";
 
 const WORKLOADS = ["agent", "chat", "rag", "batch", "code", "vision", "unknown"];
+const MAX_DECISIONS = 10000; // per row, as in benchmark.py
 const USAGE = `usage: benchmark.mjs [--iterations N] [--warmup N] [--json]
 
-  --iterations N  timed decisions per row (default 500)
-  --warmup N      untimed decisions before them (default 50)
+  --iterations N  timed decisions per row, 1 to ${MAX_DECISIONS} (default 500)
+  --warmup N      untimed decisions before them, 1 to ${MAX_DECISIONS} (default 50)
   --json          print the report as JSON`;
 
 /** `pairs` eligible pairs: every model on every backend. */
@@ -55,7 +56,7 @@ function measure(work, name, pairs, mode, iterations, warmup) {
   if (decision.candidates.length !== pairs || decision.reusedSession !== (mode === "warm")) {
     throw new Error(`${name}/${pairs}/${mode}: the workload does not exercise this case`);
   }
-  const middle = iterations >> 1;
+  const middle = Math.floor(iterations / 2);
   const p50 = iterations % 2 ? samples[middle] : (samples[middle - 1] + samples[middle]) / 2;
   return {
     case: name, eligible_pairs: pairs, mode,
@@ -65,9 +66,9 @@ function measure(work, name, pairs, mode, iterations, warmup) {
   };
 }
 
-function positive(name, text) {
-  const value = Number(text);
-  if (!/^\d+$/.test(text) || !Number.isSafeInteger(value) || value < 1) throw new Error(`--${name} must be at least 1`);
+function count(name, text) {
+  const value = /^\d{1,9}$/.test(text) ? Number(text) : 0;
+  if (value < 1 || value > MAX_DECISIONS) throw new Error(`--${name} must be a whole number from 1 to ${MAX_DECISIONS}`);
   return value;
 }
 
@@ -84,7 +85,7 @@ function options() {
       process.exit(0);
     }
     return {
-      iterations: positive("iterations", values.iterations), warmup: positive("warmup", values.warmup), json: values.json,
+      iterations: count("iterations", values.iterations), warmup: count("warmup", values.warmup), json: values.json,
     };
   } catch (error) {
     console.error(`${USAGE}\n\n${error.message}`);

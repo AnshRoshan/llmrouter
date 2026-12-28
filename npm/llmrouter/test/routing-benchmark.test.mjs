@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("../../../llmrouter/eval/routing/benchmark.mjs", import.meta.url));
 const rows = new URL("../../../llmrouter/tests/fixtures/routing-benchmark.json", import.meta.url);
+const refused = new URL("../../../llmrouter/tests/fixtures/routing-benchmark-refused.json", import.meta.url);
 const run = (...args) => spawnSync(process.execPath, [script, ...args], { encoding: "utf8", timeout: 60_000 });
 
 test("smoke reports every case and the pairs Python chooses", () => {
@@ -23,8 +24,12 @@ test("smoke reports every case and the pairs Python chooses", () => {
   assert.deepEqual(untimed, JSON.parse(readFileSync(rows, "utf8")));
 });
 
-test("iterations below one are refused", () => {
-  const result = run("--iterations", "0");
-  assert.deepEqual([result.status, result.stdout], [2, ""]);
-  assert.match(result.stderr, /must be at least 1/);
+test("a count out of range is refused before any measurement", () => {
+  for (const option of ["--iterations", "--warmup"]) {
+    for (const value of JSON.parse(readFileSync(refused, "utf8"))) {
+      const result = run(`${option}=${value}`);
+      assert.deepEqual([result.status, result.stdout], [2, ""], `${option}=${value}`);
+      assert.match(result.stderr, /must be a whole number from 1 to 10000/);
+    }
+  }
 });

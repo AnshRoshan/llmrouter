@@ -17,6 +17,7 @@ from llmrouter import Message, Router, RoutingRequest, WorkloadResolver  # noqa:
 from llmrouter.fleet_config import parse_fleet  # noqa: E402
 
 WORKLOADS = ("agent", "chat", "rag", "batch", "code", "vision", "unknown")
+MAX_DECISIONS = 10000  # per row, as in benchmark.mjs
 
 
 def fleet(work, pairs):
@@ -67,17 +68,19 @@ def measure(work, case, pairs, mode, iterations, warmup):
     }
 
 
-def positive(text):
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
+def count(text):
+    value = int(text) if text.isascii() and text.isdigit() and len(text) < 10 else 0
+    if not 1 <= value <= MAX_DECISIONS:
+        raise argparse.ArgumentTypeError(f"must be a whole number from 1 to {MAX_DECISIONS}")
     return value
 
 
 def main(argv=None):
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("--iterations", type=positive, default=500, help="timed decisions per row (default 500)")
-    args.add_argument("--warmup", type=positive, default=50, help="untimed decisions before them (default 50)")
+    args.add_argument("--iterations", type=count, default=500,
+                      help=f"timed decisions per row, 1 to {MAX_DECISIONS} (default 500)")
+    args.add_argument("--warmup", type=count, default=50,
+                      help=f"untimed decisions before them, 1 to {MAX_DECISIONS} (default 50)")
     args.add_argument("--json", action="store_true", help="print the report as JSON")
     opt = args.parse_args(argv)
     work = json.loads((HERE / "workload.json").read_text(encoding="utf-8"))
