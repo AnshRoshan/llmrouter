@@ -568,7 +568,7 @@ class Router:
         # sends the caller debugging their provider instead of their setup.
         if self.transport is None and not self._adapters:
             raise ConfigurationError(
-                "no transport configured — install llmrouter[http] and pass an "
+                "no transport configured — install llmprism[http] and pass an "
                 "httpx.AsyncClient, or use Router.decide() for pure routing"
             )
 
@@ -817,7 +817,7 @@ class Router:
             raise ConfigurationError("selected model/backend pair is not allowed")
         if self.transport is None:
             raise ConfigurationError(
-                "no transport configured — install llmrouter[http] and pass an "
+                "no transport configured — install llmprism[http] and pass an "
                 "httpx.AsyncClient, or use Router.decide() for pure routing"
             )
         adapter = self._adapters.get(backend.backend_id) or adapter_for(backend.backend_id)
