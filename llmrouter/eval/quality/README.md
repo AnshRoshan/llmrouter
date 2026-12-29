@@ -156,6 +156,82 @@ Exit 0 means the inputs were valid, even if evidence is partial or a score is
 undefined; exit 2 means invalid input and no report. Model selection,
 checkpoint formats, training and all existing routing contracts are unchanged.
 
+## Can missing judgments reverse the measured difference?
+
+The default audit describes the two forecasts on the same labeled subset.
+Even high apparent coverage is not proof that the missing outcomes resemble
+the observed ones. To additionally bound the effect of the missing judgments
+*on the exact frozen declared cases*, opt in:
+
+```sh
+python -ISB llmrouter/eval/quality/audit.py \
+  llmrouter/eval/quality/example.manifest.synthetic.json \
+  llmrouter/eval/quality/example.checkpoint.synthetic.json \
+  llmrouter/eval/quality/example.partial-labels.synthetic.json \
+  --missing-outcome-sensitivity
+```
+
+This uses the same invented eight-case manifest and checkpoint as the first
+example, but the synthetic adjudicator supplies only four known binary
+judgments, one explicit unknown and three absent judgments. The known
+judgments are all favorable to the deployed heuristic. The distinct opt-in
+report schema `llmrouter-quality-audit-sensitivity-v1` retains the audit's
+existing coverage, metrics, provenance and predicted scores and adds
+`brier_delta_sensitivity` to the overall and model/workload summaries. The
+default report schema and output remain unchanged.
+
+| Invented outcome coverage | Labeled-only Brier delta | Expected-cohort delta interval |
+| --- | ---: | ---: |
+| Complete matched fixture | −.0625 | [−.0625, −.0625] |
+| Partial fixture (4/8) | −.1875 | [−.1875, +.0625] |
+| Complete adverse fixture | +.1875 | [+.1875, +.1875] |
+
+Delta is **deployed minus prior**, so negative values indicate lower Brier
+loss on those declared cases. In the partial example the deployed score
+looks better on the observed rows, but it could be worse on the full cohort.
+No missing outcome is imputed or reported as an observation.
+
+For each observed binary outcome `y`, the paired loss difference is
+`(deployed − y)² − (prior − y)²`. Both forecasts must face the *same*
+judgment. For an unknown outcome, the minimum and maximum of that expression
+for `y = 0` and `y = 1` are its attainable paired bounds. Averaging all lower
+and all upper endpoints gives the sharp interval over every binary
+completion. The arithmetic uses exact ratios of the supplied binary64 scores;
+reported JSON endpoints are rounded to binary64.
+
+- `row_weighted`: the interval uses equal weight for every declared case,
+  including unknowns.
+- `group_balanced`: every declared group has equal weight, then every
+  declared row within it has equal weight. A wholly unlabeled group is still
+  part of the full-cohort bound. The descriptive `labeled_only_delta` for
+  each weighting uses the labeled subset's own denominators instead; it is
+  null with no known judgments.
+- `paired_score_rows` and `paired_score_groups`: all these cases must have
+  a valid prior and deployed score under the existing strict manifest and
+  checkpoint validation. Missing priors, unsupported or invalid predictions
+  fail with no report, rather than receiving an artificial bound. A valid
+  prior fallback (no head or zero support) is a scored pair with equal
+  forecasts. With equal scores throughout, bounds are zero even with no
+  known judgments: that says nothing about actual quality.
+- Complete labeling collapses the interval to the labeled-only delta. With
+  partial coverage it gives the extrema over all assignments of binary
+  judgments to the unknown rows, without a missing-at-random assumption.
+  Constraints between unknown judgments are not modeled; if assignments
+  are dependent, the interval may be conservative.
+
+Only Brier differences are bounded. Log loss may be infinite at incorrect
+exact certainty, and the difference of two infinite losses is undefined.
+The existing observed log-loss diagnostics remain unchanged; no log-loss
+sensitivity bound is inferred or epsilon-clipped.
+
+These are **finite-cohort sensitivity bounds**, not confidence intervals,
+generalization bounds, a causal comparison of route policies, or evidence
+of calibrated probabilities. They cannot correct selected-route bias, missing
+cases or model/workload strata outside the manifest, forged evaluator
+provenance, or unrepresentative held-out groups. No checkpoint fitting,
+recommendation, promotion, or runtime change occurs. The existing strict
+manifest hash and training/evaluation group separation checks still apply.
+
 Methodological background: [Gneiting and Raftery on proper scoring rules](https://stat.uw.edu/research/tech-reports/strictly-proper-scoring-rules-prediction-and-estimation),
 [Guo et al. on calibration](https://proceedings.mlr.press/v70/guo17a.html),
 [Dimitriadis et al. on the instability of reliability binning](https://pmc.ncbi.nlm.nih.gov/articles/PMC7923594/),
