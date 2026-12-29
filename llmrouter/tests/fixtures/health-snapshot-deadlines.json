@@ -28,6 +28,19 @@
     {"id": "half-open-rebased", "failures": 5, "retry": null, "saved": 1002, "restored": 20, "open_age": 1, "rate_age": 0, "marker": false, "open": 19, "rate": 0, "route": "a", "half_open": true},
     {"id": "exact-deadline", "failures": 5, "retry": null, "saved": 1001, "restored": 20, "open_age": 0, "rate_age": 0, "marker": true, "open": 20, "rate": 0, "route": "a", "half_open": true}
   ],
+  "backoff_cases": [
+    {"failures": 4, "next_backoff": 1},
+    {"failures": 5, "next_backoff": 2},
+    {"failures": 6, "next_backoff": 4},
+    {"failures": 7, "next_backoff": 8},
+    {"failures": 8, "next_backoff": 16},
+    {"failures": 9, "next_backoff": 32},
+    {"failures": 10, "next_backoff": 60},
+    {"failures": 11, "next_backoff": 60},
+    {"failures": 1027, "next_backoff": 60},
+    {"failures": 1028, "next_backoff": 60},
+    {"failures": 11, "restored_failures": 1000000, "next_backoff": 60}
+  ],
   "malformed_fields": [
     {"open_until_age": "-1"},
     {"rate_limited_until_age": true},
