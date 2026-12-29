@@ -49,3 +49,69 @@ events. No real quota reset is detected by the Router, and eligibility restored
 by a gateway is not a mandatory switch-back. A gateway-specific comparison
 must independently capture actual attempts and served outcomes before drawing
 conclusions about a deployment.
+
+## Does returning to A actually save a cache write?
+
+From a **source checkout** (Python 3.10+, no install or keys):
+
+```sh
+python -ISB llmrouter/eval/trials/cache_return.py
+python -ISB llmrouter/eval/trials/cache_return.py --json
+```
+
+The [built-in v1 workload](cache-return-v1.json) holds quality assumptions and
+the host-eligible pairs fixed **across arms**, not across turns. Each arm starts
+with its own virtual cache. A/B each name a distinct synthetic model/backend;
+A starts warm, B cold. An identical 100,000-token prefix is cacheable on both.
+A read/write costs $0.30/$3.75 per million tokens; B costs $0.10/$1.25.
+Only the prefix is charged. These are fictional dollars, not observed spend,
+whole-task cost, physical KV measurements or real quality/latency.
+
+| Scenario | What changes | Fictional prefix cost |
+| --- | --- | --- |
+| Always eligible | Fixed A reads on all four turns | $0.120 |
+| Both retained | Only A can serve turns 1–2, only B turn 3, either turn 4 | Returning to A costs $0.215; **staying on warm B costs less: $0.195** |
+| Only A retained | B's eviction is reported before turn 4 | Evidence-guided A costs $0.215 vs B $0.310 |
+| A evicted / expired | A must write again on return | A,A,B,A costs $0.560 |
+| Partial A prefix | A can read 60k and must write 40k | $0.168 on return, $0.353 for the sequence |
+| Hidden eviction | B's eviction is reported, A's isn't | Evidence-guided A wrongly assumes warmth: $0.560 vs B $0.310 |
+
+The full report includes failed attempts with unknown or explicitly zero charges.
+No automatic retries. An abstention makes no attempt. Neither is a completed task;
+a missing charge makes the run total unknown. Never rank an incomplete task as a
+cheaper success.
+
+**What the arms do.** Fixed A abstains if A is ineligible. Prefer A falls back to
+B when A is ineligible. The nominal arm chooses the lowest cold-write price.
+The recorded-router arm actually calls the source checkout's Python
+`Router.decide` and `note_decision` with identical allowed pairs, constant
+fictional quality/latency and a stable synthetic system prefix (4 ASCII characters
+per estimated token). It receives the expected gap, not the simulation's cache
+state. Its session lives in this short process; the fixture clock does not
+advance the SDK's monotonic session clock. Its prediction is not an execution
+receipt. Only the synthetic host models the attempt and reports a charge.
+The experimental arm minimizes the *next* prefix charge using timely evidence,
+planning a full write when evidence is missing. No production policy changes.
+
+**Reading the fixture.** A scheduled turn is `[seconds, eligible routes]`. A
+cache event is `[observation time, route, matching tokens, acceptance time]`:
+it changes virtual residency at observation time, but a policy can only see
+the report after acceptance (null means never). Events sharing a route and
+timestamp are not used. A successful virtual attempt refreshes the full prefix
+for 300 seconds and is reported immediately; a failed attempt does not. An
+expired or absent observation is *unknown*; a fresh zero is a known cold cache.
+The report embeds the workload and uses integer nano-USD for exact arithmetic.
+
+**Delayed reports.** The snapshot control compares a matching refresh on A at
+t=240 reported at 245 or 305, versus no refresh. At t=301 only the early arm
+can use it ($0.030 vs cold B's $0.125). The delayed and no-refresh views are
+identical; choosing A *would* cost $0.030 or $0.375 respectively. Both the
+cold and optimistic full-warm planning assumptions give indistinguishable
+picks across those two worlds, although the assumptions can disagree with each
+other. Snapshots execute nothing. The t=305 report ages from 240, expiring at
+540, not 605. Inspecting an earlier snapshot does not renew it.
+
+The [hand-calculated ledger](../../tests/fixtures/cache-return-oracle-v1.json)
+is read only by the [CLI regression](../../tests/test_cache_return_trial.py),
+not by the simulator. This is a bounded [#162](https://github.com/AnshRoshan/llmrouter/issues/162)
+trial, **not** the general policy lab, a cross-runtime comparison or a live gateway benchmark.
