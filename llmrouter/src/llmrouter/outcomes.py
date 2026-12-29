@@ -193,6 +193,34 @@ class IssuedDecision:
     learning_ref: str | None = None
 
 
+def _normalize_pairs(planned: RoutePair, authorized_pairs: Sequence[RoutePair],
+                     max_pairs: int) -> tuple[RoutePair, tuple[RoutePair, ...]]:
+    """One bounded, detached snapshot of the exact authorized pairs."""
+    if not isinstance(planned, RoutePair) or not isinstance(authorized_pairs, Sequence):
+        raise _bad("invalid_plan")
+    # A caller's mutable sequence could change between passes. Store fresh
+    # base RoutePair values, not references to a sequence or pair subclasses.
+    snapshot = tuple(islice(authorized_pairs, max_pairs + 1))
+    if (not 0 < len(snapshot) <= max_pairs
+            or any(not isinstance(pair, RoutePair) for pair in snapshot)):
+        raise _bad("invalid_plan")
+    planned = RoutePair(planned.model_id, planned.backend_id)
+    allowed = tuple(dict.fromkeys(RoutePair(pair.model_id, pair.backend_id) for pair in snapshot))
+    if planned not in allowed:
+        raise _bad("invalid_plan")
+    return planned, allowed
+
+
+def _normalize_feedback(feedback: FeedbackEvent | Mapping[str, Any]) -> FeedbackEvent:
+    # Revalidate typed instances so constructors cannot bypass the strict
+    # wire parser or preserve unknown provider response fields.
+    try:
+        obj = feedback.to_payload() if isinstance(feedback, FeedbackEvent) else feedback
+    except (AttributeError, TypeError, ValueError):
+        raise _bad() from None
+    return FeedbackEvent.from_payload(obj)
+
+
 @dataclass(frozen=True)
 class FeedbackReceipt:
     decision: IssuedDecision
@@ -378,21 +406,7 @@ class OutcomeLedger:
         request_id = _opaque(request_id)
         if learning_ref is not None:
             _opaque(learning_ref)
-        if not isinstance(planned, RoutePair) or not isinstance(authorized_pairs, Sequence):
-            raise _bad("invalid_plan")
-        # Take one bounded snapshot before validating/normalizing. A caller's
-        # mutable sequence could change between a length check, validation
-        # pass and another iteration. Store fresh base RoutePair values, not
-        # references to a supplied sequence or pair subclasses.
-        snapshot = tuple(islice(authorized_pairs, self._max_pairs + 1))
-        if (not 0 < len(snapshot) <= self._max_pairs
-                or any(not isinstance(pair, RoutePair) for pair in snapshot)):
-            raise _bad("invalid_plan")
-        planned = RoutePair(planned.model_id, planned.backend_id)
-        allowed = tuple(dict.fromkeys(RoutePair(pair.model_id, pair.backend_id)
-                                      for pair in snapshot))
-        if planned not in allowed:
-            raise _bad("invalid_plan")
+        planned, allowed = _normalize_pairs(planned, authorized_pairs, self._max_pairs)
         with self._lock:
             now = self._read_clock()
             self._prune(now)
@@ -419,13 +433,7 @@ class OutcomeLedger:
         learning. A failed application of a fresh receipt is not replayed.
         """
         scope_tag = self._scope_tag(scope)
-        # Revalidate typed instances so constructors cannot bypass the strict
-        # wire parser or preserve unknown provider response fields.
-        try:
-            obj = feedback.to_payload() if isinstance(feedback, FeedbackEvent) else feedback
-        except (AttributeError, TypeError, ValueError):
-            raise _bad() from None
-        event = FeedbackEvent.from_payload(obj)
+        event = _normalize_feedback(feedback)
         with self._lock:
             self._prune(self._read_clock())
             entry = self._entries.get(event.decision_id)
