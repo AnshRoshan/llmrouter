@@ -77,3 +77,50 @@ through the real CLI in `llmrouter/tests/test_quality_challenger.py`.
   changes. External evidence is refused in this version. A real quality claim
   would require independently collected, representative, authorized judgments
   with a stable rubric and a genuinely untouched external cohort.
+
+## Can a favorable result depend on just one task group?
+
+Even the fully labeled, eight-group invented test example above is fragile.
+After the same fit and seal, optionally append a flag to the **evaluate**
+command (same checkpoint, manifests, seal and labels):
+
+```sh
+python -IB challenger.py evaluate "$p-checkpoint.synthetic.json" \
+  "$p-cal-manifest.synthetic.json" "$p-cal-labels.synthetic.json" \
+  "$p-test-manifest.synthetic.json" "$seal" "$p-test-labels.synthetic.json" \
+  --group-deletion-sensitivity
+```
+
+The separately versioned `llmrouter-quality-challenger-group-deletion-v1`
+report retains every original metric and missing-outcome bound, and adds
+`group_deletion_sensitivity`. For each of the two comparisons
+(challenger minus prior and challenger minus deployed Brier), it reports:
+
+* `full_cohort_delta` on all declared test cases.
+* `one_group_omitted_lower` and `one_group_omitted_upper`, the minimum and
+  maximum deltas after omitting **exactly one** declared task group at a time.
+  The row-weighted variant averages all remaining rows equally. The
+  group-balanced variant first averages rows separately inside each remaining
+  group, then weights those groups equally.
+* Counts of group omissions yielding negative, zero and positive deltas.
+  Lower Brier is better on those retained invented cases. The arithmetic
+  and sign counts use exact ratios of the existing binary64 forecasts; the
+  JSON numerical deltas are rounded to binary64. No group IDs are output.
+
+Here the full challenger-minus-deployed delta is **−.0225**. Omitting either
+of two distinct single-case task groups reverses its sign; the retained
+seven-group delta is **+.0096428571**. The other six omissions give
+**−.0332142857**. All eight original judgments remain in the primary report.
+This is a deterministic stress diagnostic, even though missing-judgment
+bounds collapse to a point when all judgments are known.
+
+The additional report explicitly abstains if there is no fitted challenger,
+if any declared test label is absent or unknown, or if fewer than two task
+groups were declared. Incomplete judgments remain subject to the original
+missing-outcome sensitivity analysis. Neither the original fit nor its
+seal changes; the test predictions are never refitted, tuned, or selectively
+discarded. The omission range is not a confidence interval, an estimate of
+generalization, a license to exclude inconvenient outcomes, or evidence that
+task groups are independent. It describes sensitivity to this one specific
+perturbation of the fixed synthetic cohort. It cannot authorize promotion,
+calibrated probability, or an automatic routing quality floor.

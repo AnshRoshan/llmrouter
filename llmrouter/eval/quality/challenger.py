@@ -16,6 +16,7 @@ import audit
 METHOD = "single-slice-prior-deployed-eighths-v1"
 SEAL = "llmrouter-quality-challenger-seal-v1"
 REPORT = "llmrouter-quality-challenger-report-v1"
+GROUP_DELETION_REPORT = "llmrouter-quality-challenger-group-deletion-v1"
 DENOMINATOR = 8
 
 
@@ -83,6 +84,63 @@ def prepare(args):
     return seal, model, test, test_cards, test_cases
 
 
+def single_group_deletion(rows, baseline):
+    """Paired finite-cohort Brier differences after each possible one-group deletion."""
+    groups = defaultdict(list)
+    for row in rows:
+        audit.require(type(row["outcome"]) is int and row["outcome"] in (0, 1)
+                      and audit.unit(row.get("challenger_score")) and audit.unit(row.get(baseline)),
+                      "group deletion requires paired valid scores and known binary judgments")
+        y = row["outcome"]
+        challenger, reference = Fraction(row["challenger_score"]), Fraction(row[baseline])
+        groups[row["group_id"]].append((challenger - y) ** 2 - (reference - y) ** 2)
+    audit.require(len(groups) >= 2, "group deletion requires at least two declared groups")
+
+    # Aggregate once, then subtract the deleted group's contribution. Every
+    # remaining case has equal row weight; every remaining group has equal
+    # group weight and its own fixed per-case mean. Never refit the challenger.
+    totals = [(len(values), sum(values)) for values in groups.values()]
+    group_means = [total / count for count, total in totals]
+    total = sum(value for _, value in totals)
+    total_group_mean = sum(group_means)
+    row_delta = [(total - value) / (len(rows) - count) for count, value in totals]
+    group_delta = [(total_group_mean - value) / (len(groups) - 1) for value in group_means]
+
+    def export(full, omitted):
+        # Sign counts use exact binary64 ratios, before rounding report numbers.
+        return {"full_cohort_delta": float(full),
+                "one_group_omitted_lower": float(min(omitted)),
+                "one_group_omitted_upper": float(max(omitted)),
+                "negative_delta_omissions": sum(value < 0 for value in omitted),
+                "zero_delta_omissions": sum(value == 0 for value in omitted),
+                "positive_delta_omissions": sum(value > 0 for value in omitted)}
+
+    return {"row_weighted": export(total / len(rows), row_delta),
+            "group_balanced": export(total_group_mean / len(groups), group_delta)}
+
+
+def group_deletion_sensitivity(rows, fitted):
+    """Opt-in stress diagnostic, only on the complete frozen synthetic test cohort."""
+    group_count = len({row["group_id"] for row in rows})
+    known = sum(row["outcome"] is not None for row in rows)
+    reasons = []
+    if not fitted:
+        reasons.append("no_fitted_challenger")
+    if known != len(rows):
+        reasons.append("incomplete_test_labels")
+    if group_count < 2:
+        reasons.append("too_few_declared_test_groups")
+    return {"target": "frozen_declared_synthetic_test_cohort_only",
+            "perturbation": "omit_exactly_one_declared_task_group",
+            "delta": "challenger_minus_baseline_brier",
+            "status": "abstained" if reasons else "computed",
+            "reasons": reasons, "expected_rows": len(rows), "known_labels": known,
+            "expected_groups": group_count,
+            "comparisons": None if reasons else {
+                name: single_group_deletion(rows, name + "_score")
+                for name in ("prior", "deployed")}}
+
+
 def evaluate(args, seal, model, test, cards, cases):
     # Re-derive the sealed result from calibration-only inputs before even
     # opening test labels. Canonical JSON also distinguishes false/0 and 1/1.0.
@@ -112,6 +170,9 @@ def evaluate(args, seal, model, test, cards, cases):
             name: audit.brier_delta_bounds([{**r, "prior_score": r[name + "_score"],
                                              "deployed_score": r["challenger_score"]} for r in rows])
             for name in ("prior", "deployed")}
+    if getattr(args, "group_deletion_sensitivity", False):
+        output["schema"] = GROUP_DELETION_REPORT
+        output["group_deletion_sensitivity"] = group_deletion_sensitivity(rows, seal["status"] == "fitted")
     return output
 
 
@@ -125,6 +186,8 @@ def main(argv=None):
         if name == "evaluate":
             command.add_argument("seal", type=Path)
             command.add_argument("test_labels", type=Path)
+            command.add_argument("--group-deletion-sensitivity", action="store_true",
+                                 help="stress fixed paired Brier differences by omitting each one declared test group")
     args = parser.parse_args(argv)
     try:
         prepared = prepare(args)
