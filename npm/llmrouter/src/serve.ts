@@ -176,12 +176,16 @@ function usageCostEstimate(engine: PolicyEngine): LiveCostEstimate {
 function liveStats(engine: PolicyEngine): Record<string, unknown> {
   const backends: Record<string, unknown> = {};
   for (const h of engine.backends.allHealth()) {
-    backends[h.backendId] = {
-      in_flight: h.inFlight, error_rate: h.errorRate,
-      ewma_latency_ms: h.ewmaLatencyMs,
-      consecutive_failures: h.consecutiveFailures,
-      circuit_open: h.openUntil ? 1 : 0,
-    };
+    // Programmatic backend names may overlap inherited object properties.
+    Object.defineProperty(backends, h.backendId, {
+      value: {
+        in_flight: h.inFlight, error_rate: h.errorRate,
+        ewma_latency_ms: h.ewmaLatencyMs,
+        consecutive_failures: h.consecutiveFailures,
+        circuit_open: h.openUntil ? 1 : 0,
+      },
+      enumerable: true, writable: true, configurable: true,
+    });
   }
   const estimate = usageCostEstimate(engine).snapshot();
   return {
