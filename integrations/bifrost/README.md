@@ -110,6 +110,76 @@ request shapes need their own evidence. This is not a final client delivery
 acknowledgement, cache/quality/latency proof, equivalent production
 authorization, or new runtime routing support.
 
+### Optional native telemetry aggregate witness (#130)
+
+The separate [`telemetry_smoke.py`](telemetry_smoke.py) fixture reuses the existing
+mock providers, actual CLI and pinned native host/plugin, but enables the native
+Prometheus telemetry plugin only in its own disposable synthetic configuration.
+The default smoke harness remains unchanged with telemetry disabled. This is an
+optional test, not a collector, new runtime integration or required CI phase.
+
+Run its bounded reader's offline controls (25 invalid cases, including duplicate
+samples, missing labels, swapped outcome/key attribution and invalid numbers):
+
+```sh
+python3 -B integrations/bifrost/telemetry_smoke.py --self-test
+```
+
+Build the ABI-matched host/plugin from the pinned transport revision above,
+record their independently verified SHA-256 digests, then run inside a **fresh
+private Linux network namespace containing only loopback**. For example, after
+entering such a namespace and bringing up `lo`, with the reviewed binary paths and
+recorded digests supplied as shell variables:
+
+```sh
+timeout -k 10s 100s python3 -B integrations/bifrost/telemetry_smoke.py \
+  --bifrost "$BIFROST_BIN" --bifrost-sha256 "$BIFROST_SHA256" \
+  --plugin "$PLUGIN_BIN" --plugin-sha256 "$PLUGIN_SHA256"
+```
+
+The witness checks artifact bytes and refuses other active interfaces/routes;
+if private isolation is unavailable, skip the native test rather than using an
+ordinary network namespace. Artifact hashes verify the supplied local bytes,
+not independently the provenance of an arbitrary binary. No collector or model
+credentials are needed. The local pinned host/plugin build at transport commit
+`8dd4e5ce78e8571546a0020561ae66b141cc4ceb` was verified in exactly this isolated mode.
+
+* Native management setup lock: an absent credential and an inference VK are
+  refused with 401, a wrong setup token with 403, and the correct **synthetic**
+  setup token permits the local scrape. This disposable bootstrap credential is
+  not a recommendation for production metrics authentication.
+* Fresh chat-counter baseline is absent. The single actual CLI decision is A;
+  independent local HTTP capture verifies one A POST with 503, one B POST with
+  200, and the matching Bifrost fallback response with mock usage (1 input,
+  1 output, 2 total). The same decision's opaque ID matches its redacted trace.
+* A fixed in-memory scrape subset verifies one error/hook observation at A's
+  fallback index 0 and one success/hook observation at B's index 1. The native
+  input/output token series are absent for failed A (not known zero usage), and
+  each records 1 for B. Both groups have one retry-histogram observation with
+  sum 0, and one upstream-duration observation. A stable second scrape and
+  shutdown checks preserve the synthetic dispatch/trace counts.
+* The observed raw metrics contain synthetic virtual-key identifiers and B's
+  selected-key ID/name even with user labels disabled; failed A's selected-key
+  labels are empty despite independently observed A mock authorization. No raw
+  labels, credentials, response bodies or scrape bytes are emitted, retained in
+  a metrics file, or forwarded. Known synthetic credential values, content and
+  session markers are absent in the bounded scrape and redacted trace; this is
+  not proof of comprehensive redaction. The pinned [metric dimensions](https://github.com/maximhq/bifrost/blob/core/v1.21.0/core/schemas/enrichment.go#L53-L85)
+  also include other governance/identity fields, so a raw scrape belongs within
+  the operator's private trust boundary, not a shared public incident console.
+
+These are fixture-matched native aggregates, not per-request receipts. The
+[pinned telemetry hook](https://github.com/maximhq/bifrost/blob/plugins/telemetry/v1.9.13/plugins/telemetry/main.go#L1518-L1541)
+records asynchronously; its upstream counter is not universally a physical POST
+count, retry observations are per hook group, and the duration covers native
+outbound/read time (with retries), not end-to-end or client-delivery latency.
+The [token counter](https://github.com/maximhq/bifrost/blob/plugins/telemetry/v1.9.13/plugins/telemetry/main.go#L1606-L1690)
+can also emit zero when a successful response omits usage. Missing/zero series
+must not be treated as priced zero, actual provider spend, cache evidence,
+complete per-attempt attribution or final delivery. This fixture proves neither
+real provider performance nor safe raw OpenTelemetry/logging export or a general
+native-to-sidecar correlation contract. See the separate #73 final-delivery gate.
+
 ## Configuration
 
 1. Start the existing Python or Node sidecar on a trusted network, with a randomly generated high-entropy bearer token from your secret manager. For a local development instance, for example, run `python -m llmrouter serve --host 127.0.0.1 --port 8787 --token "$LLMROUTER_TOKEN"`. Consult the sidecar's deployment security (including the visibility of process arguments). Supply the same secret via the **Bifrost process environment**, not JSON. Also provision a **different** private identity key in `LLMROUTER_ID_KEY`: 32 cryptographically random bytes encoded as standard Base64 (for example, generate separately using `openssl rand -base64 32` and keep it in your secret manager). All plugin replicas should use the same identity key for stable opaque namespaces; rotating it resets those namespaces. This key is never sent to the sidecar or used as the sidecar bearer token.
