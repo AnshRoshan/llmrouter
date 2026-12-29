@@ -15,6 +15,7 @@ EVIDENCE = ("actual_provider", "synthetic")
 STATUSES = ("success", "failure", "cancelled")
 TOKEN_FIELDS = ("input_tokens", "total_input_tokens", "output_tokens", "cache_read_tokens",
                 "cache_write_tokens", "cache_miss_tokens", "cache_write_1h_tokens")
+_MAX_TOKEN_COUNT = 10**18
 USAGE_SOURCES = ("provider_reported", "gateway_estimate", "fixture")
 COST_SOURCES = ("gateway_estimate", "invoice", "fixture")
 GROUP_FIELDS = ("experiment_id", "gateway", "evidence")
@@ -68,6 +69,44 @@ def _source(value: Any, field: str, evidence: str, options: tuple[str, ...]) -> 
     return result
 
 
+def _validate_partial_input_usage(usage: Record) -> None:
+    """Check that observed fields admit disjoint counters, without filling them.
+
+    Match the accepted outcome contract's write <= miss <= ordinary + write
+    and 1h write <= write. Each missing billing field ranges over nonnegative
+    integers; the reporter's existing input-total range is deliberately not
+    the narrower wire safe-integer or input-plus-output limit.
+    """
+    def bounds(field: str) -> tuple[int, int]:
+        value = usage.get(field)
+        return (0, _MAX_TOKEN_COUNT) if value is None else (value, value)
+
+    inp_lo, inp_hi = bounds("input_tokens")
+    read_lo, read_hi = bounds("cache_read_tokens")
+    write_lo, write_hi = bounds("cache_write_tokens")
+    write_lo = max(write_lo, usage.get("cache_write_1h_tokens", 0))
+    misses = usage.get("cache_miss_tokens")
+    if misses is not None:
+        write_hi = min(write_hi, misses)
+    if write_lo > write_hi:
+        raise ValueError("cache metadata conflicts with cache_write_tokens")
+
+    # The non-read input sum must cover explicit misses and is itself bounded
+    # by the input-total range. Integer sums of contiguous intervals remain
+    # contiguous, so an empty interval means no possible completion exists.
+    nonread_lo = max(inp_lo + write_lo, misses or 0)
+    nonread_hi = min(_MAX_TOKEN_COUNT, inp_hi + write_hi)
+    if nonread_lo > nonread_hi:
+        raise ValueError("cache metadata conflicts with ordinary input and cache writes")
+    total_lo = read_lo + nonread_lo
+    total_hi = min(_MAX_TOKEN_COUNT, read_hi + nonread_hi)
+    if total_lo > total_hi:
+        raise ValueError("disjoint input total is outside the numeric range")
+    total = usage.get("total_input_tokens")
+    if total is not None and not total_lo <= total <= total_hi:
+        raise ValueError("cache metadata conflicts with total_input_tokens")
+
+
 def validate(value: Any) -> Record:
     """Keep only normalized fields. Optional null means unavailable, not zero."""
     raw = _object(value, "row")
@@ -98,7 +137,7 @@ def validate(value: Any) -> Record:
         for key in TOKEN_FIELDS:
             if usage.get(key) is not None:
                 v = usage[key]
-                if type(v) is not int or not 0 <= v <= 10**18:
+                if type(v) is not int or not 0 <= v <= _MAX_TOKEN_COUNT:
                     raise ValueError(f"usage.{key} must be a nonnegative integer")
                 result[key] = v
         # Match Usage's disjoint billing buckets. A complete set allows an
@@ -106,7 +145,7 @@ def validate(value: Any) -> Record:
         billing = ("input_tokens", "cache_read_tokens", "cache_write_tokens")
         known_billing = sum(result.get(k, 0) for k in billing)
         complete = all(k in result for k in billing)
-        if known_billing > 10**18:
+        if known_billing > _MAX_TOKEN_COUNT:
             raise ValueError("disjoint input total is outside the numeric range")
         if "total_input_tokens" not in result and complete:
             result["total_input_tokens"] = known_billing
@@ -124,6 +163,7 @@ def validate(value: Any) -> Record:
         # and writes; never add them to billing or substitute for writes.
         if total is not None and result.get("cache_miss_tokens", 0) + result.get("cache_read_tokens", 0) > total:
             raise ValueError("cache reads and misses cannot exceed total_input_tokens")
+        _validate_partial_input_usage(result)
         row["usage"] = result
     if raw.get("cost") is not None:
         cost = _object(raw["cost"], "cost")
@@ -149,12 +189,23 @@ def _reject_constant(value: str) -> None:
     raise ValueError("non-finite JSON number")
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> Record:
+    result: Record = {}
+    for key, value in pairs:
+        if key in result:
+            # Do not echo arbitrary decoded property names or values.
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
 def read_jsonl(lines: Iterable[str]) -> Iterable[Record]:
     for line_number, line in enumerate(lines, 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            yield validate(json.loads(line, parse_constant=_reject_constant))
+            yield validate(json.loads(line, object_pairs_hook=_unique_object,
+                                      parse_constant=_reject_constant))
         except json.JSONDecodeError:
             # Do not print raw input: source logs may accidentally contain PII.
             raise ValueError(f"line {line_number}: invalid JSON") from None
