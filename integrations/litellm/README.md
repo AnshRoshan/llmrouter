@@ -528,13 +528,32 @@ CI workflow does not provision that namespace.
 
 ## Integration boundaries and follow-ups
 
-* The general SDK `Router(plugins=[...])` hook is supported. LiteLLM Proxy YAML
-  exposes candidate-narrowing plugins specifically inside its complexity
-  router's chosen tier, not as a general replacement for all deployment
-  selection. This adapter does not advertise a drop-in Proxy YAML plugin or
-  rewrite a model name in a post-authorization callback. Doing so could change
-  the model after the gateway's policy checks. A Proxy integration needs
-  end-to-end authenticated eligibility and fail-closed verification.
+* The general SDK `Router(plugins=[...])` hook is supported. In pinned 1.115.1,
+  [Proxy configuration source](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/proxy/proxy_server.py#L7561-L7602)
+  also resolves dotted-path `router_settings.plugins` into Router plugins,
+  separately from `complexity_router_config.plugins` inside a selected tier.
+  Existence of the configuration hook is not verification of a drop-in Proxy
+  integration. The [pinned plugin host](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/plugins.py#L38-L84)
+  obtains provider-model strings from the model-group registry, without
+  passing the caller's team ID, and
+  [runs them before strategy/deployment selection](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/prerouting.py#L848-L864).
+  Thus `candidate_models` is neither an independently authorized exact-pair
+  list nor proof of current native budget, cooldown, health or team eligibility.
+  Duplicate provider strings cannot identify distinct deployment IDs.
+  The pinned SDK mock-only `test_proxy_plugin_boundary.py` exercises this:
+  the plugin sees a blocked deployment before native denial; identical provider
+  strings yield different native exact IDs under opposite native blocks; and
+  synthetic team metadata results in different native access despite the same
+  plugin list. These are SDK decisions in a disposable mock-only child, with
+  Python DNS/connect guards; the fixture does not leak its SDK cost entries or
+  callback holders into the rest of the test suite. The local verification also
+  ran in a loopback-only network namespace; the standard test is not an OS sandbox. It is not real Proxy
+  authentication, provider dispatch or authorization proof.
+  Until [#127](https://github.com/AnshRoshan/llmrouter/issues/127) verifies
+  authenticated Proxy eligibility and native fallback/budget ordering end to
+  end for a static one-to-one configured pool, do not install this bridge as
+  a Proxy YAML plugin or rewrite a model after policy checks. Native rejection
+  after an early narrowing is not evidence that the narrowed pool was authorized.
 * v1 records the planned recommendation. It does not provide a reliable
   idempotent actual execution/usage feedback transaction. This adapter never
   invents `observed_usage`, feeds recommended pairs back as actual execution,
