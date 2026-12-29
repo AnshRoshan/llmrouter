@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
+import itertools
+from fractions import Fraction
 import json
 import math
 from pathlib import Path
@@ -31,7 +33,7 @@ class QualityAuditTest(unittest.TestCase):
         self.checkpoint_bytes = json.dumps(checkpoint).encode("utf-8")
         self.manifest["checkpoint_sha256"] = hashlib.sha256(self.checkpoint_bytes).hexdigest()
 
-    def cli(self, *, status=0, raw_manifest=None, raw=False, bind_fixture_labels=True):
+    def cli(self, *, status=0, raw_manifest=None, raw=False, bind_fixture_labels=True, sensitivity=False):
         manifest = self.directory / "manifest.json"
         labels = self.directory / "labels.json"
         checkpoint = self.directory / "checkpoint.json"
@@ -44,7 +46,10 @@ class QualityAuditTest(unittest.TestCase):
             fixture_labels["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
         labels.write_bytes(json.dumps(fixture_labels).encode("utf-8"))
         checkpoint.write_bytes(self.checkpoint_bytes)
-        result = subprocess.run([sys.executable, "-IB", str(SCRIPT), str(manifest), str(checkpoint), str(labels)],
+        args = [sys.executable, "-IB", str(SCRIPT), str(manifest), str(checkpoint), str(labels)]
+        if sensitivity:
+            args.append("--missing-outcome-sensitivity")
+        result = subprocess.run(args,
                                 text=True, capture_output=True, check=False, timeout=20)
         self.assertEqual(result.returncode, status, result.stderr + result.stdout[:500])
         if status:
@@ -53,6 +58,160 @@ class QualityAuditTest(unittest.TestCase):
             return result.stderr
         self.assertFalse(result.stderr)
         return result.stdout if raw else json.loads(result.stdout)
+
+    @staticmethod
+    def sensitivity_subject():
+        spec = importlib.util.spec_from_file_location("quality_audit_sensitivity_test_subject", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_missing_outcome_sensitivity_reversal_on_frozen_partial_fixture(self):
+        # Actual unmodified fixture bytes: no site-packages, no network or
+        # test-time rebinding of the committed manifest/checkpoint.
+        args = [sys.executable, "-ISB", str(SCRIPT),
+                str(HERE / "example.manifest.synthetic.json"),
+                str(HERE / "example.checkpoint.synthetic.json"),
+                str(HERE / "example.partial-labels.synthetic.json")]
+        normal = subprocess.run(args, check=True, capture_output=True, text=True, timeout=20)
+        expanded = subprocess.run(args + ["--missing-outcome-sensitivity"], check=True,
+                                  capture_output=True, text=True, timeout=20)
+        self.assertFalse(normal.stderr)
+        self.assertFalse(expanded.stderr)
+        old, new = json.loads(normal.stdout), json.loads(expanded.stdout)
+        self.assertEqual(old["schema"], "llmrouter-quality-audit-report-v1")
+        self.assertEqual(new.pop("schema"), "llmrouter-quality-audit-sensitivity-v1")
+        self.assertEqual(new.pop("brier_sensitivity_definition"), {
+            "delta": "deployed_minus_prior", "target": "frozen_declared_cases_only",
+            "missing_outcomes": "all_binary_completions", "log_loss_bounds": "not_computed"})
+        self.assertEqual((new["overall"]["expected_rows"], new["overall"]["labeled_rows"],
+                          new["overall"]["absent_label_rows"], new["overall"]["explicit_unknown_labels"]),
+                         (8, 4, 3, 1))
+        expected = {"labeled_only_delta": -.1875, "expected_delta_lower": -.1875, "expected_delta_upper": .0625}
+        # All eight groups have one row, with four favorable judgments and
+        # four unknowns. The favorable observed delta can reverse.
+        self.assertEqual(new["overall"].pop("brier_delta_sensitivity"), {
+            "paired_score_rows": 8, "paired_score_groups": 8, "row_weighted": expected, "group_balanced": expected})
+        for summary in new["by_model_workload"]:
+            self.assertEqual(summary.pop("brier_delta_sensitivity"), {
+                "paired_score_rows": 4, "paired_score_groups": 4, "row_weighted": expected, "group_balanced": expected})
+        # Opting in adds evidence, never changes existing measurements.
+        old.pop("schema")
+        self.assertEqual(old, new)
+
+    def test_missing_outcome_sensitivity_complete_empty_and_invalid(self):
+        for shifted in (False, True):
+            if shifted:
+                self.manifest = json.loads((HERE / "example.shifted-manifest.synthetic.json").read_text())
+                self.labels = json.loads((HERE / "example.shifted-labels.synthetic.json").read_text())
+            overall = self.cli(sensitivity=True)["overall"]
+            delta = overall["deployed"]["brier"] - overall["prior"]["brier"]
+            for key in ("row_weighted", "group_balanced"):
+                self.assertEqual(overall["brier_delta_sensitivity"][key],
+                                 {"labeled_only_delta": delta, "expected_delta_lower": delta, "expected_delta_upper": delta})
+        self.labels["labels"] = []
+        no_judgments = self.cli(sensitivity=True)["overall"]
+        self.assertEqual(no_judgments["labeled_rows"], 0)
+        for key in ("row_weighted", "group_balanced"):
+            self.assertEqual(no_judgments["brier_delta_sensitivity"][key],
+                             {"labeled_only_delta": None, "expected_delta_lower": -.1875, "expected_delta_upper": .3125})
+        # Missing/unscorable predictions cannot be treated as unknown labels.
+        self.manifest["priors"][0]["score"] = -1
+        self.assertIn("invalid explicit eligible prior", self.cli(status=2, sensitivity=True))
+        self.manifest["priors"].pop(0)
+        self.assertIn("missing explicit", self.cli(status=2, sensitivity=True))
+
+    def test_missing_outcome_sensitivity_no_head_is_scored_prior_not_missing(self):
+        self.checkpoint_change(lambda obj: obj["heads"].clear())
+        self.labels["labels"] = []
+        overall = self.cli(sensitivity=True)["overall"]
+        self.assertEqual(overall["prior_fallback_rows"], 8)
+        self.assertEqual(overall["brier_delta_sensitivity"]["paired_score_rows"], 8)
+        for key in ("row_weighted", "group_balanced"):
+            self.assertEqual(overall["brier_delta_sensitivity"][key],
+                             {"labeled_only_delta": None, "expected_delta_lower": 0, "expected_delta_upper": 0})
+
+    def test_missing_outcome_sensitivity_group_imbalance_and_exact_certainty(self):
+        subject = self.sensitivity_subject()
+
+        def row(group, y, p=.5, q=.75):
+            return {"group_id": group, "prior_score": p, "deployed_score": q, "outcome": y}
+
+        rows = [row("observed", 1), row("observed", 1), row("unknown", None)]
+        bounds = subject.brier_delta_bounds(rows)
+        self.assertEqual(bounds["row_weighted"]["expected_delta_upper"], -1/48)
+        self.assertEqual(bounds["group_balanced"]["expected_delta_upper"], .0625)
+        self.assertEqual(bounds["group_balanced"]["labeled_only_delta"], -.1875)
+        # A group split across model/workload slices is one group in the
+        # pooled report, even when wholly unknown in another slice.
+        for i, case in enumerate(self.manifest["cases"]):
+            case["group_id"] = ("cross-workload" if i in (0, 7) else f"other-{i}")
+        by_case = {case["case_id"]: case["group_id"] for case in self.manifest["cases"]}
+        for label in self.labels["labels"]:
+            label["group_id"] = by_case[label["case_id"]]
+        report = self.cli(sensitivity=True)
+        self.assertEqual(report["overall"]["brier_delta_sensitivity"]["paired_score_groups"], 7)
+        self.assertEqual([part["brier_delta_sensitivity"]["paired_score_groups"]
+                          for part in report["by_model_workload"]], [4, 4])
+        one_unknown = subject.brier_delta_bounds([row("edge", None, 0., 1.)])
+        for key in ("row_weighted", "group_balanced"):
+            self.assertEqual(one_unknown[key],
+                             {"labeled_only_delta": None, "expected_delta_lower": -1, "expected_delta_upper": 1})
+        for invalid in (None, -1., float("nan"), float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                subject.brier_delta_bounds([row("bad", None, q=invalid)])
+
+    def test_missing_outcome_sensitivity_exhaustive_binary_completion_oracle(self):
+        subject = self.sensitivity_subject()
+        scores = [0., .25, .5, .75, 1.]
+        # Independently enumerate every possible missing-label completion
+        # using two Brier squared losses and explicit group denominators.
+        # This oracle does not use the paired delta factorization, or the
+        # production min/max-of-individual-rows aggregation.
+        def summarize_losses(values, groups):
+            if not values:
+                return None, None
+            row_mean = sum(values) / len(values)
+            group_means = []
+            for group in set(groups):
+                selected = [v for v, g in zip(values, groups) if g == group]
+                group_means.append(sum(selected) / len(selected))
+            return row_mean, sum(group_means) / len(group_means)
+
+        def loss(row, outcome):
+            p, q = Fraction(row["prior_score"]), Fraction(row["deployed_score"])
+            return (q - outcome) ** 2 - (p - outcome) ** 2
+
+        def check(rows):
+            missing = [i for i, row in enumerate(rows) if row["outcome"] is None]
+            known = [row for row in rows if row["outcome"] is not None]
+            observed = summarize_losses([loss(row, row["outcome"]) for row in known],
+                                        [row["group_id"] for row in known])
+            results = []
+            for completion in itertools.product((0, 1), repeat=len(missing)):
+                assigned = dict(zip(missing, completion))
+                results.append(summarize_losses(
+                    [loss(row, assigned.get(i, row["outcome"])) for i, row in enumerate(rows)],
+                    [row["group_id"] for row in rows]))
+            report = subject.brier_delta_bounds(rows)
+            for field, column, known_mean in zip(("row_weighted", "group_balanced"), zip(*results), observed):
+                self.assertEqual(report[field], {
+                    "labeled_only_delta": None if known_mean is None else float(known_mean),
+                    "expected_delta_lower": float(min(column)),
+                    "expected_delta_upper": float(max(column))})
+
+        for p0, q0, p1, q1 in itertools.product(scores, repeat=4):
+            for y0, y1 in itertools.product((None, 0, 1), repeat=2):
+                for g1 in ("same", "other"):
+                    check([{"group_id": "same", "prior_score": p0, "deployed_score": q0, "outcome": y0},
+                           {"group_id": g1, "prior_score": p1, "deployed_score": q1, "outcome": y1}])
+        # Unequal groups with mixed known/unknowns and very close scores.
+        rows = [{"group_id": group, "prior_score": p, "deployed_score": q, "outcome": y}
+                for group, p, q, y in (("a", .5, .75, 1), ("a", .2, .6, None), ("a", 1., .25, 0),
+                                       ("b", 0., .4, None), ("c", .5, math.nextafter(.5, 1.), None))]
+        check(rows)
+        check(list(reversed(rows)))
+        self.assertEqual(subject.brier_delta_bounds(rows), subject.brier_delta_bounds(list(reversed(rows))))
 
     def test_actual_score_known_calibration_and_prior_comparison(self):
         report = self.cli()

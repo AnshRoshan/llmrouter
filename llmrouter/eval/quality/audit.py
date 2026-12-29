@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -21,6 +22,7 @@ from llmrouter.types import WorkloadClass
 MANIFEST = "llmrouter-quality-audit-manifest-v1"
 LABELS = "llmrouter-quality-audit-labels-v1"
 REPORT = "llmrouter-quality-audit-report-v1"
+SENSITIVITY_REPORT = "llmrouter-quality-audit-sensitivity-v1"
 MAX_BYTES = 1_048_576
 MAX_CASES = 2048
 MAX_GROUPS = 4096
@@ -243,11 +245,71 @@ def build_report(manifest: Record, labels_doc: Record, checkpoint_hash: str, man
                 for (model_id, workload), rows in sorted(slices.items())], "cases": predictions}
 
 
+def brier_delta_bounds(rows: list[Record]) -> Record:
+    """Sharp paired Brier-delta bounds for a frozen cohort's missing outcomes.
+
+    Both forecasts face the *same* unknown binary judgment. We use exact
+    ratios of the existing binary64 scores through aggregation, then round
+    the reported endpoints to JSON numbers. This avoids cancellation when
+    two nearly equal scores yield almost identical losses.
+    """
+    require(bool(rows), "sensitivity requires at least one expected case")
+    intervals = []
+    groups = defaultdict(list)
+    for row in rows:
+        require(unit(row.get("prior_score")) and unit(row.get("deployed_score")),
+                "sensitivity requires paired valid scores for every expected case")
+        prior, deployed = Fraction(row["prior_score"]), Fraction(row["deployed_score"])
+        d0 = (deployed - prior) * (deployed + prior)
+        d1 = (deployed - prior) * (deployed + prior - 2)
+        observed = None if row["outcome"] is None else (d0 if row["outcome"] == 0 else d1)
+        interval = (min(d0, d1), max(d0, d1), None) if observed is None else (observed, observed, observed)
+        intervals.append(interval)
+        groups[row["group_id"]].append(interval)
+
+    def average(parts):
+        return tuple(
+            sum(values) / len(values) if values else None
+            for values in ([x for x in column if x is not None] for column in zip(*parts))
+        )
+
+    def export(bounds):
+        return {key: float(value) if value is not None else None
+                for key, value in zip(("expected_delta_lower", "expected_delta_upper", "labeled_only_delta"), bounds)}
+
+    # All expected rows/groups, including entirely unlabeled groups, have
+    # fixed weights for the interval endpoints. The descriptive labeled-only
+    # delta, by contrast, has the audit's original observed denominators.
+    return {"paired_score_rows": len(rows), "paired_score_groups": len(groups),
+            "row_weighted": export(average(intervals)),
+            "group_balanced": export(average([average(group) for group in groups.values()]))}
+
+
+def add_missing_outcome_sensitivity(report: Record) -> Record:
+    """Produce a separately versioned, opt-in augmentation of the audit."""
+    report["schema"] = SENSITIVITY_REPORT
+    report["brier_sensitivity_definition"] = {
+        "delta": "deployed_minus_prior",
+        "target": "frozen_declared_cases_only",
+        "missing_outcomes": "all_binary_completions",
+        "log_loss_bounds": "not_computed",
+    }
+    report["overall"]["brier_delta_sensitivity"] = brier_delta_bounds(report["cases"])
+    slices = defaultdict(list)
+    for row in report["cases"]:
+        slices[row["model_id"], row["workload"]].append(row)
+    for summary in report["by_model_workload"]:
+        summary["brier_delta_sensitivity"] = brier_delta_bounds(slices[summary["model_id"], summary["workload"]])
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("labels", type=Path)
+    parser.add_argument("--missing-outcome-sensitivity", action="store_true",
+                        help="also report sharp paired Brier-delta bounds over missing binary outcomes")
     args = parser.parse_args(argv)
     try:
         checkpoint, checkpoint_hash = read_document(args.checkpoint)
@@ -258,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
         labels = validate_labels(label_doc, manifest, manifest_hash, cases)
         predictions = predict(model, cards, cases, labels)
         output = build_report(manifest, label_doc, checkpoint_hash, manifest_hash, label_hash, predictions)
+        if args.missing_outcome_sensitivity:
+            output = add_missing_outcome_sensitivity(output)
     except OSError:
         print("quality audit: could not read input", file=sys.stderr)
         return 2

@@ -1,0 +1,46 @@
+{
+  "dataset_id": "fixture-heldout-v1",
+  "evaluator": "invented-adjudicator-v1",
+  "evidence": "synthetic",
+  "label_kind": "absolute_binary",
+  "rubric": "invented-binary-correctness-v1",
+  "manifest_sha256": "96b0fb28fe090570ae23e2e8de19d2bc879492b24b30d1921c91ea6420a21a5d",
+  "schema": "llmrouter-quality-audit-labels-v1",
+  "labels": [
+    {
+      "case_id": "case-01",
+      "group_id": "eval-01",
+      "model_id": "fixture-m",
+      "outcome": 0,
+      "workload": "chat"
+    },
+    {
+      "case_id": "case-02",
+      "group_id": "eval-02",
+      "model_id": "fixture-m",
+      "outcome": 0,
+      "workload": "chat"
+    },
+    {
+      "case_id": "case-03",
+      "group_id": "eval-03",
+      "model_id": "fixture-m",
+      "outcome": null,
+      "workload": "chat"
+    },
+    {
+      "case_id": "case-05",
+      "group_id": "eval-05",
+      "model_id": "fixture-m",
+      "outcome": 1,
+      "workload": "code"
+    },
+    {
+      "case_id": "case-06",
+      "group_id": "eval-06",
+      "model_id": "fixture-m",
+      "outcome": 1,
+      "workload": "code"
+    }
+  ]
+}
