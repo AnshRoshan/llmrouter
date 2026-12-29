@@ -8,3 +8,7 @@ website/assets/hero/hero-bundle.js linguist-generated=true whitespace=-blank-at-
 
 # The reliability fixtures bind to exact checkpoint and manifest bytes.
 llmrouter/eval/quality/example*.synthetic.json text eol=lf
+
+# The offline tariff catalog walkthrough pins these exact example bytes.
+docs/fleet-catalog.base.example.json text eol=lf
+docs/fleet-catalog.example.json text eol=lf

@@ -1,0 +1,113 @@
+{
+  "schema": "llmrouter-fleet-v1",
+  "models": [
+    {
+      "model_id": "example/cloud-large",
+      "deployment": "api",
+      "input_per_mtok": 4,
+      "output_per_mtok": 12,
+      "context_window": 200000,
+      "supports_tools": true,
+      "supports_vision": true,
+      "residency_tags": [
+        "example-region"
+      ],
+      "quality_prior": {
+        "agent": 0.9,
+        "chat": 0.9,
+        "rag": 0.9,
+        "batch": 0.9,
+        "code": 0.9,
+        "vision": 0.9,
+        "unknown": 0.9
+      },
+      "p50_latency_ms": 500,
+      "cache": {
+        "read_mult": 0.1,
+        "write_mult_5m": 1.25,
+        "write_mult_1h": 2,
+        "min_cacheable_tokens": 1024,
+        "ttl_options": [
+          "5m",
+          "1h"
+        ],
+        "ttl_refreshes_on_hit": true,
+        "supports_mixed_ttl": true,
+        "max_breakpoints": 4
+      }
+    },
+    {
+      "model_id": "example/local-small",
+      "deployment": "self_hosted",
+      "input_per_mtok": 0.1,
+      "output_per_mtok": 0.2,
+      "context_window": 32768,
+      "supports_tools": false,
+      "supports_vision": false,
+      "residency_tags": [
+        "example-region"
+      ],
+      "quality_prior": {
+        "agent": 0.6,
+        "chat": 0.6,
+        "rag": 0.6,
+        "batch": 0.6,
+        "code": 0.6,
+        "vision": 0.6,
+        "unknown": 0.6
+      },
+      "p50_latency_ms": 100,
+      "cache": {
+        "read_mult": 1,
+        "write_mult_5m": 1,
+        "write_mult_1h": 1,
+        "min_cacheable_tokens": 512,
+        "ttl_options": [],
+        "ttl_refreshes_on_hit": false,
+        "supports_mixed_ttl": false,
+        "max_breakpoints": 0
+      }
+    }
+  ],
+  "backends": [
+    {
+      "backend_id": "cloud-region-a",
+      "deployment": "api",
+      "models": [
+        "example/cloud-large"
+      ],
+      "priority": 0,
+      "max_concurrency": 32,
+      "timeout_s": 60,
+      "cost_factor": 1.5,
+      "cold_start_risk": 0,
+      "capacity_rps": null
+    },
+    {
+      "backend_id": "cloud-region-b",
+      "deployment": "api",
+      "models": [
+        "example/cloud-large"
+      ],
+      "priority": 0,
+      "max_concurrency": 32,
+      "timeout_s": 60,
+      "cost_factor": 2,
+      "cold_start_risk": 0,
+      "capacity_rps": null
+    },
+    {
+      "backend_id": "local-region-a",
+      "deployment": "self_hosted",
+      "models": [
+        "example/local-small"
+      ],
+      "priority": 1,
+      "max_concurrency": 8,
+      "timeout_s": 8,
+      "cost_factor": 1,
+      "cold_start_risk": 0,
+      "capacity_rps": 10
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "schema": "llmrouter-tariff-catalog-v1",
+  "tariffs": [
+    {
+      "model_id": "example/cloud-large", "backend_id": "cloud-region-a",
+      "valid_from": "2026-01-01T00:00:00Z", "valid_until": "2026-06-01T00:00:00Z",
+      "rates": {"input_per_mtok": 10, "output_per_mtok": 2, "cache_read_per_mtok": 0.25, "cache_write_5m_per_mtok": 11, "cache_write_1h_per_mtok": 20},
+      "provenance": {"source_ref": "fixture-a-first", "source_sha256": null, "recorded_at_utc": "2025-12-01T00:00:00Z"}
+    },
+    {
+      "model_id": "example/cloud-large", "backend_id": "cloud-region-a",
+      "valid_from": "2026-06-01T00:00:00Z", "valid_until": "2027-01-01T00:00:00Z",
+      "rates": {"input_per_mtok": 9, "output_per_mtok": 3, "cache_read_per_mtok": 0.25, "cache_write_5m_per_mtok": 10, "cache_write_1h_per_mtok": 18},
+      "provenance": {"source_ref": "fixture-a-second", "source_sha256": null, "recorded_at_utc": "2025-12-01T00:00:00Z"}
+    },
+    {
+      "model_id": "example/cloud-large", "backend_id": "cloud-region-b",
+      "valid_from": "2026-01-01T00:00:00Z", "valid_until": "2027-01-01T00:00:00Z",
+      "rates": {"input_per_mtok": 2, "output_per_mtok": 8, "cache_read_per_mtok": 4, "cache_write_5m_per_mtok": 3, "cache_write_1h_per_mtok": 5},
+      "provenance": {"source_ref": "fixture-b-annual", "source_sha256": null, "recorded_at_utc": "2025-12-01T00:00:00Z"}
+    }
+  ],
+  "overrides": [
+    {
+      "model_id": "example/cloud-large", "backend_id": "cloud-region-b",
+      "valid_from": "2026-06-01T00:00:00Z", "valid_until": "2026-07-01T00:00:00Z",
+      "rates": {"input_per_mtok": 1.5, "output_per_mtok": 7, "cache_read_per_mtok": 3, "cache_write_5m_per_mtok": 2, "cache_write_1h_per_mtok": 4},
+      "provenance": {"source_ref": "fixture-b-operator-override", "source_sha256": null, "recorded_at_utc": "2026-05-01T00:00:00Z"}
+    }
+  ],
+  "retain_v1_pairs": [
+    {"model_id": "example/local-small", "backend_id": "local-region-a"}
+  ]
+}

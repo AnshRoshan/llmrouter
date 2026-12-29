@@ -1,0 +1,46 @@
+{
+  "checkpoint_sha256": "1ed454cad52f26ab4db33670dce0d6dc37414097ef7596f74a8765bdcca36e3a",
+  "dataset_id": "invented-shrinkage-cal",
+  "evidence": "synthetic",
+  "feature_names": [
+    "wl_agent",
+    "wl_chat",
+    "wl_rag",
+    "wl_batch",
+    "wl_code",
+    "wl_vision",
+    "has_tools",
+    "has_tool_results",
+    "has_images",
+    "n_tools",
+    "tool_schema_size",
+    "prefix_size",
+    "turn_depth",
+    "is_first_turn",
+    "code_markers",
+    "retrieved_count",
+    "user_text_size"
+  ],
+  "priors": [
+    {
+      "model_id": "fixture-m",
+      "score": 0.5,
+      "workload": "chat"
+    }
+  ],
+  "priors_id": "invented-prior-v1",
+  "schema": "llmrouter-quality-audit-manifest-v1",
+  "training_group_ids": [
+    "invented-training-only"
+  ],
+  "cases": [
+    {"case_id": "cal-case-0","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"group_id": "cal-group-0","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-1","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"group_id": "cal-group-1","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-2","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"group_id": "cal-group-2","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-3","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"group_id": "cal-group-3","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-4","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],"group_id": "cal-group-4","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-5","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],"group_id": "cal-group-5","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-6","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],"group_id": "cal-group-6","model_id": "fixture-m","workload": "chat"},
+    {"case_id": "cal-case-7","features": [0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1],"group_id": "cal-group-7","model_id": "fixture-m","workload": "chat"}
+  ]
+}
