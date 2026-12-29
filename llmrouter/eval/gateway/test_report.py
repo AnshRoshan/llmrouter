@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+from itertools import product
 import json
 import sys
 import unittest
@@ -209,6 +210,99 @@ class GatewayReportTest(unittest.TestCase):
             "source": "fixture", "input_tokens": 100, "cache_read_tokens": 0})
         self.assertEqual(u["cache_miss_tokens"]["observed"], 1)
         self.assertEqual(u["cache_write_tokens"]["observed_total"], 30)
+
+    def test_partial_input_usage_matches_small_integer_completion_oracle(self):
+        # Every observed field is either absent or 0..3. If total is given,
+        # unknown buckets cannot exceed it. Otherwise a witness (if feasible)
+        # can choose unknown buckets <= max observed, including miss and 1h.
+        # The exhaustive oracle checks the wire inequalities directly rather
+        # than duplicating the reporter's interval arithmetic.
+        fields = ("input_tokens", "cache_read_tokens", "cache_write_tokens",
+                  "total_input_tokens", "cache_write_1h_tokens", "cache_miss_tokens")
+        billing = fields[:3]
+        completions = list(product(range(4), repeat=3))
+        for values in product((None, 0, 1, 2, 3), repeat=len(fields)):
+            observed = {k: v for k, v in zip(fields, values) if v is not None}
+            feasible = any(
+                all(observed.get(k, v) == v for k, v in zip(billing, (inp, reads, writes)))
+                and observed.get("total_input_tokens", inp + reads + writes) == inp + reads + writes
+                and observed.get("cache_write_1h_tokens", 0) <= writes
+                and ("cache_miss_tokens" not in observed
+                     or writes <= observed["cache_miss_tokens"] <= inp + writes)
+                for inp, reads, writes in completions
+            )
+            with self.subTest(observed=observed):
+                usage = {"source": "fixture", **observed}
+                if not feasible:
+                    with self.assertRaises(ValueError):
+                        subject.validate(raw(usage=usage))
+                    continue
+                expected = dict(usage)
+                if all(k in observed for k in billing):
+                    expected.setdefault("total_input_tokens", sum(observed[k] for k in billing))
+                self.assertEqual(subject.validate(raw(usage=usage))["usage"], expected)
+
+    def test_cache_metadata_impossible_rows_and_unobserved_buckets(self):
+        wrong = {"source": "fixture", "input_tokens": 0, "output_tokens": 1,
+                 "cache_read_tokens": 90, "cache_write_tokens": 10, "cache_miss_tokens": 0}
+        bad = [wrong,
+               {"source": "fixture", "input_tokens": 2, "cache_write_tokens": 3, "cache_miss_tokens": 6},
+               {"source": "fixture", "input_tokens": 30, "cache_read_tokens": 40,
+                "total_input_tokens": 100, "cache_miss_tokens": 10},
+               {"source": "fixture", "input_tokens": 0, "cache_read_tokens": 0,
+                "total_input_tokens": 2, "cache_miss_tokens": 1},
+               {"source": "fixture", "cache_write_1h_tokens": 5, "cache_miss_tokens": 4},
+               {"source": "fixture", "cache_read_tokens": 10**18, "cache_miss_tokens": 1},
+               {"source": "fixture", "cache_read_tokens": 1, "cache_write_1h_tokens": 10**18}]
+        for usage in bad:
+            stream = io.StringIO(json.dumps(raw(case_id="prior")) + "\n# comment\n\n"
+                                 + json.dumps(raw(usage=usage)) + "\n")
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(usage=usage), patch.object(sys, "stdin", stream), \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(subject.main(["-"]), 2)
+                self.assertTrue(err.getvalue().startswith("invalid observations: line 4:"))
+                self.assertEqual(out.getvalue(), "")
+        corrected = {**wrong, "cache_miss_tokens": 10}
+        [group] = run(raw(usage=corrected))
+        metric = group["arms"]["native_baseline"]["usage"]["by_source"]["fixture"]
+        self.assertEqual(metric["explicit_cache_hit_token_rate"]["share"], .9)
+        partial = {"source": "fixture", "input_tokens": 0, "cache_read_tokens": 0,
+                   "total_input_tokens": 2, "cache_miss_tokens": 2, "cache_write_tokens": None}
+        self.assertEqual(subject.validate(raw(usage=partial))["usage"],
+                         {k: v for k, v in partial.items() if v is not None})
+        # No wire safe-integer or input-plus-output cap in this offline format.
+        wide = {"source": "fixture", "input_tokens": 10**18, "output_tokens": 10**18,
+                "cache_read_tokens": 0, "cache_write_tokens": 0, "cache_miss_tokens": 10**18}
+        self.assertEqual(subject.validate(raw(usage=wide))["usage"],
+                         {**wide, "total_input_tokens": 10**18})
+
+    def test_decoded_duplicate_json_fields_refused_without_raw_values(self):
+        prefix = json.dumps(raw())[:-1]
+        cases = (
+            ',"cost":null,"cost":{"source":"fixture","usd":0}}',
+            ',"cost":{"source":"fixture","usd":0},"cost":null}',
+            ',"cost":{"source":"fixture","usd":0},"cost":{"source":"fixture","usd":0}}',
+            r',"cost":{"source":"fixture","usd":0.25,"\u0075sd":0}}',
+            r',"cost":null,"\u0063ost":{"source":"fixture","usd":0}}',
+            ',"request_id":"never-echo-request"}',
+            ',"ignored":{"never-echo-key":"never-echo-value","never-echo-key":0}}',
+        )
+        for suffix in cases:
+            stream = io.StringIO(json.dumps(raw(case_id="prior")) + "\n# comment\n\n" + prefix + suffix)
+            out, err = io.StringIO(), io.StringIO()
+            with self.subTest(suffix=suffix), patch.object(sys, "stdin", stream), \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(subject.main(["-"]), 2)
+                self.assertEqual(err.getvalue(), "invalid observations: line 4: duplicate JSON field\n")
+                self.assertEqual(out.getvalue(), "")
+        # Ordinary unknown and known zero remain distinct, including on CLI input.
+        rows = "\n".join(json.dumps(r) for r in (raw(cost=None), raw(case_id="c2", cost={"source": "fixture", "usd": 0})))
+        [group] = subject.report(subject.read_jsonl(io.StringIO(rows)))["groups"]
+        cost = group["arms"]["native_baseline"]["cost"]
+        self.assertEqual((cost["rows_with_cost"], cost["rows_without_cost"]), (1, 1))
+        self.assertEqual(cost["by_source"]["fixture"]["observed_total_usd"], 0)
+        self.assertIsNone(cost["by_source"]["fixture"]["usd_per_successful_request"])
 
     def test_nearest_rank_latency_and_success_latency(self):
         obs = [raw(case_id=str(i), latency_ms=i, status="failure" if i == 20 else "success")

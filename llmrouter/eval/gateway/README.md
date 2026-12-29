@@ -27,6 +27,11 @@ when usage/quality is unavailable. Omit unavailable optional fields or use
 `null`. Explicit zero denotes a known zero. Use opaque IDs; never include raw
 prompts, outputs, account identifiers, service URLs with embedded credentials,
 keys, or headers. This report does not store input or echo arbitrary fields.
+Duplicate decoded JSON property names are invalid (including nested and
+escaped duplicates); they cannot replace a missing cost with zero or
+silently overwrite a charge. Duplicate-field and contradictory-counter
+errors include the physical line number without echoing arbitrary property
+names or values.
 
 Required:
 
@@ -64,10 +69,16 @@ For providers with inclusive prompt usage (e.g. 10,000 prompt tokens, 8,000
 cache reads, zero billed writes), export ordinary input=2,000, read=8,000,
 write=0, total=10,000. If any bucket is unknown, keep it absent/null;
 do not subtract guessed zeros. A provider's cache miss count is an
-affinity-only observation which can overlap ordinary input and writes; it
-is not another billable bucket, and an implicit-cache miss is not a billed
+affinity-only observation, normalized as at least writes and at most ordinary
+input plus writes (the same inequalities as the [v2 outcome contract](../../../GATEWAY-OUTCOMES.md)).
+It is not another billable bucket, and an implicit-cache miss is not a billed
 write. `cache_write_1h_tokens` is a subset of the write count, not another
-charge. Output includes billed reasoning tokens when available. Response-cache
+charge. Even for partial counters, the known fields must admit a nonnegative
+integer completion consistent with these bounds and any supplied exact
+`total_input_tokens`, within the report's existing input-total range. The
+report refuses contradictions but never fills in an unobserved billing
+bucket, even if other fields imply its value. Output includes billed
+reasoning tokens when available. Response-cache
 hits and upstream prefix-cache tokens are different mechanisms. Omit usage
 values that a gateway cannot verify; never promote an estimate to
 provider-reported. Synthetic rows may use only fixture cost/usage sources;
