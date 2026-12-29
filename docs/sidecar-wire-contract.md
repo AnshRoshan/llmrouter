@@ -99,6 +99,17 @@ Legacy `observed_usage` has these precise semantics:
   before the next decision. This is **not exactly-once delivery across HTTP
   retries**: the v1 observation has no unique outcome ID. Do not retransmit it
   on a speculative or ambiguous retry, and serialize learning per session.
+- A known Rule F invalidator change scores that decision cold and discards the
+  prior identity's measured cache-hit history, even on the same pinned pair.
+  The preceding attributable usage is still processed first under existing
+  billing/coverage rules.
+  Later plans use the ordinary prior until enough new compatible observations
+  arrive; that prior is not proof of cache residency. An older session with no
+  invalidator fingerprint retains its existing baseline-adoption behavior.
+  Legacy feedback has no request generation or cache-identity proof: it cannot
+  detect an old-frame report arriving out of order. Report only the immediately
+  preceding attributable turn as above, never an older or ambiguously
+  attributed observation.
 - Trace cost is modeled from configured price cards, not a provider invoice.
   Cache-miss learning metadata does not add cost. Enable appropriate trace
   redaction and retention controls; sidecar input and logs may be sensitive.

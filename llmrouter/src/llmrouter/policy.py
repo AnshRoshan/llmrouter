@@ -506,6 +506,10 @@ class PolicyEngine:
             elif session.invalidators_hash != inv_fp:
                 rule_f_invalidated = True
                 session.invalidators_hash = inv_fp
+                # Observations belonged to the previous known cache identity.
+                # Use the ordinary prior until enough new compatible observations.
+                session.ewma_hits = session.ewma_total = 0.0
+                session.observed_cache_hit_rate = None
                 reasons.append(
                     "Rule F: cache-invalidating request fields changed (tool "
                     "schema / image usage) — all candidates scored cold"

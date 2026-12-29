@@ -1,0 +1,92 @@
+{
+  "fleet": {
+    "schema": "llmrouter-fleet-v1",
+    "models": [
+      {
+        "model_id": "fixture",
+        "input_per_mtok": 10,
+        "output_per_mtok": 2,
+        "context_window": 200000,
+        "supports_tools": true,
+        "supports_vision": false,
+        "p50_latency_ms": 100,
+        "quality_prior": {
+          "agent": 0.8,
+          "chat": 0.8,
+          "rag": 0.8,
+          "batch": 0.8,
+          "code": 0.8,
+          "vision": 0.8,
+          "unknown": 0.8
+        },
+        "cache": {
+          "read_mult": 0.1,
+          "write_mult_5m": 1,
+          "write_mult_1h": 1,
+          "min_cacheable_tokens": 1,
+          "ttl_options": [
+            "5m"
+          ],
+          "ttl_refreshes_on_hit": true,
+          "supports_mixed_ttl": false,
+          "max_breakpoints": 0
+        }
+      }
+    ],
+    "backends": [
+      {
+        "backend_id": "b",
+        "models": [
+          "fixture"
+        ],
+        "deployment": "api",
+        "priority": 0
+      },
+      {
+        "backend_id": "c",
+        "models": [
+          "fixture"
+        ],
+        "deployment": "api",
+        "priority": 1
+      }
+    ]
+  },
+  "system_chars": 40000,
+  "user_text": "same current query",
+  "old_tools": [
+    {
+      "name": "grep"
+    }
+  ],
+  "new_tools": [
+    {
+      "name": "grep"
+    },
+    {
+      "name": "edit"
+    }
+  ],
+  "gap_s": 600,
+  "hit": {
+    "input_tokens": 10,
+    "output_tokens": 1,
+    "cache_read_tokens": 10000,
+    "cache_write_tokens": 0,
+    "cache_miss_tokens": 0
+  },
+  "miss": {
+    "input_tokens": 10,
+    "output_tokens": 1,
+    "cache_read_tokens": 0,
+    "cache_write_tokens": 10000,
+    "cache_miss_tokens": 10000
+  },
+  "expected": {
+    "new_cold_cost_usd": 0.10112,
+    "new_prior_cost_usd": 0.087611,
+    "prior": 0.15,
+    "hit_charge_usd": 0.010102,
+    "miss_charge_usd": 0.100102
+  }
+}

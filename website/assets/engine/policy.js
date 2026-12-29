@@ -382,6 +382,9 @@ export class PolicyEngine {
             else if (session.invalidatorsHash !== invFp) {
                 ruleFInvalidated = true;
                 session.invalidatorsHash = invFp;
+                // Observations belonged to the previous known cache identity.
+                // Use the ordinary prior until enough new compatible observations.
+                session.hydrateEwma(0, 0, null);
                 reasons.push("Rule F: cache-invalidating request fields changed (tool " +
                     "schema / image usage) — all candidates scored cold");
             }
