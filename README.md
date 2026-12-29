@@ -44,7 +44,9 @@ Use the decision engine in **Python**, **Node.js**, or as a **private HTTP sidec
 
 ## Quick start
 
-LLMPrism is available on [PyPI](https://pypi.org/project/llmprism/) and [npm](https://www.npmjs.com/package/llmprism). Python imports and the existing CLI remain `llmrouter`; Node.js imports use `llmprism`. The GitHub repository and website paths are unchanged.
+Published packages (Dec 29, 2026): [Python 0.6.0 on PyPI](https://pypi.org/project/llmprism/0.6.0/) and [Node.js 0.3.0 on npm](https://www.npmjs.com/package/llmprism/v/0.3.0). Python imports and the existing CLI remain `llmrouter`; Node.js imports use `llmprism`. The GitHub repository and website paths are unchanged.
+
+The current source includes later routing fixes and opt-in SDK APIs, such as the [trusted latency preview](docs/trusted-latency-snapshot.md). The playground uses the source-derived decision engine. Do not assume those changes are in the published packages; use the source installation below for newer functionality.
 
 **Install the published package** (choose either runtime):
 
@@ -104,7 +106,7 @@ Look for `model=… backend=…` on the first line. Below it are the candidate s
 
 ### Run the sidecar
 
-After the Python quick start, run this from the repository root:
+After the Python **source** quick start, run this from the repository root:
 
 ```bash
 python -m llmrouter serve --port 8787 --fleet-config docs/fleet-config.example.json

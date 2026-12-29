@@ -1,5 +1,9 @@
 # Opt-in trusted SDK latency snapshot
 
+> **Source-checkout feature.** The published Python 0.6.0 release predates
+> this API. Build/install the current source for either runtime before
+> using the examples; do not assume the npm 0.3.0 package includes this API.
+
 The current sidecar's backend health is local. Two models at one backend can
 inherit the same EWMA latency, even when their real execution times differ;
 `p99_latency_ms` is a decayed observed maximum, not a measured quantile. The
