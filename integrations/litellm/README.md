@@ -136,8 +136,9 @@ sandbox. The same existing CI workflow runs this shared fixture when either
 its contents or SDK tests change. No new SDK dependency or core runtime
 behavior is introduced.
 
-Only the pinned Bifrost native host and this pinned LiteLLM SDK host have
-adopted the shared fixture; Agentgateway adoption remains open under #111.
+The shared fixture now has verified pinned Bifrost native, LiteLLM SDK,
+and [Agentgateway native](../agentgateway/README.md#shared-text-chat-golden-fixture-111-pinned-native-proof-verified)
+witnesses for their stated synthetic text paths.
 Native Bifrost grants, the SDK's trusted host-supplied scope, and Agentgateway's
 static pool are not equivalent authorization mechanisms. This is not LiteLLM
 Proxy HTTP authentication, client final-delivery acknowledgement, streaming
@@ -634,6 +635,40 @@ CI workflow does not provision that namespace.
   and a disposable child with DNS/connect guards. It demonstrates neither an
   external-user authorization bypass nor actual provider dispatch, authenticated
   Proxy order, native fallback behavior, or a supported production plugin.
+
+  A third pinned SDK mock-only control exercises the distinct
+  [complexity-tier plugin](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_strategy/complexity_router/complexity_router.py#L3146-L3195)
+  on an `auto_router/complexity_router` marker. Its candidates are configured
+  **tier model-group names**, not logical deployment IDs. The same single group
+  is seen under two opposite native deployment blocks; two distinct mock IDs
+  win, even though they share the same provider-model string. Empty output is
+  refused even with an explicit default model. In a deliberately adverse
+  control a **trusted plugin** replaces that given group with a separately
+  configured explicit group outside every tier, and the actual SDK returns
+  that group's mock deployment. A fixture guard refuses the expansion instead;
+  an ordinary explicit request to that group bypasses the marker's plugin.
+  Thus the tier hook cannot establish an authorized exact deployment cohort,
+  and the proposed adapter must independently bind and only narrow the current
+  trusted pool. These are six isolated SDK mock decisions/denials with no
+  provider calls, retries, fallback, cache, paid classifier, compaction or
+  external credentials. They do not demonstrate an external-user authorization
+  bypass or an authenticated Proxy deployment.
+
+  In the [pinned pre-routing path](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/prerouting.py#L896-L928)
+  the host authorization step precedes the strategy. The
+  [member auto-router check](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/proxy/auth/auto_router_checks.py#L23-L63)
+  is specific to member routers, requires an authenticated team and a database,
+  and is not an authorization proof for an operator-configured static marker.
+  A real Proxy process, its separate dependencies and native authenticated
+  model/budget/fallback policy still require independent evidence. Do not use
+  no-auth mode, a master key or disabled common checks as substitutes. Run
+  this and the earlier SDK controls from the repository root with the pinned
+  optional SDK:
+
+  ```sh
+  python -B -m unittest discover -s integrations/litellm/tests -p test_proxy_plugin_boundary.py -v
+  ```
+
 * v1 records the planned recommendation. It does not provide a reliable
   idempotent actual execution/usage feedback transaction. This adapter never
   invents `observed_usage`, feeds recommended pairs back as actual execution,

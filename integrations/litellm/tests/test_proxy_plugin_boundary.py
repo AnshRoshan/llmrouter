@@ -128,6 +128,28 @@ class ProxyPluginBoundary(unittest.TestCase):
         self.assertTrue(dict(os.environ) == parent_env, "parent environment changed")
 
 
+    def test_pinned_complexity_tier_groups_in_disposable_process(self):
+        # The complexity-tier plugin is a separate pre-routing mechanism,
+        # not the general Router plugin or the deployment-ID callback.
+        parent_sdk = sys.modules.get("litellm")
+        parent_env = dict(os.environ)
+        with tempfile.TemporaryDirectory(prefix="llmrouter-complexity-tier-") as tmp:
+            home = Path(tmp)
+            with (home / "result").open("wb") as output:
+                run = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()),
+                                      "--complexity-tier-probe"], env=worker_env(home),
+                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                     timeout=120, check=False)
+            with (home / "result").open("rb") as output:
+                result = output.read(MAX_DIAGNOSTIC_BYTES + 1)
+        self.assertTrue(len(result) <= MAX_DIAGNOSTIC_BYTES, "oversized mock diagnostic")
+        self.assertEqual(run.returncode, 0, "pinned complexity-tier witness failed (11–16: case ordinal + 10)")
+        self.assertTrue(json.loads(result) == {"cases": 6, "retired": 6, "network_calls": 0},
+                        "unexpected complexity-tier mock evidence")
+        self.assertIs(sys.modules.get("litellm"), parent_sdk)
+        self.assertTrue(dict(os.environ) == parent_env, "parent environment changed")
+
+
 def run_worker():
     """Invoked only in the dedicated, sanitized child process."""
     if not __debug__:
@@ -362,9 +384,143 @@ def run_exact_filter_worker():
     return 0
 
 
+def run_complexity_tier_worker():
+    """Actual pinned SDK tier selection over mock responses, not Proxy auth."""
+    import asyncio
+    from contextlib import redirect_stdout, redirect_stderr
+
+    if not __debug__:
+        raise RuntimeError("verification must not be disabled")
+    guard = AssertionError("mock-only witness must not connect to a network endpoint")
+    with patch.object(socket.socket, "connect", side_effect=guard) as connect, \
+         patch.object(socket.socket, "connect_ex", side_effect=guard) as connect_ex, \
+         patch.object(socket, "getaddrinfo", side_effect=guard) as dns, \
+         patch.object(socket.socket, "sendto", side_effect=guard) as sendto, \
+         open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        import litellm
+        from litellm.router_utils import global_callback_holders as callback_holders
+
+        assert importlib.metadata.version("litellm") == "1.115.1"
+        marker = GROUP + "-complexity-marker"
+        tier_group = GROUP + "-complexity-tier"
+        other_group = GROUP + "-complexity-explicit"
+        a, b, c, marker_id = (ID_A + "-tier", ID_B + "-tier", ID_A + "-explicit",
+                              ID_A + "-marker")
+        ids = {a, b, c, marker_id}
+        assert not ids.intersection(litellm.model_cost)
+        initial_holders = holders(callback_holders)
+        started = retired = 0
+        empty_error = "No candidate models left for tier SIMPLE after routing-plugin filtering"
+        guard_error = "fixture refuses a model outside the current tier"
+
+        def entry(group, deployment_id, blocked=False):
+            # Same fictional provider model, exact distinct deployment IDs;
+            # the provider never receives a request because mock_response is set.
+            row = deployment(A, deployment_id, blocked=blocked)
+            row["model_name"] = group
+            row["litellm_params"]["max_retries"] = 0
+            return row
+
+        async def run(mode, expected_id, *, blocked_a=False, explicit=False, denial=None):
+            nonlocal started, retired
+            started += 1
+            # LiteLLM can copy its plugin configuration. Keep only synthetic
+            # group names in this case-local closure, not an instance field.
+            seen = []
+
+            class TierPlugin:
+                async def run(self, context):
+                    allowed = tuple(context.candidate_models)
+                    seen.append(allowed)
+                    if mode == "empty":
+                        context.candidate_models = []
+                    elif mode in ("inject-other", "guard-other"):
+                        if mode == "guard-other" and other_group not in allowed:
+                            raise ValueError(guard_error)
+                        # Deliberately adverse trusted fixture control. An
+                        # adapter must never expand the given current pool.
+                        context.candidate_models = [other_group]
+                    return context
+
+            config = {
+                "tiers": {name: tier_group for name in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+                "default_model": other_group, "plugins": [TierPlugin()],
+                "classifier_type": "heuristic", "adaptive": False,
+                "enable_context_window_escalation": False, "max_tokens_from_tier_model": False,
+                "context_compaction": False, "cache_aware_routing": False, "session_affinity": False,
+            }
+            models = [
+                {"model_name": marker, "litellm_params": {
+                    "model": "auto_router/complexity_router", "complexity_router_config": config},
+                 "model_info": {"id": marker_id}},
+                entry(tier_group, a, blocked=blocked_a),
+                entry(tier_group, b, blocked=not blocked_a),
+                entry(other_group, c),
+            ]
+            previous = litellm.callbacks
+            litellm.callbacks = []
+            router = None
+            try:
+                router = litellm.Router(
+                    model_list=models, routing_strategy="simple-shuffle", enable_pre_call_checks=True,
+                    num_retries=0, max_fallbacks=0, cache_responses=False, fallbacks=[],
+                    default_fallbacks=[], context_window_fallbacks=[], content_policy_fallbacks=[])
+                try:
+                    result = await router.acompletion(
+                        model=other_group if explicit else marker,
+                        messages=[{"role": "user", "content": "hello"}], max_tokens=4)
+                except ValueError as error:
+                    assert type(error) is ValueError and expected_id is None
+                    assert denial in (empty_error, guard_error) and str(error) == denial
+                else:
+                    assert denial is None and expected_id in ids
+                    assert result._hidden_params.get("model_id") == expected_id
+                    assert result.choices[0].message.content == expected_id
+                assert seen == ([] if explicit else [(tier_group,)])
+            finally:
+                if router is not None:
+                    router.retire()
+                    retired += 1
+                litellm.callbacks = previous
+                for deployment_id in ids:
+                    litellm.model_cost.pop(deployment_id, None)
+                for after, before in zip(holders(callback_holders), initial_holders):
+                    assert after <= before
+
+        async def cases():
+            # Same configured tier group given to the plugin, but opposite
+            # native deployment blocks result in different exact mock IDs.
+            await run("preserve", a)
+            await run("preserve", b, blocked_a=True)
+            # Even with an explicit default_model, empty plugin output is a
+            # refusal rather than a request to route elsewhere.
+            await run("empty", None, denial=empty_error)
+            # The pin trusts the plugin-returned group names, not just those
+            # it was given. This is trusted callback behavior, not an attack
+            # by an external client or evidence of an auth bypass.
+            await run("inject-other", c)
+            await run("guard-other", None, denial=guard_error)
+            # An ordinary explicitly named group bypasses this marker's
+            # plugin, even when that plugin would have refused an expansion.
+            await run("guard-other", c, explicit=True)
+
+        try:
+            asyncio.run(cases())
+            assert started == retired == 6 and not ids.intersection(litellm.model_cost)
+            assert not (connect.call_count or connect_ex.call_count or dns.call_count or sendto.call_count)
+        except Exception:
+            # Only a numeric case ordinal leaves the sanitized child, no SDK
+            # records/credentials/messages or raw exception text.
+            return 10 + started
+    print(json.dumps({"cases": started, "retired": retired, "network_calls": 0}))
+    return 0
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--probe"]:
         raise SystemExit(run_worker())
     if sys.argv[1:] == ["--exact-filter-probe"]:
         raise SystemExit(run_exact_filter_worker())
+    if sys.argv[1:] == ["--complexity-tier-probe"]:
+        raise SystemExit(run_complexity_tier_worker())
     raise SystemExit("Run this fixture via unittest discovery")
