@@ -1,0 +1,60 @@
+{
+  "schema": "llmrouter.cache-cost-workload.v1",
+  "atUtc": "2026-01-01T00:00:00+00:00",
+  "fleet": {
+    "schema": "llmrouter-fleet-v2",
+    "models": [{
+      "model_id": "fixture-model", "input_per_mtok": 2, "output_per_mtok": 8,
+      "context_window": 200000, "supports_tools": true, "supports_vision": false,
+      "quality_prior": {"chat": 0.8, "agent": 0.8, "rag": 0.8, "code": 0.8, "batch": 0.8, "vision": 0.8, "unknown": 0.8}, "p50_latency_ms": 100,
+      "cache": {
+        "read_mult": 0.1, "write_mult_5m": 1.25, "write_mult_1h": 2,
+        "min_cacheable_tokens": 1024, "ttl_options": ["5m", "1h"],
+        "ttl_refreshes_on_hit": true, "supports_mixed_ttl": true, "max_breakpoints": 4
+      }
+    }],
+    "backends": [
+      {"backend_id": "A", "models": ["fixture-model"], "deployment": "api", "cost_factor": 19},
+      {"backend_id": "B", "models": ["fixture-model"], "deployment": "api", "cost_factor": 0.1},
+      {"backend_id": "legacy", "models": ["fixture-model"], "deployment": "api", "cost_factor": 1.5},
+      {"backend_id": "zero-input", "models": ["fixture-model"], "deployment": "api", "cost_factor": 7}
+    ],
+    "pair_tariffs": [
+      {"model_id": "fixture-model", "backend_id": "A", "input_per_mtok": 3, "output_per_mtok": 12, "cache_read_per_mtok": 0.3, "cache_write_5m_per_mtok": 3.75, "cache_write_1h_per_mtok": 6},
+      {"model_id": "fixture-model", "backend_id": "B", "input_per_mtok": 1, "output_per_mtok": 16, "cache_read_per_mtok": 0.1, "cache_write_5m_per_mtok": 1.25, "cache_write_1h_per_mtok": 2},
+      {"model_id": "fixture-model", "backend_id": "zero-input", "input_per_mtok": 0, "output_per_mtok": 12, "cache_read_per_mtok": 0.3, "cache_write_5m_per_mtok": 3.75, "cache_write_1h_per_mtok": 6}
+    ]
+  },
+  "defaults": {"prefix": 100000, "input": 110000, "output": 5000, "calls": 1},
+  "states": {
+    "cold": {"source": "declared", "matching": 0},
+    "retained": {"source": "observed", "matching": 100000},
+    "partial": {"source": "observed", "matching": 60000},
+    "expired": {"source": "inferred", "matching": 0},
+    "unknown": {"source": "unknown", "matching": null}
+  },
+  "scenarios": {
+    "cold": {"plans": {"A": {"state": "cold"}, "B": {"state": "cold"}}},
+    "mixed-cold": {"plans": {"A": {"state": "cold", "longWrite": 40000}, "B": {"state": "cold"}}},
+    "partial": {"plans": {"A": {"state": "partial"}, "B": {"state": "cold"}}},
+    "mixed-partial": {"plans": {"A": {"state": "partial", "longWrite": 26000}, "B": {"state": "cold"}}},
+    "return-retained": {"stay": "B", "plans": {"A": {"state": "retained"}, "B": {"state": "retained"}}},
+    "return-expired": {"stay": "B", "plans": {"A": {"state": "expired"}, "B": {"state": "retained"}}},
+    "return-cold-stay": {"stay": "B", "plans": {"A": {"state": "retained"}, "B": {"state": "cold"}}},
+    "five-calls": {"stay": "A", "calls": 5, "plans": {"A": {"state": "retained"}, "B": {"state": "cold"}}},
+    "six-calls": {"stay": "A", "calls": 6, "plans": {"A": {"state": "retained"}, "B": {"state": "cold"}}},
+    "more-calls": {"stay": "A", "calls": 5, "plans": {"A": {"state": "retained"}, "B": {"state": "cold", "calls": 6}}},
+    "output-heavy": {"stay": "A", "output": 20000, "calls": 6, "plans": {"A": {"state": "retained"}, "B": {"state": "retained"}}},
+    "below-minimum": {"prefix": 1000, "input": 11000, "plans": {"A": {"state": "cold"}, "B": {"state": "cold"}}},
+    "ordinary-misses": {"plans": {"legacy": {"state": "partial", "billWrites": false}}},
+    "unknown-reuse": {"stay": "B", "plans": {"A": {"state": "unknown", "assumeMatching": 0}, "B": {"state": "retained"}}},
+    "unknown-reuse-optimistic": {"stay": "B", "plans": {"A": {"state": "unknown", "assumeMatching": 100000}, "B": {"state": "retained"}}},
+    "unknown-paid-write": {"stay": "B", "plans": {"A": {"state": "cold", "unknownRate": "cacheWrite5m"}, "B": {"state": "retained"}}},
+    "unknown-unused-write": {"stay": "B", "calls": 2, "plans": {"A": {"state": "retained", "unknownRate": "cacheWrite5m"}, "B": {"state": "retained"}}},
+    "explicit-zero-input": {"plans": {"zero-input": {"state": "cold"}}},
+    "retry-known": {"stay": "A", "plans": {"A": {"state": "retained"}, "B": {"state": "cold", "failedAttempt": [4000, 0, 0, 0, 1000]}}},
+    "retry-unknown": {"stay": "A", "plans": {"A": {"state": "retained"}, "B": {"state": "cold", "failedAttempt": null}}},
+    "ineligible-stay": {"stay": "A", "plans": {"B": {"state": "cold"}}},
+    "empty-eligible": {"stay": "A", "plans": {}}
+  }
+}
