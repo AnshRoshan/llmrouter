@@ -121,3 +121,6 @@ Identical raw vectors and actual CLI tests are in
 `llmrouter/tests/fixtures/canonical-identity.json`,
 `canonical-request-identity.json` and
 `llmrouter/scripts/sidecar_canonical_identity.py`.
+
+See the offline [legacy explicit-session migration limits](legacy-explicit-migration-rfc.md)
+for concrete counterexamples and conditions a future opt-in import would need.

@@ -1,0 +1,39 @@
+{
+  "fleet": {
+    "schema": "llmrouter-fleet-v1",
+    "models": [{
+      "model_id": "synthetic-model",
+      "input_per_mtok": 1,
+      "output_per_mtok": 2,
+      "context_window": 32768,
+      "supports_tools": false,
+      "supports_vision": false,
+      "quality_prior": {"agent": 0.8, "chat": 0.8, "rag": 0.8, "batch": 0.8, "code": 0.8, "vision": 0.8, "unknown": 0.8},
+      "p50_latency_ms": 100,
+      "cache": {"read_mult": 0.1, "write_mult_5m": 1, "write_mult_1h": 1, "min_cacheable_tokens": 32, "ttl_options": ["5m"], "ttl_refreshes_on_hit": true, "supports_mixed_ttl": false, "max_breakpoints": 0}
+    }],
+    "backends": [
+      {"backend_id": "a", "models": ["synthetic-model"], "deployment": "api", "priority": 0, "cost_factor": 1},
+      {"backend_id": "b", "models": ["synthetic-model"], "deployment": "api", "priority": 1, "cost_factor": 10}
+    ]
+  },
+  "cases": [
+    {"id": "closed-zero", "failures": 0, "retry": null, "saved": 1000, "restored": 0, "open_age": 0, "rate_age": 0, "marker": false, "open": 0, "rate": 0, "route": "a", "half_open": false},
+    {"id": "open", "failures": 5, "retry": null, "saved": 1000.25, "restored": 20.5, "open_age": -0.75, "rate_age": 0, "marker": false, "open": 21.25, "rate": 0, "route": "b", "half_open": false},
+    {"id": "rate-limited", "failures": 1, "retry": 30, "saved": 1000, "restored": 0, "open_age": 0, "rate_age": -30, "marker": false, "open": 0, "rate": 30, "route": "b", "half_open": false},
+    {"id": "both-active", "failures": 5, "retry": 30, "saved": 1000, "restored": 20, "open_age": -1, "rate_age": -30, "marker": false, "open": 21, "rate": 50, "route": "b", "half_open": false},
+    {"id": "expired-rate", "failures": 1, "retry": 10, "saved": 1011, "restored": 0, "open_age": 0, "rate_age": 1, "marker": false, "open": 0, "rate": 0, "route": "a", "half_open": false},
+    {"id": "due-rate", "failures": 1, "retry": 10, "saved": 1010, "restored": 0, "open_age": 0, "rate_age": 0, "marker": false, "open": 0, "rate": 0, "route": "a", "half_open": false},
+    {"id": "half-open-younger-clock", "failures": 5, "retry": null, "saved": 1002, "restored": 0.5, "open_age": 1, "rate_age": 0, "marker": false, "open": 0.5, "rate": 0, "route": "a", "half_open": true},
+    {"id": "half-open-rebased", "failures": 5, "retry": null, "saved": 1002, "restored": 20, "open_age": 1, "rate_age": 0, "marker": false, "open": 19, "rate": 0, "route": "a", "half_open": true},
+    {"id": "exact-deadline", "failures": 5, "retry": null, "saved": 1001, "restored": 20, "open_age": 0, "rate_age": 0, "marker": true, "open": 20, "rate": 0, "route": "a", "half_open": true}
+  ],
+  "malformed_fields": [
+    {"open_until_age": "-1"},
+    {"rate_limited_until_age": true},
+    {"open_until_set": false},
+    {"open_until_set": "true", "open_until_age": 0},
+    {"open_until_set": true, "open_until_age": -1},
+    {"open_until_set": true, "open_until_age": null}
+  ]
+}
