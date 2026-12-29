@@ -1,0 +1,142 @@
+{
+  "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "epoch": "synthetic-v1",
+  "model_id": "synthetic-model",
+  "vectors": [
+    [
+      "tenant-a",
+      "shared-session",
+      "4b11e525144645eb"
+    ],
+    [
+      "tenant-b",
+      "shared-session",
+      "ee2febc5e502aae2"
+    ],
+    [
+      "tenant-α",
+      "shared-session",
+      "5b3b35ac8861b63d"
+    ],
+    [
+      "tenant-😀",
+      "shared-session",
+      "a1b578dac2edd5a8"
+    ],
+    [
+      "a|b",
+      "c",
+      "163e2734eab25af8"
+    ],
+    [
+      "a",
+      "b|c",
+      "00da379c05016a4c"
+    ]
+  ],
+  "fleet": {
+    "schema": "llmrouter-fleet-v1",
+    "models": [
+      {
+        "model_id": "synthetic-model",
+        "input_per_mtok": 1,
+        "output_per_mtok": 2,
+        "context_window": 32768,
+        "supports_tools": false,
+        "supports_vision": false,
+        "quality_prior": {
+          "agent": 0.8,
+          "chat": 0.8,
+          "rag": 0.8,
+          "batch": 0.8,
+          "code": 0.8,
+          "vision": 0.8,
+          "unknown": 0.8
+        },
+        "p50_latency_ms": 100,
+        "cache": {
+          "read_mult": 0.1,
+          "write_mult_5m": 1,
+          "write_mult_1h": 1,
+          "min_cacheable_tokens": 32,
+          "ttl_options": [
+            "5m"
+          ],
+          "ttl_refreshes_on_hit": true,
+          "supports_mixed_ttl": false,
+          "max_breakpoints": 0
+        }
+      },
+      {
+        "model_id": "synthetic-foreign",
+        "input_per_mtok": 0.0001,
+        "output_per_mtok": 0.0002,
+        "context_window": 32768,
+        "supports_tools": false,
+        "supports_vision": false,
+        "quality_prior": {
+          "agent": 0.8,
+          "chat": 0.8,
+          "rag": 0.8,
+          "batch": 0.8,
+          "code": 0.8,
+          "vision": 0.8,
+          "unknown": 0.8
+        },
+        "p50_latency_ms": 100,
+        "cache": {
+          "read_mult": 0.1,
+          "write_mult_5m": 1,
+          "write_mult_1h": 1,
+          "min_cacheable_tokens": 32,
+          "ttl_options": [
+            "5m"
+          ],
+          "ttl_refreshes_on_hit": true,
+          "supports_mixed_ttl": false,
+          "max_breakpoints": 0
+        }
+      }
+    ],
+    "backends": [
+      {
+        "backend_id": "a-native",
+        "models": [
+          "synthetic-model",
+          "synthetic-foreign"
+        ],
+        "deployment": "api",
+        "priority": 0,
+        "cost_factor": 10
+      },
+      {
+        "backend_id": "a-candidate",
+        "models": [
+          "synthetic-model"
+        ],
+        "deployment": "api",
+        "priority": 1,
+        "cost_factor": 2
+      },
+      {
+        "backend_id": "b-native",
+        "models": [
+          "synthetic-model",
+          "synthetic-foreign"
+        ],
+        "deployment": "api",
+        "priority": 0,
+        "cost_factor": 10
+      },
+      {
+        "backend_id": "b-candidate",
+        "models": [
+          "synthetic-model"
+        ],
+        "deployment": "api",
+        "priority": 1,
+        "cost_factor": 1
+      }
+    ]
+  }
+}
