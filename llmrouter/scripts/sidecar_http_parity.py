@@ -324,6 +324,79 @@ def expected_turn_horizon(runtime: str, folder: Path) -> None:
                         assert call(base, "/stats")[1] == before
     print(f"HTTP TURN HORIZON {runtime}: v1/stateless v2, both identity schemes, modeled budget/invalid inputs PASS")
 
+def rule_f_lineage(runtime: str, folder: Path) -> None:
+    """Actual v1 CLI: measured old cache identity must not train the new one."""
+    fixture = json.loads((ROOT / "llmrouter/tests/fixtures/rule-f-lineage.json").read_text())
+    expected = fixture["expected"]
+    fleet = folder / f"{runtime}-rule-f-fleet.json"
+    fleet.write_text(json.dumps(fixture["fleet"]))
+    for scheme in ("legacy-v1", "canonical-v2"):
+        state = folder / f"{runtime}-{scheme}-rule-f-state.json"
+        trace = folder / f"{runtime}-{scheme}-rule-f-trace.jsonl"
+        extra = ("--fleet-config", str(fleet))
+        if scheme == "canonical-v2":
+            extra += ("--identity-scheme", scheme, "--identity-namespace", "rule-f-fixture")
+        with launch(runtime, state, trace, extra=extra) as base:
+            def plan(session, turn, changed, usage, hits, weight, affinity, cost=None, drift=False):
+                request = {
+                    "messages": [{"role": "system", "content": "s" * fixture["system_chars"]},
+                                 {"role": "user", "content": fixture["user_text"]}],
+                    "workload": "chat", "session_id": session,
+                    "expected_gap_s": fixture["gap_s"],
+                    "request_id": f"{session}-{turn}",
+                    "tools": fixture["new_tools" if changed else "old_tools"],
+                    "constraints": {"require_tools": True, "allowed_pairs": [
+                        {"model_id": "fixture", "backend_id": "b"}]},
+                }
+                if usage is not None:
+                    request["observed_usage"] = fixture[usage]
+                status, data, headers = call(base, "/decide", request)
+                assert status == 200, (runtime, scheme, session, turn, status, data)
+                assert (data["model_id"], data["backend_id"]) == ("fixture", "b")
+                assert data["reused_session"] is (turn > 1)
+                assert headers["X-Request-Id"] == request["request_id"]
+                assert "allowed_pairs_v1" in headers["X-LLMRouter-Capabilities"].split(",")
+                assert any("Rule F" in reason for reason in data["reasons"]) is drift
+                candidate, = data["candidates"]
+                assert math.isclose(candidate["affinity"], affinity, abs_tol=1e-12), candidate
+                if cost is not None:
+                    assert math.isclose(candidate["cost_usd"], cost, abs_tol=1e-12), candidate
+                feedback(state, hits=hits, weight=weight, turns=turn, session=session)
+                return candidate["cost_usd"]
+
+            plan("case", 1, False, None, 0, 0, 0)
+            plan("case", 2, False, "hit", .3, .3, expected["prior"])
+            plan("case", 3, False, "hit", .51, .51, 1)
+            # The third old-schema observation belongs to the preceding
+            # completed request, not the changed request carrying it.
+            plan("case", 4, True, "hit", 0, 0, 0, expected["new_cold_cost_usd"], drift=True)
+            plan("case", 5, True, None, 0, 0, expected["prior"], expected["new_prior_cost_usd"])
+            plan("case", 6, True, "miss", 0, .3, expected["prior"], expected["new_prior_cost_usd"])
+            learned = plan("case", 7, True, "miss", 0, .51, 0, expected["new_cold_cost_usd"])
+
+            plan("control", 1, True, None, 0, 0, 0)
+            plan("control", 2, True, "miss", 0, .3, expected["prior"])
+            fresh = plan("control", 3, True, "miss", 0, .51, 0, expected["new_cold_cost_usd"])
+            assert learned == fresh
+            estimate = call(base, "/stats")[1]["cost_estimate"]
+            assert estimate["usage_rows"] == estimate["priced_rows"] == 7
+            assert estimate["unpriced_rows"] == 0 and estimate["complete"] is True
+            assert math.isclose(estimate["subtotal_usd"],
+                                3 * expected["hit_charge_usd"] + 4 * expected["miss_charge_usd"],
+                                abs_tol=1e-12)
+
+        usage_rows = [event for line in trace.read_text().splitlines()
+                      if (event := json.loads(line))["event"] == "usage"]
+        assert len(usage_rows) == 7
+        for event, kind in zip(usage_rows, ("hit",) * 3 + ("miss",) * 4):
+            assert event["model_id"] == "fixture"
+            assert "request_id" not in event  # no false current-request attribution
+            assert all(event[key] == value for key, value in fixture[kind].items())
+            assert math.isclose(event["cost_usd"], expected[kind + "_charge_usd"], abs_tol=1e-12)
+    print(f"HTTP RULE F {runtime}: both identity schemes, cold drift, fresh prior, "
+          "new zero-hit EWMA, matched cost and legacy billing preserved PASS")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="llmrouter-http-parity-") as tmp:
         folder = Path(tmp)
@@ -335,6 +408,8 @@ def main() -> None:
         json_depth_guard("node", folder)
         expected_turn_horizon("python", folder)
         expected_turn_horizon("node", folder)
+        rule_f_lineage("python", folder)
+        rule_f_lineage("node", folder)
         # The broader stateful authorization/cost matrix uses the same real
         # CLI entrypoints and independently derived expected eligible sets.
         from sidecar_route_matrix import run as route_matrix

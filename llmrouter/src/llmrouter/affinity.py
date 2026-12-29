@@ -77,9 +77,9 @@ class SessionPolicy:
     #: turns left to migrate. A real, surfaced metric.
     stranded_count: int = 0
     #: Fingerprint of the request fields that are part of the provider's cache
-    #: key but outside the prefix (tool schemas, images). When it drifts within a
-    #: live session the cache is gone — Rule F — and the session must be scored
-    #: cold until the counters say otherwise.
+    #: key but outside the prefix (tool schemas, images). Known drift within a
+    #: live session scores that decision cold and clears incompatible measured
+    #: usage (Rule F). Later plans use the prior until enough new observations.
     invalidators_hash: str | None = None
     last_seen: float = field(default_factory=time.monotonic)
     #: Older snapshots counted lookups, not logical turns. Never infer their
