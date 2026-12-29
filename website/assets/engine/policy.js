@@ -81,6 +81,94 @@ function isContentArray(values) {
     }
     return false;
 }
+// Match the existing HTTP/request projection bound in scale, including for
+// direct legacy SDK graphs. Keep this separate from identity/quality features.
+const MAX_NESTED_RESULT_SLOTS = 10 * 1024 * 1024;
+/** Eligibility only: known image blocks inside typed result-content arrays.
+ * Do not descend arbitrary JSON result objects, tool arguments or new aliases. */
+function nestedResultHasImages(req) {
+    if (req.messages.every(message => typeof message.content === "string"))
+        return false;
+    let remaining = MAX_NESTED_RESULT_SLOTS;
+    const active = new Set();
+    let needsVision = false;
+    const stack = [];
+    function reserve(values) {
+        const length = values.length;
+        if (!Number.isSafeInteger(length) || length < 0 || length > remaining) {
+            throw new Error("nested result capability scan exceeds bounds");
+        }
+        remaining -= length;
+        // The normal array iterator and indexed reads have the same semantics.
+        // Allow other (e.g. cross-realm) direct SDK iterators only while their
+        // bounded observed elements agree with the indexed content.
+        const iterate = values[Symbol.iterator];
+        if (typeof iterate !== "function")
+            throw new Error("nested result capability scan inconsistent iteration");
+        return { values, length, index: 0, iterator: iterate === Array.prototype[Symbol.iterator] ? null : iterate.call(values) };
+    }
+    function read(frame) {
+        const value = frame.values[frame.index++];
+        if (frame.iterator) {
+            const item = frame.iterator.next();
+            if (item.done || !Object.is(item.value, value))
+                throw new Error("nested result capability scan inconsistent iteration");
+        }
+        return value;
+    }
+    function finish(frame) {
+        if (frame.values.length !== frame.length || (frame.iterator && !frame.iterator.next().done)) {
+            throw new Error("nested result capability scan inconsistent iteration");
+        }
+    }
+    function enter(value) {
+        if (!Array.isArray(value))
+            return;
+        if (active.has(value))
+            throw new Error("cyclic nested result capability input");
+        // A shared array consumes slots per occurrence, as the estimator expands
+        // each visit. Only a repeated identity on the active path is a cycle.
+        const frame = reserve(value);
+        active.add(value);
+        stack.push(frame);
+    }
+    const resultContent = (block) => Object.hasOwn(block, "content") ? block.content : block.output;
+    for (const message of req.messages) {
+        if (!Array.isArray(message.content))
+            continue;
+        const outer = reserve(message.content);
+        while (outer.index < outer.length) {
+            const block = asObject(read(outer));
+            if (!block || typeof block.type !== "string" || !TOOL_RESULT_TYPES.has(block.type))
+                continue;
+            enter(resultContent(block));
+            while (stack.length > 0) {
+                const frame = stack[stack.length - 1];
+                if (frame.index >= frame.length) {
+                    finish(frame);
+                    stack.pop();
+                    active.delete(frame.values);
+                    continue;
+                }
+                const value = read(frame);
+                if (Array.isArray(value)) {
+                    enter(value);
+                    continue;
+                }
+                const child = asObject(value);
+                if (!child || typeof child.type !== "string")
+                    continue;
+                if (child.type === "image" || child.type === "image_url")
+                    needsVision = true;
+                else if (TOOL_RESULT_TYPES.has(child.type))
+                    enter(resultContent(child));
+            }
+        }
+        finish(outer);
+    }
+    // The subsequent text estimator still visits the rest of the structure.
+    return needsVision;
+}
 /** Text-only heuristic: count known tool-call text and nested result text,
  * not raw modality representations. Plain structured tool output and call
  * arguments are approximated as compact JSON; actual provider usage wins. */
@@ -334,6 +422,7 @@ export class PolicyEngine {
         if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
             throw new NoEligibleRouteError(true, "allowed_pairs explicitly empty; no eligible routes");
         }
+        nestedResultHasImages(req);
         if (useSession)
             this.decisionCount += 1;
         const reasons = [];
@@ -341,6 +430,10 @@ export class PolicyEngine {
         // ---- 1. workload class (Path A then Path B) -------------------------
         const signal = detached ? WorkloadResolver.prototype.resolve.call(this.resolver, req, false, false)
             : this.resolver.resolve(req, useSession);
+        // A supplied resolver/classifier can change SDK result content. Recheck
+        // once before features/estimation and scoring; later callbacks must keep
+        // request fields stable for the remainder of this decision.
+        const nestedVisionRequired = nestedResultHasImages(req);
         const available = (modelId) => detached
             ? this.backends.availableFor(modelId, now, true) : this.backends.availableFor(modelId, now);
         const workload = signal.workload;
@@ -398,6 +491,8 @@ export class PolicyEngine {
         const longTokens = new Map();
         for (const card of this.prices.all()) {
             if (!allowed.has(card.modelId))
+                continue;
+            if (nestedVisionRequired && !card.supportsVision)
                 continue;
             if (!this.passesHardConstraints(card, req, workload, totalTokens, features))
                 continue;

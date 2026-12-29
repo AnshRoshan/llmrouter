@@ -43,6 +43,55 @@ candidate list, not just the selected model); the first structured fixture
 should preserve this result through the native host, not invent a second
 routing algorithm.
 
+## Ordinary SDK vision eligibility (bounded existing-content fix)
+
+The existing top-level image check does not inspect a standard typed
+`tool_result` content array. A synthetic SDK conversation with a tool call
+and an image returned inside its typed result formerly kept a cheaper
+text-only model eligible, including when it was the only explicitly allowed
+pair. The same image as a top-level block excluded that model. These are
+decision-only fixtures using declared model capabilities, not proof that any
+gateway or execution adapter dispatches or supports the image.
+
+The hard candidate gate now also recognizes the existing `image` and
+`image_url` discriminators within explicitly typed result-content arrays
+(including nested arrays and the existing typed result wrappers). It walks
+only those array structures and the recognized wrappers, honors
+`content` before `output`, and does not inspect arbitrary literal object
+properties or tool-call arguments. A direct typed object as the result's
+content is not newly classified as media by this array-only gate, and
+`input_image`, other modality aliases and raw structured response formats
+are not newly gated or supported. Their capability/identity contract is
+separate; this is not universal modality recognition. The iterative structural
+scan visits all recognized slots, even after finding media, and budgets every
+array occurrence (including shared references) at 10 Mi slots per scan on the
+scale of the existing request limit. Traversed cycles, over-budget structures
+and inconsistent direct-SDK sequence lengths/iterations are refused rather
+than guessing compatibility. It checks before and again after the workload
+resolver, before scoring/estimation; later request fields and SDK callbacks
+must remain stable. This is not general validation of arbitrary custom or
+cyclic SDK graphs, a new depth limit, or provider media validation.
+
+The additional gate only excludes models that already declare no vision
+support; it cannot add a route outside the host's exact eligible pairs or
+prove a provider capability. An empty compatible pool abstains. Existing
+public image-presence, workload inference, quality features, token
+estimation, checkpoint formats and legacy/canonical session and invalidator
+identities are deliberately unchanged. Consequently a nested image is not
+new cache-locality evidence or a new cache-identity invalidator under this
+patch; a future identity/feature contract change would need a separately
+reviewed migration. The native Bifrost structured/tool/multimodal alias
+limitations in this RFC are unchanged.
+
+The paired decision SDK fixture is exercised by
+`llmrouter/tests/test_nested_vision_eligibility.py` and
+`npm/llmrouter/test/nested-vision-eligibility.test.mjs`, including ordinary
+and canonical detached scoring, warm forced eligibility, exact-pair and
+model-only refusal, unchanged public identity/feature controls, literal
+structured results that must not be mistaken for provider media, bounded
+structural rejection after finding an image, and a resolver adding an image
+before the hard gate.
+
 ## Why an ordinary “supports schema” flag is insufficient
 
 The pinned Bifrost source deliberately stores response-format objects as

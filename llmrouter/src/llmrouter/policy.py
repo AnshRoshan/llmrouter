@@ -20,7 +20,7 @@ import re
 import time
 from datetime import datetime
 from dataclasses import dataclass, field, replace
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 from . import economics
 from .affinity import SessionPolicy, affinity_prior, pick_backend, rendezvous_pick
@@ -84,6 +84,120 @@ def _is_content_array(values: Sequence[Any]) -> bool:
         if isinstance(value, (list, tuple)):
             pending.extend(value)
     return False
+
+
+# Match the existing HTTP/request projection bound in scale. Do not let a
+# direct legacy SDK graph turn the capability check into an unbounded walk.
+_MAX_NESTED_RESULT_SLOTS = 10 * 1024 * 1024
+
+
+def _nested_result_has_images(req: RoutingRequest) -> bool:
+    """Eligibility only: known image blocks inside typed result-content arrays.
+
+    Do not reinterpret arbitrary JSON results, call arguments, or unknown
+    modality aliases, and do not change the public identity/feature predicate.
+    """
+    if all(isinstance(message.content, str) for message in req.messages):
+        return False
+    remaining = _MAX_NESTED_RESULT_SLOTS
+    active: set[int] = set()
+    stack: list[tuple[int, Iterator[Any]]] = []
+    needs_vision = False
+
+    def same_slot(left: Any, right: Any) -> bool:
+        if left is right:
+            return True
+        # Exact built-in scalar equality only; never invoke custom __eq__.
+        kind = type(left)
+        return (kind is type(right) and
+                (kind is str or kind is bool or kind is int or kind is float or kind is bytes)
+                and left == right)
+
+    def bounded_values(values: Sequence[Any]) -> Iterator[Any]:
+        nonlocal remaining
+        length = len(values)
+        if length > remaining:
+            raise ValueError("nested result capability scan exceeds bounds")
+        remaining -= length
+        if type(values) is list or type(values) is tuple:
+            count = 0
+            for value in values:
+                if count >= length:
+                    raise ValueError("nested result capability scan inconsistent length")
+                count += 1
+                yield value
+            if count != length or len(values) != length:
+                raise ValueError("nested result capability scan inconsistent length")
+            return
+
+        # Non-exact direct SDK sequences must agree under forward, indexed
+        # and reverse traversal: existing feature/estimator paths use each.
+        items, reverse = iter(values), reversed(values)
+        for i in range(length):
+            try:
+                value = next(items)
+                back = next(reverse)
+                indexed, indexed_back = values[i], values[length - 1 - i]
+            except (IndexError, StopIteration):
+                raise ValueError("nested result capability scan inconsistent length") from None
+            if not same_slot(value, indexed) or not same_slot(back, indexed_back):
+                raise ValueError("nested result capability scan inconsistent iteration")
+            yield value
+        for iterator in (items, reverse):
+            try:
+                next(iterator)
+            except StopIteration:
+                continue
+            raise ValueError("nested result capability scan inconsistent length")
+        if len(values) != length:
+            raise ValueError("nested result capability scan inconsistent length")
+
+    def enter(value: Any) -> None:
+        if not isinstance(value, (list, tuple)):
+            return
+        key = id(value)
+        if key in active:
+            raise ValueError("cyclic nested result capability input")
+        # Only the active path denotes a cycle. Count each occurrence of a
+        # shared array, as the existing text estimator expands every visit.
+        active.add(key)
+        stack.append((key, bounded_values(value)))
+
+    def result_content(block: Mapping[str, Any]) -> Any:
+        return block.get("content", block.get("output"))
+
+    for message in req.messages:
+        if isinstance(message.content, str):
+            continue
+        for block in bounded_values(message.content):
+            if type(block) is not dict and not isinstance(block, Mapping):
+                continue
+            kind = block.get("type")
+            if not isinstance(kind, str) or kind not in _TOOL_RESULT_TYPES:
+                continue
+            enter(result_content(block))
+            while stack:
+                key, values = stack[-1]
+                try:
+                    value = next(values)
+                except StopIteration:
+                    stack.pop()
+                    active.remove(key)
+                    continue
+                if isinstance(value, (list, tuple)):
+                    enter(value)
+                    continue
+                if type(value) is not dict and not isinstance(value, Mapping):
+                    continue
+                kind = value.get("type")
+                if isinstance(kind, str):
+                    if kind in ("image", "image_url"):
+                        needs_vision = True
+                    elif kind in _TOOL_RESULT_TYPES:
+                        enter(result_content(value))
+    # Do not stop at the first image: the later estimator still visits the
+    # rest of this recognized structure, including later sibling arrays.
+    return needs_vision
 
 
 def _estimate_text(message: Message) -> str:
@@ -435,6 +549,7 @@ class PolicyEngine:
         self.validate_allowed_pairs(req)
         if req.constraints.allowed_pairs is not None and not req.constraints.allowed_pairs:
             raise RuntimeError("allowed_pairs explicitly empty; no eligible routes")
+        _nested_result_has_images(req)
         now = now if now is not None else time.monotonic()
         reasons: list[str] = []
         w = self.config.weights
@@ -443,6 +558,10 @@ class PolicyEngine:
         signal = (WorkloadResolver.resolve(self.resolver, req, remember=False, allow_classifier=False)
                   if detached else self.resolver.resolve(req) if remember
                   else self.resolver.resolve(req, remember=False))
+        # An SDK-supplied resolver/classifier may have changed result content.
+        # Check once again before feature extraction/estimation and scoring;
+        # the remaining decision assumes stable request fields and callbacks.
+        nested_vision_required = _nested_result_has_images(req)
         def available(model_id: str) -> tuple[BackendSpec, ...]:
             return (self.backends.available_for(model_id, now, read_only=True)
                     if detached else self.backends.available_for(model_id, now))
@@ -523,6 +642,8 @@ class PolicyEngine:
         long_tokens: dict[str, int] = {}
         for card in self.prices.all():
             if card.model_id not in allowed:
+                continue
+            if nested_vision_required and card.supports_vision is False:
                 continue
             if not self._passes_hard_constraints(card, req, workload,
                                                  total_tokens, features):
