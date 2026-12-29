@@ -154,7 +154,24 @@ This is a prototype, not a production throughput claim.
 Send attempts and finals to the **same process** that accepted the plan;
 restarting it loses the private affinity state and all receipt deduplication.
 There is no persistence, cross-replica learning, exactly-once durability,
-global billing, quality training, or automatic repin. The optional trace
+global billing, quality training, or automatic repin.
+
+The actual CLI regression also sends complete plan/final requests while its
+synthetic client deliberately discards the response (never reads it).
+A matching accepted local trace row is a test barrier, not delivery proof.
+With two live sidecars sharing the test token/namespace, a lost plan retry
+on its owning process is refused as duplicate; the identical request at the
+other process issues a different decision, **not** safe failover. A final
+receipt replay at its owner reports no new application and retains the
+single-sample next-decision quote. A separately acknowledged second matching
+zero-hit sample moves the quote to measured zero, ruling out no learning on
+the initial receipt. The other process refuses that receipt as unknown and
+remains cold. All attempts are synthetic; no provider is
+dispatched. This checks acknowledgement loss and process scope in current
+HTTP behaviour, not packet loss, shared storage, or an atomic crash-recovery
+claim (#121).
+
+The optional trace
 emits only accepted opaque IDs, exact routes, normalized attempt usage and
 final receipt statuses. It never copies usage into a final row or logs
 raw prompts, session references, internal keys or identity digests, even
