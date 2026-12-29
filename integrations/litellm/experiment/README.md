@@ -75,8 +75,9 @@ prompts with one of five declared tariffs, and `--tariff-suite` replays all
 five, one after another:
 
 ```sh
-python -B integrations/litellm/experiment/run.py --seed 11 --tariff-suite --out ./tariff-fixture-suite
+python -B integrations/litellm/experiment/run.py --seed 11 --tariff-suite --task-evidence --out ./tariff-fixture-suite
 LLMROUTER_TARIFF_SUITE_DIR=./tariff-fixture-suite \
+  LLMROUTER_REQUIRE_TASK_EVIDENCE=1 \
   python -B -m unittest discover -s integrations/litellm/experiment -p test_tariff_replay.py -v
 python -B llmrouter/eval/gateway/report.py ./tariff-fixture-suite/observations.jsonl
 ```
@@ -118,6 +119,54 @@ requests, 260 rows and 10 matched groups. The two groups of a scenario share
 one sidecar run. Compare within a group; never add groups or scenarios up.
 [`test_tariff_replay.py`](test_tariff_replay.py) works out every bucket and
 charge again from the served route and the virtual time.
+
+## Optional matched whole-task artifacts
+
+Add `--task-evidence` to the existing runner (including `--tariff-suite`) to
+connect this replay to the existing [whole-task evidence auditor](../../../llmrouter/eval/gateway/task-evidence.md).
+No new policy or provider requests are added; the original three files and their
+schemas are unchanged. In each scenario output directory, before executing any
+worker, the runner writes two task manifests under `task-evidence/native-default/`
+and `task-evidence/native-affinity/`. The cohort is derived from the planned
+workload, **not** whichever observations arrive: four ordered cases each for
+`s01`, `s02`, and `s03`, plus the single `outage` case. The 13 expected cases
+belong to four fixed task units per arm. These predeclared files are local
+experiment inputs, not signed or independently authenticated evidence.
+
+After the workers complete, each directory also contains `observations.jsonl`
+(the exact rows of that single comparison in the original aggregate) and
+`report.json` (the existing task audit, without labels). Re-run the report
+directly, for example after the suite command above:
+
+```sh
+python -B llmrouter/eval/gateway/task_report.py \
+  ./tariff-fixture-suite/hidden-expiry/task-evidence/native-default/manifest.json \
+  ./tariff-fixture-suite/hidden-expiry/task-evidence/native-default/observations.jsonl
+```
+
+The suite has ten separate task reports, all with the same declared task and
+case IDs. Within each scenario the two reports reuse **one physical sidecar
+run**; do not sum or treat them as independent replications. The group-specific
+observations contain synthetic IDs and normalized evidence, not prompts, keys
+or endpoint URLs. If a worker fails unexpectedly you may see predeclared
+manifests without corresponding observations/report; that is an incomplete
+run, not a zero-cost result. A missing case in both arms still reduces coverage.
+With `--tariff-suite --task-evidence`, an incomplete predeclared cohort fails the
+suite before its aggregate files are written. If a worker or task exporter
+fails, the command exits nonzero; earlier scenario manifests, raw files or
+partial audits may remain for investigation.
+
+The synthetic SDK responses and transport verdicts are not independent task
+judgments. No labels are automatically constructed, not even for the deliberate
+terminal 503. The tariff runs can report complete fictional costs (including
+the known zero-cost outage); the ordinary unpriced run cannot. In either case
+four task verdicts per arm, independent quality scores, cost per successful
+task and cost-quality comparison remain unknown until separately adjudicated
+labels bind the exact ordered request IDs. To use those labels, supply a
+separate `--labels` file on the task auditor command; do not infer labels from
+HTTP success, router priors or the synthetic `expect_failure` field. This is a
+matched fixed-transcript lab, not an adaptive multi-turn quality experiment,
+production saving claim or a comparison of paid provider quality.
 
 ## What can (and cannot) be concluded
 

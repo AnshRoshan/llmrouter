@@ -21,6 +21,8 @@ from collections import Counter
 from datetime import datetime
 from typing import Any, Iterator, Mapping, Sequence
 
+from .trace import _segment
+
 #: The report's visual language = the docs-site design tokens (DESIGN.md):
 #: near-black zinc ground, one electric-blue accent, mono for every number.
 _CSS = """
@@ -65,15 +67,14 @@ def _mono(x: float) -> str:
 
 
 def iter_events(path: str) -> Iterator[dict[str, Any]]:
-    """Yield events oldest-first across the whole recorder: gzipped history
-    segments (trace.N.jsonl.gz, highest index = oldest) then the active file."""
+    """Yield events oldest-first across contiguous gzipped history segments
+    (highest index = oldest), then the active file."""
     segments = []
-    base = path[: -len(".jsonl")] if path.endswith(".jsonl") else path
     i = 1
-    # Segment count is bounded by max_files (~10) but scan until a gap: the
-    # reader must not depend on the writer's retention settings.
-    while os.path.exists(f"{base}.{i}.jsonl.gz"):
-        segments.append(f"{base}.{i}.jsonl.gz")
+    # Follow the writer's exact naming contract, including paths without
+    # a .jsonl suffix. Scan until a gap rather than assuming its max_files.
+    while os.path.exists(segment := _segment(path, i)):
+        segments.append(segment)
         i += 1
     segments.reverse()  # highest index (oldest) first
     sources: Sequence[tuple[str, bool]] = (

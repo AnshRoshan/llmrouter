@@ -12,6 +12,7 @@ on:
       - 'integrations/litellm/tests/test_tariff_scenarios.py'
       - 'integrations/litellm/tests/fixtures/**'
       - 'llmrouter/eval/gateway/report.py'
+      - 'llmrouter/eval/gateway/task_report.py'
       - '.github/workflows/litellm-tariff-replay.yml'
   push:
     branches: [main]
@@ -23,6 +24,7 @@ on:
       - 'integrations/litellm/tests/test_tariff_scenarios.py'
       - 'integrations/litellm/tests/fixtures/**'
       - 'llmrouter/eval/gateway/report.py'
+      - 'llmrouter/eval/gateway/task_report.py'
       - '.github/workflows/litellm-tariff-replay.yml'
   workflow_dispatch:
 
@@ -46,8 +48,9 @@ jobs:
       - name: Install core and pinned optional SDK
         run: python -m pip install -e llmrouter -r integrations/litellm/requirements.txt
       - name: Replay every declared scenario
-        run: python -B integrations/litellm/experiment/run.py --seed 11 --tariff-suite --out "$RUNNER_TEMP/suite"
+        run: python -B integrations/litellm/experiment/run.py --seed 11 --tariff-suite --task-evidence --out "$RUNNER_TEMP/suite"
       - name: Work out usage and charges again
         env:
           LLMROUTER_TARIFF_SUITE_DIR: ${{ runner.temp }}/suite
+          LLMROUTER_REQUIRE_TASK_EVIDENCE: '1'
         run: python -B -m unittest discover -s integrations/litellm/experiment -p test_tariff_replay.py -v

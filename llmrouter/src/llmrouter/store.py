@@ -103,12 +103,16 @@ def _load_sessions(store: SessionStore, data: MappingOrNone, now: float) -> None
 def _dump_health(backends: Any, mono: float) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for bid, h in backends._health.items():
+        open_age = mono - h.open_until if h.open_until else 0.0
         out[bid] = {
             "successes": h.successes, "failures": h.failures,
             "consecutive_failures": h.consecutive_failures,
             "ewma_latency_ms": h.ewma_latency_ms,
             "p99_latency_ms": h.p99_latency_ms,
-            "open_until_age": mono - h.open_until if h.open_until else 0.0,
+            "open_until_age": open_age,
+            # Zero historically meant no deadline. Only distinguish a real
+            # deadline exactly at the saved clock; old readers ignore this.
+            **({"open_until_set": True} if h.open_until > 0 and open_age == 0 else {}),
             "rate_limited_until_age":
                 mono - h.rate_limited_until if h.rate_limited_until else 0.0,
             "last_error": h.last_error,
@@ -116,7 +120,65 @@ def _dump_health(backends: Any, mono: float) -> dict[str, Any]:
     return out
 
 
-def _load_health(backends: Any, data: MappingOrNone, now: float) -> None:
+def _health_age(value: Any) -> float:
+    # Writers use signed finite numbers; missing/null is the old zero default.
+    if value is None:
+        return 0.0
+    if type(value) not in (int, float):
+        raise ValueError("invalid health deadline snapshot")
+    try:
+        age = float(value)
+    except OverflowError:
+        raise ValueError("invalid health deadline snapshot") from None
+    if not math.isfinite(age):
+        raise ValueError("invalid health deadline snapshot")
+    return age
+
+
+def _rebase_health_deadline(age: float, now: float, *,
+                            circuit: bool, due: bool = False) -> float:
+    if age < 0:
+        # Negative age means the deadline was still in the future when saved.
+        deadline = now - age
+        if not math.isfinite(deadline) or deadline <= now:
+            raise ValueError("unrepresentable health deadline snapshot")
+        return deadline
+    if not circuit or (age == 0 and not due):
+        return 0.0
+    # An elapsed circuit is HALF_OPEN, not closed. Preserve its due phase
+    # even when the new monotonic origin is younger than the saved age.
+    if now <= 0:
+        raise ValueError("cannot represent due circuit at this restore clock")
+    deadline = now - age
+    return deadline if deadline > 0 else now
+
+
+def _health_deadlines(data: MappingOrNone, now: float) -> dict[str, tuple[float, float]]:
+    """Validate all health ages before any snapshot state is restored."""
+    if not math.isfinite(now) or now < 0:
+        raise ValueError("invalid health restore clock")
+    if data is None:
+        return {}
+    if not isinstance(data, Mapping):
+        raise ValueError("invalid health deadline snapshot")
+    deadlines: dict[str, tuple[float, float]] = {}
+    for bid, d in data.items():
+        if not isinstance(d, Mapping):
+            raise ValueError("invalid health deadline snapshot")
+        raw_open = d.get("open_until_age")
+        open_age = _health_age(raw_open)
+        rate_age = _health_age(d.get("rate_limited_until_age"))
+        due = "open_until_set" in d
+        if due and (d["open_until_set"] is not True
+                    or type(raw_open) not in (int, float) or open_age != 0):
+            raise ValueError("invalid health deadline snapshot marker")
+        deadlines[bid] = (_rebase_health_deadline(open_age, now, circuit=True, due=due),
+                          _rebase_health_deadline(rate_age, now, circuit=False))
+    return deadlines
+
+
+def _load_health(backends: Any, data: MappingOrNone,
+                 deadlines: Mapping[str, tuple[float, float]]) -> None:
     if not data:
         return
     for bid, d in data.items():
@@ -131,10 +193,7 @@ def _load_health(backends: Any, data: MappingOrNone, now: float) -> None:
         # make a restart look like saturation.
         h.half_open_probes = 0
         h.in_flight = 0
-        open_age = float(d.get("open_until_age") or 0.0)
-        h.open_until = (now - open_age) if open_age > 0 else 0.0
-        rl_age = float(d.get("rate_limited_until_age") or 0.0)
-        h.rate_limited_until = (now - rl_age) if rl_age > 0 else 0.0
+        h.open_until, h.rate_limited_until = deadlines[bid]
         h.last_error = d.get("last_error")
 
 
@@ -228,8 +287,9 @@ def restore_snapshot(router: Any, snap: Mapping[str, Any]) -> None:
     """
     _validate_snapshot_identity(router, snap)
     now = time.monotonic()
+    deadlines = _health_deadlines(snap.get("backend_health"), now)
     _load_sessions(router.sessions, snap.get("sessions"), now)
-    _load_health(router.backends, snap.get("backend_health"), now)
+    _load_health(router.backends, snap.get("backend_health"), deadlines)
     _load_fingerprints(router.resolver.fingerprints, snap.get("fingerprints"))
     _load_pairs(router.pairs, snap.get("pairs"))
     counters = snap.get("counters") or {}

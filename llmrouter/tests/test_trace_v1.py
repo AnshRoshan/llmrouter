@@ -89,6 +89,49 @@ def test_iter_events_orders_oldest_first(tmp_path):
     assert flat[-1] == "ordered 7"
 
 
+@pytest.mark.parametrize(("name", "history", "wrong"), [
+    ("trace.jsonl", "trace.{}.jsonl.gz", "trace.jsonl.{}.gz"),
+    ("app.log", "app.log.{}.gz", "app.log.{}.jsonl.gz"),
+    ("trace", "trace.{}.gz", "trace.{}.jsonl.gz"),
+])
+def test_reads_exact_rotated_filename_family(tmp_path, name, history, wrong):
+    path = tmp_path / name
+    sink = TraceSink(str(path), max_bytes=1024, max_files=3)
+    for turn in range(6):
+        # One event exceeds the rotation threshold; four events survive:
+        # three history slots plus the active segment.
+        sink.write("decision", {"request_id": f"fixture-{turn}", "text": "x" * 1500})
+    sink.close()
+    for i in (1, 2, 3):
+        assert (tmp_path / history.format(i)).is_file()
+    assert not (tmp_path / history.format(4)).exists()
+
+    # A sibling matching the other naming convention is not this trace.
+    # For non-.jsonl paths the original reader even picked up an unrelated
+    # recorder's valid archives; use its actual writer, not malformed input.
+    if name.endswith(".jsonl"):
+        with gzip.open(tmp_path / wrong.format(1), "wt", encoding="utf-8") as f:
+            f.write(json.dumps({"schema": "llmrouter-trace-v1", "event": "decision",
+                                "ts": "2026-01-01T00:00:00Z",
+                                "request_id": "other-trace"}) + "\n")
+    else:
+        sibling_path = tmp_path / f"{name}.jsonl"
+        sibling = TraceSink(str(sibling_path), max_bytes=1024, max_files=3)
+        sibling.write("decision", {"request_id": "other-trace", "text": "y" * 1500})
+        sibling.write("decision", {"request_id": "other-active", "text": "z" * 1500})
+        sibling.close()
+        assert [row["request_id"] for row in iter_events(str(sibling_path))] == [
+            "other-trace", "other-active",
+        ]
+    assert (tmp_path / wrong.format(1)).is_file()
+    assert [row["request_id"] for row in iter_events(str(path))] == [
+        "fixture-2", "fixture-3", "fixture-4", "fixture-5",
+    ]
+    assert find_event(str(path), request_id="fixture-2")[0] == 1
+    assert find_event(str(path), request_id="fixture-1") is None
+    assert find_event(str(path), request_id="other-trace") is None
+
+
 def test_sampling_traces_every_nth_decision_but_all_usage(tmp_path):
     trace_path, sink, router = _traced_router(tmp_path, sample_rate=3)
     _drive(router, turns=9)

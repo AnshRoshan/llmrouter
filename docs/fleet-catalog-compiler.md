@@ -105,6 +105,10 @@ record; per-lane merging of source records is intentionally unsupported.
   version, and unknown pairs are rejected. This is a strict **operator local
   catalog format**, not a universal LiteLLM/vendor price-map importer.
 
+For a separate, read-only comparison of deployment-specific lifecycle declarations
+against the shared model cache metadata, use the [cache contract shape audit](cache-contract-audit.md).
+It does not validate prices or cache residency.
+
 ## What to inspect
 
 The JSON review report includes exact base/catalog/output byte digests, as-of
