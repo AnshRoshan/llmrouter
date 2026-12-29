@@ -1013,9 +1013,18 @@ class Router:
         if req.identity != self.identity:
             raise ValueError("request identity does not match configured router")
         session = self.sessions.peek(req.sticky_key())
-        if session is None:
-            # Unattributable reports are diagnostic coverage only, never
-            # priced or pinned. Do not create a session from usage.
+        now = time.monotonic()
+        # peek is deliberately non-touching. Apply the same expiry boundary
+        # as the legacy session lookup, without letting an unattributable
+        # report revive an expired session or extend its lifetime. Zero is
+        # the historical no-deadline sentinel (including older snapshots).
+        expiry = session.expires_at if session is not None else 0.0
+        try:
+            finite = (type(expiry) in (int, float)
+                      and math.isfinite(expiry) and math.isfinite(now))
+        except (OverflowError, TypeError):
+            finite = False
+        if session is None or not finite or (expiry != 0 and now > expiry):
             self._live_cost.record(None)
             return
         model_id, backend_id = session.pinned_model, session.pinned_backend
@@ -1030,7 +1039,7 @@ class Router:
             self._live_cost.record(None)
             return
         session.record_usage(usage.cache_read_tokens, usage.learning_miss_tokens)
-        self.sessions.put(session)
+        self.sessions.put(session, now=now)
         measured = self._record_usage_cost(
             model_id, usage, known=usage.billable_counters_known is not False)
         if self._trace is not None:
