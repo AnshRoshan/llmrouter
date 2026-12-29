@@ -1,0 +1,27 @@
+{
+  "schema": "llmrouter.cache-return-workload.v1",
+  "prefixTokens": 100000, "ttlSeconds": 300,
+  "ratesNanoUsdPerToken": {"A": {"read": 300, "write": 3750}, "B": {"read": 100, "write": 1250}},
+  "initial": [[0, "A", 100000, 0], [0, "B", 0, 0]],
+  "schedules": {
+    "both": [[10,"AB"], [20,"AB"], [30,"AB"], [40,"AB"]],
+    "restore": [[10,"A"], [20,"A"], [30,"B"], [40,"AB"]],
+    "after-expiry": [[10,"A"], [20,"A"], [30,"B"], [330,"AB"]]
+  },
+  "sessions": {
+    "always-eligible": {"schedule":"both"},
+    "both-retained": {"schedule":"restore"},
+    "only-A-retained": {"schedule":"restore", "events":[[39,"B",0,39]]},
+    "A-evicted": {"schedule":"restore", "events":[[39,"A",0,39]]},
+    "A-partial": {"schedule":"restore", "events":[[39,"A",60000,39]]},
+    "hidden-eviction": {"schedule":"restore", "events":[[39,"B",0,39],[39,"A",0,null]]},
+    "expired": {"schedule":"after-expiry"},
+    "rejected-priced-zero": {"schedule":"restore", "failures":[[30,"B",0]]},
+    "failed-unknown-charge": {"schedule":"restore", "failures":[[30,"B",null]]}
+  },
+  "snapshots": {
+    "times":[301,306,539,540],
+    "commonEvents":[[300,"B",0,300]],
+    "worlds":{"early":[[240,"A",100000,245]], "delayed":[[240,"A",100000,305]], "no-refresh":[]}
+  }
+}

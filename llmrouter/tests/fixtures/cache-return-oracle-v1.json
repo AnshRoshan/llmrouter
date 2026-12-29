@@ -1,0 +1,15 @@
+{
+  "schema": "llmrouter.cache-return-oracle.v1",
+  "units": "integer nano-USD per synthetic prefix",
+  "cases": [
+    ["always-eligible", "fixed-A", "AAAA", [30000000,30000000,30000000,30000000], 120000000],
+    ["both-retained", "prefer-A", "AABA", [30000000,30000000,125000000,30000000], 215000000],
+    ["both-retained", "experimental-evidence", "AABB", [30000000,30000000,125000000,10000000], 195000000],
+    ["only-A-retained", "experimental-evidence", "AABA", [30000000,30000000,125000000,30000000], 215000000],
+    ["only-A-retained", "nominal-cold-price", "AABB", [30000000,30000000,125000000,125000000], 310000000],
+    ["A-evicted", "prefer-A", "AABA", [30000000,30000000,125000000,375000000], 560000000],
+    ["A-partial", "prefer-A", "AABA", [30000000,30000000,125000000,168000000], 353000000],
+    ["hidden-eviction", "experimental-evidence", "AABA", [30000000,30000000,125000000,375000000], 560000000],
+    ["expired", "prefer-A", "AABA", [30000000,30000000,125000000,375000000], 560000000]
+  ]
+}
