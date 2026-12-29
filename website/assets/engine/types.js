@@ -55,6 +55,91 @@ export var SegmentKind;
     SegmentKind["History"] = "history";
     SegmentKind["User"] = "user";
 })(SegmentKind || (SegmentKind = {}));
+/** Keep the ordinary legacy text projection of JSON primitives, objects and
+ * arrays (not the token estimator or canonical identity encoding). A JSON
+ * record may contain a field named toString/valueOf; coercing the record
+ * through String can throw even though the result is valid JSON.
+ *
+ * A wire body is at most 10 MiB: each array slot has a distinct JSON input
+ * byte, and a conservative 8x UTF-16 expansion covers text conversion,
+ * including compact numeric lexemes and the literal "[object Object]".
+ * Bound direct structured SDK projections too, before visiting enormous
+ * sparse arrays or repeatedly expanding shared subarrays. These limits
+ * apply per Message.text projection, not to the raw canonical encoder.
+ */
+const MAX_PROJECTION_SLOTS = 10 * 1024 * 1024;
+const MAX_PROJECTION_UNITS = 8 * MAX_PROJECTION_SLOTS;
+const PROJECTION_CHUNK_PARTS = 4096;
+function reserveProjectionArray(items, projection) {
+    if (!Array.isArray(items))
+        throw new TypeError("JSON text projection requires an array");
+    // Capture once, with no numeric coercion. A direct SDK Proxy can return
+    // arbitrary values here, unlike a JSON array's intrinsic integral length.
+    const length = items.length;
+    if (!Number.isSafeInteger(length) || length < 0 || length > projection.remainingSlots) {
+        throw new RangeError("JSON text projection array length exceeds its safe bounds");
+    }
+    projection.remainingSlots -= length;
+    return length;
+}
+function appendProjection(projection, text) {
+    if (text.length > projection.remainingUnits) {
+        throw new RangeError("JSON text projection exceeds its output limit");
+    }
+    projection.remainingUnits -= text.length;
+    if (!text.length)
+        return;
+    projection.parts.push(text);
+    // Avoid collecting millions of tiny parts before finally joining them.
+    if (projection.parts.length >= PROJECTION_CHUNK_PARTS) {
+        projection.chunks.push(projection.parts.join(""));
+        projection.parts = [];
+    }
+}
+function projectScalar(item) {
+    if (item == null)
+        return "";
+    if (typeof item === "object")
+        return "[object Object]";
+    // Functions are not JSON; an SDK caller's ordinary function repr does
+    // not require calling its own conversion methods either.
+    if (typeof item === "function")
+        return Function.prototype.toString.call(item);
+    return String(item);
+}
+function projectJsonText(value, projection) {
+    if (!Array.isArray(value)) {
+        appendProjection(projection, typeof value === "string" ? value : projectScalar(value));
+        return;
+    }
+    // The same comma/null-slot semantics as ordinary Array#toString, without
+    // converting record elements via user-controlled methods. A worklist
+    // handles deep direct SDK arrays without recursion.
+    const active = new Set([value]);
+    const pending = [{ items: value, index: 0, length: reserveProjectionArray(value, projection) }];
+    while (pending.length) {
+        const frame = pending[pending.length - 1];
+        if (frame.index === frame.length) {
+            active.delete(frame.items);
+            pending.pop();
+            continue;
+        }
+        if (frame.index > 0)
+            appendProjection(projection, ",");
+        const item = frame.items[frame.index++];
+        if (Array.isArray(item)) {
+            // Ordinary JS array conversion treats self-recursive entries as empty.
+            if (!active.has(item)) {
+                const length = reserveProjectionArray(item, projection);
+                active.add(item);
+                pending.push({ items: item, index: 0, length });
+            }
+        }
+        else if (item != null) {
+            appendProjection(projection, projectScalar(item));
+        }
+    }
+}
 export class Message {
     role;
     content;
@@ -66,16 +151,26 @@ export class Message {
     get text() {
         if (typeof this.content === "string")
             return this.content;
-        const out = [];
-        for (const block of this.content) {
+        const projection = {
+            remainingSlots: MAX_PROJECTION_SLOTS, remainingUnits: MAX_PROJECTION_UNITS,
+            parts: [], chunks: [],
+        };
+        const length = reserveProjectionArray(this.content, projection);
+        for (let i = 0; i < length; i++) {
+            if (i > 0)
+                appendProjection(projection, "\n");
+            const block = this.content[i];
             if (block.type === "text")
-                out.push(String(block.text ?? ""));
+                projectJsonText(block.text, projection);
             else if (block.type === "tool_result")
-                out.push(String(block.content ?? ""));
+                projectJsonText(block.content, projection);
             else
-                out.push(String(block));
+                projectJsonText(block, projection);
         }
-        return out.join("\n");
+        if (!projection.chunks.length)
+            return projection.parts.join("");
+        projection.chunks.push(projection.parts.join(""));
+        return projection.chunks.join("");
     }
     hasBlockType(blockType) {
         if (typeof this.content === "string")

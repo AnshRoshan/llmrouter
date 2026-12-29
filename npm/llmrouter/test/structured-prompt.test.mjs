@@ -2,8 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   BackendRegistry, BackendSpec, CacheSemantics, PolicyEngine, PriceCard, PriceRegistry,
-  RoutingRequest, SegmentKind,
+  RoutingRequest, SegmentKind, Message,
 } from "../dist/index.js";
+import { identityConfig } from "../dist/canonical_identity.js";
 
 function engine() {
   const card = new PriceCard("text",4,12,new CacheSemantics(.1,1.25,2,64),
@@ -91,4 +92,138 @@ test("segment estimates do not include phantom control join tokens",()=>{
   assert.equal(prefix,2);
   assert.equal(e.estimateTotalTokens(r),3);
   assert.deepEqual(e.segmentTokens(r,prefix),new Map([[SegmentKind.System,2]]));
+});
+
+test("ordinary JSON projections and legacy/canonical digests stay unchanged", () => {
+  const payload = {messages:[
+    {role:"system",content:[{type:"text",text:"instruction"},{type:"tool_result",content:["a",null,[true,4],{x:1}]}]},
+    {role:"user",content:[{type:"tool_result",content:["first",null,["inner",false,7],{x:2},[]]},
+      {type:"image",source:{format:"synthetic"}},"plain"]},
+  ]};
+  const legacy = RoutingRequest.fromPayload(payload);
+  assert.deepEqual(legacy.messages.map(m=>m.text), [
+    "instruction\na,,true,4,[object Object]",
+    "first,,inner,false,7,[object Object],\n[object Object]\nplain",
+  ]);
+  // Exact pre-fix golden Node legacy projection and digest values.
+  assert.equal(legacy.stickyKey(),"ctx:e2d36af1d7b2e3e26564e9d3357df6a3");
+  assert.equal(legacy.promptFingerprint(),"9660645f13a378fb580d40a4c411bef0");
+  assert.equal(legacy.invalidatorsFingerprint(),"1bd6d3c700bfabb14bbfaebe75e3800d");
+  const identity = identityConfig("canonical-v2","synthetic/projection");
+  const canonical = RoutingRequest.fromPayload(payload,identity);
+  assert.deepEqual(canonical.messages.map(m=>m.text),legacy.messages.map(m=>m.text));
+  assert.equal(canonical.stickyKey(),"ctx2:2d45fa0994dd087ff5736112455e6b6a");
+  assert.equal(canonical.promptFingerprint(),"pf2:b1bb9d6852922545fc87499ff2acc65f");
+  assert.equal(canonical.invalidatorsFingerprint(),"iv2:9dadba044270eb65138f24332e1b423c");
+});
+
+test("reserved JSON data properties are not executable text conversions", () => {
+  const literal = JSON.parse('{"toString":"display","valueOf":"raw","result":5}');
+  assert.equal(new Message("user",[{type:"tool_result",content:literal}]).text,"[object Object]");
+  assert.equal(new Message("user",[{type:"tool_result",content:[literal,null,["ok",{toString:0}]]}]).text,
+    "[object Object],,ok,[object Object]");
+  assert.equal(new Message("user",[{type:"text",text:{toString:null}},{type:"future",toString:false}]).text,
+    "[object Object]\n[object Object]");
+  // Legacy Message.text is a coarse projection; canonical keys must still
+  // distinguish raw JSON data, not collapse differently shaped objects.
+  const identity = identityConfig("canonical-v2","synthetic/projection");
+  const canonical = RoutingRequest.fromPayload({messages:[
+    {role:"user",content:[{type:"tool_result",content:literal}]},
+  ]},identity);
+  assert.equal(canonical.stickyKey(),"ctx2:93fcbaf833b3ba7868eadcc3889c9fdb");
+  assert.notEqual(canonical.stickyKey(), RoutingRequest.fromPayload({messages:[
+    {role:"user",content:[{type:"tool_result",content:{result:5}}]},
+  ]},identity).stickyKey());
+
+  // An SDK-only non-JSON object can carry executable coercion methods; the
+  // legacy Message.text projection never needs to invoke them. We do not
+  // claim that such objects are supported by the canonical encoder.
+  let coercions = 0;
+  const custom = {
+    get toString() { coercions++; throw new Error("unexpected getter"); },
+    valueOf() { coercions++; throw new Error("unexpected callback"); },
+  };
+  assert.equal(new Message("user",[{type:"tool_result",content:[custom]}]).text,"[object Object]");
+  assert.equal(coercions,0);
+});
+
+test("direct Message.text retains array null slots, sibling aliases and cycle behavior", () => {
+  const sibling = [1,null,true];
+  const cyclic = ["first"]; cyclic.push(cyclic,null,sibling,sibling);
+  assert.equal(new Message("user",[{type:"tool_result",content:cyclic}]).text,
+    "first,,,1,,true,1,,true");
+  let deep = {toString:null};
+  for(let i=0;i<10000;i++) deep=[deep];
+  assert.equal(new Message("user",[{type:"tool_result",content:deep}]).text,"[object Object]");
+});
+
+test("direct array text projection rejects malformed lengths before any index access", () => {
+  assert.throws(()=>new Message("user",{length:0}).text,
+    {name:"TypeError",message:"JSON text projection requires an array"});
+  const invalid = [0.5,NaN,undefined,-1,Infinity,"3",{toString(){throw new Error("coerced length");}}];
+  for (const length of invalid) {
+    let reads = 0;
+    const array = new Proxy([], {get(target,key,receiver){
+      if (key === "length") return length;
+      reads++;
+      // A regressed synchronous walker cannot run away in this test.
+      throw new Error("unexpected array access");
+    }});
+    assert.throws(()=>new Message("user",[{type:"tool_result",content:array}]).text,
+      {name:"RangeError",message:"JSON text projection array length exceeds its safe bounds"});
+    assert.equal(reads,0);
+    assert.throws(()=>new Message("user",array).text,
+      {name:"RangeError",message:"JSON text projection array length exceeds its safe bounds"});
+    assert.equal(reads,0);
+  }
+});
+
+test("direct sparse and shared array graphs consume one cumulative slot budget", () => {
+  const maxSlots = 10*1024*1024;
+  const sparse = [];
+  sparse.length = 2**32-1;
+  const oversized = new Proxy(sparse,{get(target,key,receiver){
+    if (key === "length") return target.length;
+    throw new Error("unexpected sparse index read");
+  }});
+  assert.throws(()=>new Message("user",[{type:"tool_result",content:oversized}]).text,
+    {name:"RangeError",message:"JSON text projection array length exceeds its safe bounds"});
+
+  let sharedReads = 0;
+  const shared = new Proxy([1,2], {get(target,key,receiver){
+    if (key !== "length") sharedReads++;
+    return Reflect.get(target,key,receiver);
+  }});
+  let rootReads = 0;
+  const graph = new Proxy([shared,shared], {get(target,key,receiver){
+    if (key === "length") return maxSlots-4;
+    if (++rootReads > 2) throw new Error("unexpected graph index read");
+    return Reflect.get(target,key,receiver);
+  }});
+  // The outer content array reserves 1, the graph maxSlots-4, then each
+  // occurrence of the shared two-slot child separately. Refuse the second
+  // visit before touching its elements, even though the individual lengths fit.
+  assert.throws(()=>new Message("user",[{type:"tool_result",content:graph}]).text,
+    {name:"RangeError",message:"JSON text projection array length exceeds its safe bounds"});
+  assert.equal(rootReads,2);
+  assert.equal(sharedReads,2);
+});
+
+test("direct shared large strings consume one output budget across message blocks", () => {
+  const part = "x".repeat(10*1024*1024);
+  const shared = [part];
+  const blocks = Array.from({length:10},()=>({type:"tool_result",content:shared}));
+  let reads = 0;
+  const graph = new Proxy(blocks,{get(target,key,receiver){
+    if (key === "length") return target.length;
+    // Guard the regression path before it can assemble an enormous output.
+    if (++reads > 9) throw new Error("unexpected graph block read");
+    return Reflect.get(target,key,receiver);
+  }});
+  assert.throws(()=>new Message("user",graph).text,
+    {name:"RangeError",message:"JSON text projection exceeds its output limit"});
+  assert.ok(reads>=8 && reads<=9);
+  // Cross the internal chunk threshold without changing ordinary JSON text.
+  const normal = Array.from({length:6000},(_,i)=>i%2===0 ? 1e20 : {label:i});
+  assert.equal(new Message("user",[{type:"tool_result",content:normal}]).text,String(normal));
 });

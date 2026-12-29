@@ -125,6 +125,59 @@ def scenario(runtime: str, folder: Path) -> list[str]:
     return decisions
 
 
+
+def literal_json_projection(runtime: str) -> None:
+    """A valid JSON tool result may contain ordinary reserved-looking keys."""
+    reserved = {"toString": "human display", "valueOf": "raw value", "result": 5}
+    deep = {"toString": None}
+    for _ in range(32):
+        deep = [deep]
+    cases = [
+        ("ordinary", {"display": "human display", "result": 5}),
+        ("reserved", reserved),
+        ("nested", [reserved, None, ["ok", {"toString": 0}, {"valueOf": False}]]),
+        ("deep", deep),
+    ]
+    pair = {"model_id": "gpt-mini-class", "backend_id": "openai"}
+    for flags in ((), FLAGS, FLAGS + ("--authoritative-affinity-v2",)):
+        authoritative = "--authoritative-affinity-v2" in flags
+        paths = ("/decide/v2/affinity",) if authoritative else ("/decide", "/decide/v2")
+        with launch(runtime, None, None, extra=flags + (() if authoritative else ("--outcomes-v2",))) as base:
+            for path in paths:
+                for i, (label, content) in enumerate(cases):
+                    payload = {"request_id": f"literal-{label}",
+                               # Unique synthetic application per case forces
+                               # structural first-user inspection even on v1.
+                               "messages": [{"role": "system", "content": label},
+                                   {"role": "user", "content": [label,
+                                    {"type": "tool_result", "content": content}]}],
+                               "constraints": {"allowed_pairs": [pair]}}
+                    if authoritative:
+                        payload["session_ref"] = str(i + 1) * 64
+                    status, result, headers = call(base, path, payload)
+                    assert status == 200, (runtime, path, label, status, result)
+                    if path != "/decide":
+                        assert result["request_id"] == payload["request_id"]
+                    assert headers["X-Request-Id"] == payload["request_id"]
+                    assert (result["model_id"], result["backend_id"]) == tuple(pair.values())
+                    assert len(result["candidates"]) == 1 and result["reused_session"] is False
+                    assert result["workload_source"] == "default"
+                    # The token estimate uses compact literal JSON, not the
+                    # legacy coarse Message.text projection. These synthetic
+                    # inputs contain no typed media blocks, and the tiny
+                    # system prefix is not eligible for cache affinity.
+                    literal = json.dumps(content, separators=(",", ":"), ensure_ascii=False)
+                    chars = 2 * len(label) + 1 + len(literal)
+                    cost = ((chars // 4) * 0.75 + 500 * 3) / 1e6
+                    assert math.isclose(result["candidates"][0]["cost_usd"], cost, abs_tol=1e-12)
+                    if authoritative:
+                        assert result["session_learning"] is True and result["learning_applied"] is False
+                        assert not any(key in result for key in ("sticky_key", "session_key", "session_ref"))
+                    elif path == "/decide/v2":
+                        assert result["session_learning"] is False
+    print(f"{runtime}: literal JSON results including reserved keys across v1/v2/authority passed")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -133,6 +186,8 @@ def main() -> None:
         # transfer is deliberately not supported while state surfaces differ.
         require_refused("node", folder / "python-canonical.json", FLAGS)
         require_refused("python", folder / "node-canonical.json", FLAGS)
+        literal_json_projection("python")
+        literal_json_projection("node")
     print("cross-runtime canonical identity CLI parity passed")
 
 
