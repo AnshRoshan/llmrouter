@@ -27,6 +27,8 @@ a cache it already paid for — and can easily cost *more* than not routing at a
 
 ## Decision-only quick start
 
+Repository links below follow current source, not a version-pinned release.
+
 From the repository root, activate a virtual environment, then run:
 
 ```bash
@@ -34,7 +36,7 @@ python -m pip install -e llmrouter
 python llmrouter/examples/decision_only.py
 ```
 
-The [example](examples/decision_only.py) uses `Router.pure()` to recommend an
+The [source example](https://github.com/AnshRoshan/llmrouter/blob/main/llmrouter/examples/decision_only.py) uses `Router.pure()` to recommend an
 eligible model and backend for two turns in one session. `note_decision()`
 records the first recommendation in local session state. When
 `reused_session` is true, the next decision reused that state. A session pin
@@ -192,7 +194,7 @@ observed provider cache layout), and future expiry, rates, fresh input,
 output, task-efficiency/rework, quality and actual billing can differ.
 The expected turn count is a forecast, not a guarantee; loaded legacy
 snapshots preserve their approximate historical turn count (see [turn
-accounting](../docs/session-turn-accounting.md)). Forced eligible-route
+accounting in the source docs](https://github.com/AnshRoshan/llmrouter/blob/main/docs/session-turn-accounting.md)). Forced eligible-route
 failover remains independent of the cost amortization lock.
 
 ### 4. TTL chosen per prompt segment
@@ -343,8 +345,8 @@ python -m llmrouter serve --port 8787   # HTTP decide-sidecar for your gateway
   the CI fixture gate for routing changes. `--baseline report.json` adds the
   **drift gate**: quality, selection rate, savings, and violation counts must
   not regress against a committed report (`--write-baseline` accepts an
-  intentional change). A versioned engine-contract suite ships in
-  [`eval/v0/`](eval/v0/README.md) — 37 default-config cases + 12
+  intentional change). The source repository includes a versioned engine-contract suite in
+  [`eval/v0/`](https://github.com/AnshRoshan/llmrouter/blob/main/llmrouter/eval/v0/README.md) — 37 default-config cases + 12
   learned-checkpoint cases, both parity-checked and gated in CI.
 - **`calibrate`** sweeps the quality floor (`Weights.min_quality`, the router's
   operating point) and reports the value that achieves your target strong-model
@@ -565,7 +567,7 @@ checkpoints; `scripts/parity.mjs` checks covered fixture decisions. Historical
 quality-v1 feature semantics differ between Python and Node on Unicode and
 structured input. Retrain with `llmrouter train --portable` for a versioned v2
 checkpoint with shared feature encoding. See [compatibility, training, and
-migration guidance](../docs/portable-quality.md); no existing checkpoint or
+migration guidance in the source docs](https://github.com/AnshRoshan/llmrouter/blob/main/docs/portable-quality.md); no existing checkpoint or
 session state is silently converted. Real-provider quality and universal
 runtime equivalence are not established.
 
@@ -643,11 +645,11 @@ no cache counters, so those sessions lean on the workload priors.
 
 ## Other runtimes
 
-The decision engine is also available for Node.js: [`npm/llmrouter`](../npm/llmrouter)
+The decision engine is also available for Node.js: [`npm/llmrouter` source](https://github.com/AnshRoshan/llmrouter/tree/main/npm/llmrouter)
 (`npm install llmprism`) is a zero-dependency TypeScript port of this package's
 decision layer — shared price cards, formulas and parity checks for covered
 fixtures, not a guarantee of identical decisions for all requests or states.
-The documentation site in [`website/`](../website) covers
+The documentation site in [`website/` source](https://github.com/AnshRoshan/llmrouter/tree/main/website) covers
 both packages side by side.
 
 ## Development

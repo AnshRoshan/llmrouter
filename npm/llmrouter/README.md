@@ -4,15 +4,17 @@ Cache-aware LLM routing for JavaScript/TypeScript. Picks the **(model, backend)
 pair**, keeps sessions sticky so the prompt cache survives, and chooses
 prompt-cache TTL **per breakpoint**. **Zero runtime dependencies.**
 
-This is the decision engine of the Python
-[`llmrouter`](../../llmrouter) package, using the same design, price cards,
+Repository links below follow current source, not a version-pinned release.
+
+This is the decision engine of the Python package
+([`llmrouter` source](https://github.com/AnshRoshan/llmrouter/tree/main/llmrouter)), using the same design, price cards,
 formulas (`R*` amortization, `E*` expiry threshold, TTL policy), and scoring.
 The two runtimes compare covered decisions in a parity suite, including
 fixtures with a **learned quality checkpoint** trained in Python and loaded
 with `QualityModel.fromJson(...)` here. Historical quality-v1 checkpoints keep
 Node's original feature encoding (which can differ from Python on Unicode and
 structured input). Retrain in Python with `--portable` for the explicit v2
-feature contract; see [compatibility guidance](../../docs/portable-quality.md).
+feature contract; see [source compatibility guidance](https://github.com/AnshRoshan/llmrouter/blob/main/docs/portable-quality.md).
 This is fixture-based validation, not a guarantee of identical output for
 every request, state or provider.
 State snapshots (`llmrouter-state-v1`) have a shared format and covered
@@ -35,7 +37,7 @@ npm --prefix npm/llmrouter run build
 node npm/llmrouter/examples/decision-only.mjs
 ```
 
-The [example](examples/decision-only.mjs) prints an eligible model and backend
+The [source example](https://github.com/AnshRoshan/llmrouter/blob/main/npm/llmrouter/examples/decision-only.mjs) prints an eligible model and backend
 for each of two turns in one session. `recordDecision()` records the planning
 choice locally. `reusedSession` indicates that the next decision reused that
 state. Cache hits and final delivery require observations from the system that
@@ -104,7 +106,7 @@ perturbation pairs), or decision p50 exceeds 10 ms — the CI fixture gate for r
 changes. `--baseline report.json` adds the drift gate: the metrics may not regress
 against a committed report (`--write-baseline` accepts an intentional change). The TS
 harness is the numeric mirror of Python's `evaluate_cases` — the committed suite in
-[`../../llmrouter/eval/v0/`](../../llmrouter/eval/v0/README.md) is parity-checked across
+[`llmrouter/eval/v0/` source](https://github.com/AnshRoshan/llmrouter/blob/main/llmrouter/eval/v0/README.md) is parity-checked across
 both runtimes, metric report included.
 
 `npx llmprism serve --trace trace.jsonl` appends recorded decision/usage events
