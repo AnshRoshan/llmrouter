@@ -36,6 +36,12 @@ a learned-quality result, optimized Pareto frontier, recommendation, or evidence
 of model savings. The arbitrary numerical units from the separate [quota
 simulator](../trials/README.md) must never be imported as USD here.
 
+For the existing pinned LiteLLM synthetic loopback replay, `--task-evidence`
+now writes group-specific predeclared task manifests, exact normalized rows and
+unlabeled reports automatically. See the [replay artifact workflow](../../../integrations/litellm/experiment/README.md#optional-matched-whole-task-artifacts).
+The two groups reuse one sidecar run and remain separate; task verdicts and
+quality still require an independently supplied labels document.
+
 ## Input contract
 
 The first file is one strict JSON object:
