@@ -66,11 +66,15 @@ export function takeSnapshot(engine: PolicyEngine): Snapshot {
 
   const health: Snapshot["backend_health"] = {};
   for (const h of engine.backends.allHealth()) {
+    const openAge = h.openUntil ? mono - h.openUntil : 0.0;
     health[h.backendId] = {
       successes: h.successes, failures: h.failures,
       consecutive_failures: h.consecutiveFailures,
       ewma_latency_ms: h.ewmaLatencyMs, p99_latency_ms: h.p99LatencyMs,
-      open_until_age: h.openUntil ? mono - h.openUntil : 0.0,
+      open_until_age: openAge,
+      // Distinguish a real deadline exactly at the saved clock from the old
+      // zero sentinel; old readers ignore the optional marker.
+      ...(h.openUntil > 0 && openAge === 0 ? {open_until_set: true} : {}),
       rate_limited_until_age: h.rateLimitedUntil ? mono - h.rateLimitedUntil : 0.0,
       last_error: h.lastError,
     };
@@ -100,9 +104,56 @@ export function validateSnapshotIdentity(engine: PolicyEngine, snap: Snapshot): 
   }
 }
 
+function healthAge(value: unknown): number {
+  if (value === null || value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error("invalid health deadline snapshot");
+  }
+  return value;
+}
+
+function rebaseHealthDeadline(age: number, now: number, circuit: boolean, due = false): number {
+  if (age < 0) {
+    const deadline = now - age;
+    if (!Number.isFinite(deadline) || deadline <= now) {
+      throw new Error("unrepresentable health deadline snapshot");
+    }
+    return deadline;
+  }
+  if (!circuit || (age === 0 && !due)) return 0;
+  // An elapsed circuit is HALF_OPEN, not closed. A younger monotonic origin
+  // must not silently discard its canary phase.
+  if (now <= 0) throw new Error("cannot represent due circuit at this restore clock");
+  const deadline = now - age;
+  return deadline > 0 ? deadline : now;
+}
+
+function healthDeadlines(data: Snapshot["backend_health"] | null | undefined,
+                         now: number): Map<string, readonly [number, number]> {
+  if (!Number.isFinite(now) || now < 0) throw new Error("invalid health restore clock");
+  const deadlines = new Map<string, readonly [number, number]>();
+  if (data === null || data === undefined) return deadlines;
+  if (typeof data !== "object" || Array.isArray(data)) throw new Error("invalid health deadline snapshot");
+  for (const [bid, d] of Object.entries(data)) {
+    if (typeof d !== "object" || d === null || Array.isArray(d)) throw new Error("invalid health deadline snapshot");
+    const rawOpen = d.open_until_age;
+    const openAge = healthAge(rawOpen);
+    const rateAge = healthAge(d.rate_limited_until_age);
+    const due = Object.hasOwn(d, "open_until_set");
+    if (due && (d.open_until_set !== true || typeof rawOpen !== "number" || openAge !== 0)) {
+      throw new Error("invalid health deadline snapshot marker");
+    }
+    deadlines.set(bid, [rebaseHealthDeadline(openAge, now, true, due),
+                        rebaseHealthDeadline(rateAge, now, false)]);
+  }
+  return deadlines;
+}
+
 export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
   validateSnapshotIdentity(engine, snap);
   const now = nowMonotonic();
+  // Reject malformed deadline fields before restoring any sessions/health.
+  const deadlines = healthDeadlines(snap.backend_health, now);
 
   for (const [key, d] of Object.entries(snap.sessions ?? {})) {
     const exp = d.expires_in as number;
@@ -145,10 +196,9 @@ export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
     // requests they count died with the old process.
     h.inFlight = 0;
     h.halfOpenProbes = 0;
-    const openAge = Number(d.open_until_age ?? 0);
-    h.openUntil = openAge > 0 ? now - openAge : 0.0;
-    const rlAge = Number(d.rate_limited_until_age ?? 0);
-    h.rateLimitedUntil = rlAge > 0 ? now - rlAge : 0.0;
+    const [openUntil, rateLimitedUntil] = deadlines.get(bid)!;
+    h.openUntil = openUntil;
+    h.rateLimitedUntil = rateLimitedUntil;
     h.lastError = (d.last_error as string | null) ?? null;
   }
 

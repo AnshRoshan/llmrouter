@@ -9,18 +9,90 @@ MODEL = "smoke-model"
 PROVIDER_KEYS = {"mock-a": "synthetic-provider-a-key", "mock-b": "synthetic-provider-b-key"}
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-OPEN_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+OPEN_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}), RefuseRedirect())
 MAX_TRACE_BYTES = 1 << 20
+MAX_POSTS = 64
 CLI_MARKER = "synthetic-private-bifrost-cli-fixture"
 CLI_SESSION = "synthetic-owned-bifrost-session"
+SCHEMA_MARKER = "synthetic-schema-only-precision-marker"
+# Deliberately nonalphabetical properties, a number beyond binary64 exact
+# integer range, and a decimal lexeme. This is a transport witness only.
+SCHEMA_RAW = (
+    b'{"type":"object","description":"' + SCHEMA_MARKER.encode("ascii") +
+    b'","properties":{"z":{"type":"integer","enum":[9007199254740993,7]},'
+    b'"a":{"type":"number","multipleOf":1.0}},"required":["z","a"],"additionalProperties":false}'
+)
+FORMAT_RAW = b'{"type":"json_schema","json_schema":{"name":"fixture","strict":true,"schema":' + SCHEMA_RAW + b'}}'
 
 def read_json(handler):
-    return json.loads(handler.rfile.read(int(handler.headers["Content-Length"])))
+    size = int(handler.headers["Content-Length"])
+    if not 0 < size <= MAX_TRACE_BYTES:
+        raise ValueError("oversized fixture POST")
+    raw = handler.rfile.read(size)
+    if len(raw) != size:
+        raise ValueError("truncated fixture POST")
+    return raw, json.loads(raw)
+
+
+def fixture_json(raw):
+    """Strict decoded-key checks for the synthetic bodies only."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            assert key not in result, "duplicate decoded fixture field"
+            result[key] = value
+        return result
+    def nonfinite(_):
+        raise AssertionError("nonfinite JSON in fixture")
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=nonfinite)
+
+
+def raw_member(raw, keys):
+    """Locate one raw nested object member without reserializing its value.
+
+    This is a locator for the known, synthetic fixture, not a general ingress
+    duplicate-key or schema validator. Match decoded keys at each lookup.
+    """
+    text = raw.decode("utf-8")
+    decoder = json.JSONDecoder()
+    def skip(i):
+        while i < len(text) and text[i] in " \t\r\n":
+            i += 1
+        return i
+    start, stop = 0, len(text)
+    for wanted in keys:
+        i = skip(start)
+        assert i < stop and text[i] == "{"
+        i = skip(i + 1)
+        match = None
+        while i < stop and text[i] != "}":
+            key, i = decoder.raw_decode(text, i)
+            i = skip(i)
+            assert isinstance(key, str) and text[i] == ":"
+            value_start = skip(i + 1)
+            _, value_end = decoder.raw_decode(text, value_start)
+            if key == wanted:
+                assert match is None, "ambiguous raw fixture member"
+                match = value_start, value_end
+            i = skip(value_end)
+            if text[i] == "}":
+                break
+            assert text[i] == ","
+            i = skip(i + 1)
+        assert match is not None, f"missing raw fixture field {wanted}"
+        start, stop = match
+    return text[start:stop].encode("utf-8")
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_): pass
     def send(self, obj, code=200, headers=None):
-        data = json.dumps(obj).encode()
+        return self.send_raw(json.dumps(obj).encode(), code, headers)
+    def send_raw(self, data, code=200, headers=None):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -28,17 +100,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
     def do_GET(self):
+        self.server.get_arrivals += 1
         if self.server.kind == "sidecar":
             return self.send({"ok": True, "capabilities": ["allowed_pairs_v1"]})
         return self.send({"object": "list", "data": [{"id": MODEL, "object": "model", "owned_by": "mock"}]})
     def do_POST(self):
-        r = read_json(self)
+        self.server.post_arrivals += 1
+        if self.server.post_arrivals > MAX_POSTS:
+            return self.send({"error":"fixture POST limit"}, 429)
+        try:
+            raw, r = read_json(self)
+        except (ValueError, KeyError):
+            return self.send({"error": "invalid fixture POST"}, 400)
+        self.server.raw_posts.append(raw)
         kind = self.server.kind
         self.server.received_headers.append({k.lower(): v for k, v in self.headers.items()})
         if kind == "sidecar":
             self.server.calls.append(r)
             if self.headers.get("Authorization") != "Bearer " + TOKEN:
                 return self.send({"error": "unauthorized"}, 401)
+            if self.server.forward_endpoint is not None:
+                # The schema-only witness taps the same actual CLI and its
+                # raw trace, with the original request bytes and auth.
+                assert self.path == "/decide"
+                upstream = urllib.request.Request(self.server.forward_endpoint, data=raw,
+                    headers={"Content-Type":"application/json", "Authorization":self.headers["Authorization"]})
+                try:
+                    response = OPEN_LOCAL.open(upstream, timeout=5)
+                except urllib.error.HTTPError as error:
+                    response = error
+                with response:
+                    body = response.read(MAX_TRACE_BYTES + 1)
+                    assert len(body) <= MAX_TRACE_BYTES
+                    caps = response.headers.get("X-LLMRouter-Capabilities")
+                    return self.send_raw(body, response.code, {"X-LLMRouter-Capabilities":caps} if caps else {})
             prompt = r["messages"][-1]["content"]
             chosen = "backend-b" if prompt == "denied" else "backend-a"
             decision = {"backend_id": chosen, "model_id": "class-" + chosen[-1], "error": None}
@@ -72,9 +167,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.send({"id":"mock","object":"chat.completion","created":1,"model":MODEL,"choices":[{"index":0,"message":{"role":"assistant","content":kind},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
 
 @contextlib.contextmanager
-def mock(kind):
+def mock(kind, forward_endpoint=None):
+    if forward_endpoint is not None:
+        # Fixture creates the actual CLI endpoint; no client-selected target.
+        from urllib.parse import urlsplit
+        parsed = urlsplit(forward_endpoint)
+        assert (kind == "sidecar" and parsed.scheme == "http" and parsed.hostname == "127.0.0.1"
+                and parsed.port and parsed.path == "/decide" and not parsed.query
+                and not parsed.fragment and not parsed.username and not parsed.password)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     srv.kind, srv.calls, srv.received_headers, srv.provider_statuses = kind, [], [], []
+    srv.post_arrivals, srv.get_arrivals, srv.raw_posts, srv.forward_endpoint = 0, 0, [], forward_endpoint
     t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
     try: yield srv
     finally: srv.shutdown(); srv.server_close(); t.join()
@@ -97,6 +200,9 @@ def vk(value, name, providers):
 def req(port, prompt, model="llmrouter-auto", key=VK_FULL, stream=False, session=None, metadata=False, params=None):
     messages = [{"role": "user", "content": prompt}] if isinstance(prompt, str) else prompt
     body = json.dumps({**(params or {}), "model": model, "messages": messages, "stream": stream}).encode()
+    return req_raw(port, body, key=key, session=session, metadata=metadata)
+
+def req_raw(port, body, key=VK_FULL, session=None, metadata=False):
     headers = {"Content-Type": "application/json"}
     if key is not None: headers["x-bf-vk"] = key
     if session is not None: headers["x-bf-session-id"] = session
@@ -235,7 +341,83 @@ def real_cli_checks(port, trace, a, b):
         assert marker not in raw, "raw synthetic marker unexpectedly persisted"
     print("real CLI planned A, actual Bifrost-controlled 503 fallback served B; redacted correlated trace: PASS")
 
-def smoke(binary, plugin, real_sidecar=False):
+def structured_schema_checks(port, trace, host_log, side, a, b):
+    """Existing text-only alias and explicit native schema bypass, no opt-in."""
+    def counts():
+        return side.post_arrivals, a.post_arrivals, b.post_arrivals
+
+    def bounded_bytes(path):
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_TRACE_BYTES + 1)
+        assert len(raw) <= MAX_TRACE_BYTES, "oversized fixture diagnostic"
+        return raw
+
+    # Actual text decision control proves the tap, real CLI trace and
+    # authenticated provider counters are live before testing no-dispatch.
+    status, body = req(port, "synthetic text control", key=VK_B_ONLY)
+    assert status == 200 and json.loads(body)["choices"][0]["message"]["content"] == "mock-b"
+    assert counts() == (1, 0, 1)
+    assert len(decision_rows(trace)) == 1
+    assert side.calls[0]["constraints"]["allowed_pairs"] == [{"model_id":"fixture-chat","backend_id":"backend-b"}]
+    prior = counts()
+    prior_side_gets = side.get_arrivals
+    trace_before = bounded_bytes(trace)
+    assert trace_before
+
+    def body_for(model):
+        return (b'{"model":' + json.dumps(model).encode("ascii") +
+                b',"messages":[{"role":"user","content":"synthetic schema transport check"}],'
+                b'"stream":false,"response_format":' + FORMAT_RAW + b'}')
+
+    alias_body = body_for("llmrouter-auto")
+    fixture_json(alias_body)
+    log_before = bounded_bytes(host_log)
+    status, denial = req_raw(port, alias_body, key=VK_B_ONLY)
+    # In this exact fixed configuration, the advisory PreRequestHook
+    # leaves the virtual alias unresolved; the pinned host returns 400
+    # before any provider worker. Prove the *reason*, not just a generic
+    # failure, using the new warning plus the admitted controls.
+    assert status == 400, (status, denial)
+    assert fixture_json(denial)["error"]["message"] == (
+        "could not auto resolve a provider for the request, please specify a provider explicitly")
+    log_after = bounded_bytes(host_log)
+    assert log_after.startswith(log_before)
+    assert (b"error in PreRequestHook for plugin llmrouter: llmrouter-auto does not select models "
+            b"for this response format; use an explicit provider/model") in log_after[len(log_before):]
+    assert counts() == prior and side.get_arrivals == prior_side_gets
+    assert bounded_bytes(trace) == trace_before
+
+    direct_body = body_for("mock-b/" + MODEL)
+    direct_obj = fixture_json(direct_body)
+    path = ("response_format", "json_schema", "schema")
+    assert raw_member(direct_body, path) == SCHEMA_RAW
+    status, body, headers = req_raw(port, direct_body, key=VK_B_ONLY, metadata=True)
+    assert status == 200 and json.loads(body)["choices"][0]["message"]["content"] == "mock-b"
+    assert headers.get("x-bifrost-routing-info-provider") == "mock-b"
+    assert headers.get("x-bifrost-routing-info-is-fallback", "").lower() != "true"
+    assert counts() == (prior[0], prior[1], prior[2] + 1)
+    assert side.get_arrivals == prior_side_gets
+    assert b.provider_statuses == [200, 200]
+    assert b.received_headers[-1].get("authorization") == "Bearer " + PROVIDER_KEYS["mock-b"]
+    provider_raw = b.raw_posts[-1]
+    assert raw_member(provider_raw, path) == raw_member(direct_body, path)
+    provider_obj = fixture_json(provider_raw)
+    fmt = provider_obj["response_format"]
+    assert fmt["type"] == "json_schema"
+    assert fmt["json_schema"]["name"] == "fixture" and fmt["json_schema"]["strict"] is True
+    assert provider_obj["messages"] == direct_obj["messages"]
+    assert SCHEMA_MARKER.encode("ascii") in provider_raw
+    assert all(SCHEMA_MARKER.encode("ascii") not in raw for raw in side.raw_posts)
+    trace_after = bounded_bytes(trace)
+    assert SCHEMA_MARKER.encode("ascii") not in trace_after
+    assert trace_after == trace_before
+    print("real CLI tap: alias schema denied before sidecar or inference POST; explicit native host + "
+          "OpenAI-base route preserved raw schema bytes/order/number lexemes; one inference POST; "
+          "schema marker absent from sidecar tap and redacted trace: PASS")
+
+
+def smoke(binary, plugin, real_sidecar=False, structured_only=False):
+    assert not structured_only or real_sidecar
     with contextlib.ExitStack() as stack:
         a = stack.enter_context(mock("mock-a"))
         b = stack.enter_context(mock("mock-b"))
@@ -244,7 +426,9 @@ def smoke(binary, plugin, real_sidecar=False):
         if real_sidecar:
             endpoint, trace = stack.enter_context(actual_cli(root))
             model_a = model_b = "fixture-chat"
-            side = None
+            side = stack.enter_context(mock("sidecar", forward_endpoint=endpoint)) if structured_only else None
+            if side is not None:
+                endpoint = url(side) + "/decide"
         else:
             side = stack.enter_context(mock("sidecar"))
             endpoint, trace = url(side) + "/decide", None
@@ -261,6 +445,11 @@ def smoke(binary, plugin, real_sidecar=False):
              "routing_rules":[{"id":"local-fallback","name":"Mock fallback","enabled":True,"cel_expression":"provider == 'mock-a' && model == '"+MODEL+"'","targets":[{"provider":"mock-a","model":MODEL,"weight":1.0}],"fallbacks":["mock-b/"+MODEL],"scope":"global","priority":0}]},
           "plugins":[{"name":"telemetry","enabled":False},{"name":"llmrouter","enabled":True,"path":str(plugin),"placement":"builtin","order":4,"config":{"endpoint":endpoint,"token_env":"LLMROUTER_TOKEN","identity_key_env":"LLMROUTER_ID_KEY","require_exact_pairs":True,"timeout_ms":3000,"deployments":[{"backend_id":"backend-a","model_id":model_a,"provider":"mock-a","model":MODEL},{"backend_id":"backend-b","model_id":model_b,"provider":"mock-b","model":MODEL}]}}]
         }
+        if structured_only:
+            # Separate fixed-config test: exactly one key/endpoint per
+            # provider, retry=0, no configured native fallback/cache routing.
+            config["governance"]["routing_rules"] = []
+            config["plugins"].append({"name":"semantic_cache","enabled":False})
         (root/"config.json").write_text(json.dumps(config))
         with socket.socket() as s: s.bind(("127.0.0.1",0)); port=s.getsockname()[1]
         env={"PATH":os.environ.get("PATH","/usr/bin:/bin"),"HOME":td,"TMPDIR":td,"LLMROUTER_TOKEN":TOKEN,"LLMROUTER_ID_KEY":base64.b64encode(b"synthetic-test-only-identity-key").decode()}
@@ -275,6 +464,11 @@ def smoke(binary, plugin, real_sidecar=False):
                     except urllib.error.HTTPError: time.sleep(.2)
                     except (OSError,TimeoutError): time.sleep(.2)
                 else: raise RuntimeError("Bifrost startup timed out")
+                if structured_only:
+                    config_before = (root/"config.json").read_bytes()
+                    structured_schema_checks(port, trace, root/"host.log", side, a, b)
+                    assert (root/"config.json").read_bytes() == config_before
+                    return
                 if real_sidecar:
                     real_cli_checks(port, trace, a, b)
                     return
@@ -346,3 +540,4 @@ if __name__=="__main__":
     args=p.parse_args()
     smoke(args.bifrost, args.plugin)
     smoke(args.bifrost, args.plugin, real_sidecar=True)
+    smoke(args.bifrost, args.plugin, real_sidecar=True, structured_only=True)

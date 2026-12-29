@@ -573,7 +573,10 @@ def run_suite(seed: int, out: Path, *, task_evidence: bool = False) -> Record:
     manifests = {}
     for name in SCENARIOS:
         directory = out / name
-        manifests[name] = run(seed, directory, name, task_evidence=task_evidence)
+        # Preserve the pre-existing three-argument replay seam unless the
+        # caller explicitly opts into the new task-evidence export.
+        manifests[name] = (run(seed, directory, name, task_evidence=True)
+                           if task_evidence else run(seed, directory, name))
         if task_evidence:
             # Request-level pair coverage only compares surviving matched rows.
             # The predeclared task cohort catches a case absent in both arms.
