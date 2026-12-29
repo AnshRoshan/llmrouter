@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import math
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from sidecar_http_parity import COMMANDS, ROOT, TOKEN, call, launch
 from sidecar_outcomes_http import PAIR_A, PAIR_B, raw_json, assert_malformed
@@ -262,11 +264,120 @@ def scenario(runtime, folder):
     print(f"{runtime}: authoritative delivered winner, EWMA next-plan quote, isolation, late/replayed/fallback guards and private trace passed")
 
 
+def complete_trace_rows(path):
+    # Fixture signal only. Bound reads and ignore a partially written last line.
+    # Neither an accepted trace nor a server write attests delivery.
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read((1 << 20) + 1)
+    except FileNotFoundError:
+        return []
+    assert len(raw) <= 1 << 20, "oversized synthetic trace"
+    return [json.loads(line) for line in raw.split(b"\n")[:-1]]
+
+
+def discard_ack(base, path, payload, trace, match):
+    """Send a real POST; the synthetic application never reads its response."""
+    address = urlsplit(base)
+    assert address.scheme == "http" and address.hostname == "127.0.0.1"
+    conn = http.client.HTTPConnection(address.hostname, address.port, timeout=10)
+    try:
+        conn.request("POST", path, body=raw_json(payload), headers={
+            "Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json",
+            "Connection": "close",
+        })
+        # The actual handler writes this particular accepted trace row after
+        # coordinator processing and before responding. Wait for that observed
+        # local event, rather than guessing with a fixed sleep. Never call
+        # getresponse/read: even if bytes reached the socket, the fixture
+        # application did not observe or accept the acknowledgement.
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            rows = [r for r in complete_trace_rows(trace)
+                    if all(r.get(k) == v for k, v in match.items())]
+            if rows:
+                assert len(rows) == 1, "accepted trace duplicated"
+                return rows[0]
+            time.sleep(.02)
+        raise AssertionError("no matching accepted fixture trace before deadline")
+    finally:
+        conn.close()
+
+
+def lost_ack_replica_boundary(runtime, folder):
+    """Current process-local behaviour, not safe failover or durable delivery."""
+    a_trace = folder / f"{runtime}-ack-a.jsonl"
+    b_trace = folder / f"{runtime}-ack-b.jsonl"
+    with launch(runtime, None, a_trace, extra=FLAGS) as a, \
+            launch(runtime, None, b_trace, extra=FLAGS) as b:
+        assert a != b  # two simultaneous processes, same token/namespace/ref
+        lost = request("lost-plan")
+        plan = discard_ack(a, PLAN, lost, a_trace,
+                           {"event": "outcome_plan", "request_id": "lost-plan"})
+        assert plan["reused_session"] is False
+        assert call(a, PLAN, lost)[:2] == (409, {"error": "request_already_issued"})
+        # This is a *negative control*: the independent process issues a new
+        # decision, not a safe replay. The fixture dispatches neither plan.
+        duplicate = issue(b, "lost-plan")
+        assert duplicate["decision_id"] != plan["decision_id"]
+        assert duplicate["reused_session"] is False
+
+        # On a different opaque session, lose the final receipt ACK only after
+        # receiving a valid plan and recording a synthetic actual attempt.
+        decision = issue(a, "lost-final", OTHER)
+        actual = selected_pair(decision)
+        observed = attempt(decision, actual, "zero", reads=0, misses=1000)
+        record(a, observed)
+        event = final(decision, observed)
+        accepted = discard_ack(a, FINAL, event, a_trace, {
+            "event": "outcome_final", "decision_id": decision["decision_id"],
+            "final_event_id": event["final_event_id"],
+        })
+        assert (accepted["status"], accepted["session_created"],
+                accepted["turn_recorded"], accepted["learning_applied"]) == (
+                    "bootstrapped", True, True, True)
+        # Only the process that issued the decision recognizes the receipt.
+        # Do not reissue or execute a model to recover a missing ACK.
+        assert call(b, ATTEMPT, observed)[:2] == (404, {"error": "decision_not_found"})
+        assert call(b, FINAL, event)[:2] == (404, {"error": "decision_not_found"})
+        finish(a, event, "replayed", replayed=True)
+
+        warm = issue(a, "after-lost-final", OTHER)
+        assert warm["reused_session"] is True
+        # One zero-hit sample leaves EWMA mass .3, below the .5 learning
+        # threshold; the second erroneous application would make it .51
+        # and change the next affinity quote from its prior to observed zero.
+        assert math.isclose(candidate(warm, actual)["affinity"], .55, abs_tol=1e-9)
+        # Positive control: a separately acknowledged second actual zero-hit
+        # sample must cross the learning threshold. This rules out the
+        # alternative that neither the first final nor its replay learned.
+        second = attempt(warm, actual, "acknowledged-zero", reads=0, misses=1000)
+        record(a, second)
+        finish(a, final(warm, second), "recorded", recorded=True, learning="applied")
+        learned = issue(a, "after-acknowledged-sample", OTHER)
+        assert learned["reused_session"] is True
+        assert math.isclose(candidate(learned, actual)["affinity"], 0, abs_tol=1e-9)
+        finish(a, final(learned, outcome="cancelled"), "not_succeeded")
+        cold = issue(b, "after-lost-final", OTHER)
+        assert cold["reused_session"] is False
+        assert all(c["affinity"] == 0 for c in cold["candidates"])
+        finish(b, final(cold, outcome="cancelled"), "not_succeeded")
+
+        assert sum(r.get("final_event_id") == event["final_event_id"]
+                   for r in complete_trace_rows(a_trace)) == 1
+        assert sum(r.get("final_event_id") == event["final_event_id"]
+                   for r in complete_trace_rows(b_trace)) == 0
+        # Both lost-ACK plan reservations remain intentionally undelivered;
+        # no real host can use an unacknowledged plan to dispatch.
+    print(f"{runtime}: discarded plan/final ACK and simultaneous process-local boundary passed")
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder=Path(tmp)
         for runtime in ("python","node"):
             scenario(runtime,folder)
+            lost_ack_replica_boundary(runtime,folder)
     print("authoritative affinity-v2 actual CLI learning loop passed (both runtimes)")
 
 
