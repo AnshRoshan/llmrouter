@@ -51,13 +51,17 @@ def _dump_sessions(store: SessionStore, mono: float) -> dict[str, Any]:
 
     out: dict[str, Any] = {}
     for key, s in store._sessions.items():
+        expires_age = age(s.expires_at) if s.expires_at else 0.0
         out[key] = {
             "workload": s.workload.value, "source": s.source.value,
             "confidence": s.confidence,
             "pinned_model": s.pinned_model, "pinned_backend": s.pinned_backend,
             "pinned_at_age": age(s.pinned_at),
             "switched_at_age": age(s.switched_at),
-            "expires_in": age(s.expires_at) if s.expires_at else 0.0,
+            "expires_in": expires_age,
+            # A real deadline at the saved clock is not the legacy unset
+            # zero sentinel. Older readers ignore the optional marker.
+            **({"expires_at_set": True} if s.expires_at and expires_age == 0 else {}),
             "turns_seen": s.turns_seen,
             "turns_seen_semantics": s.turns_seen_semantics,
             "prefix_tokens": s.prefix_tokens,
@@ -70,11 +74,55 @@ def _dump_sessions(store: SessionStore, mono: float) -> dict[str, Any]:
     return out
 
 
-def _load_sessions(store: SessionStore, data: MappingOrNone, now: float) -> None:
+def _session_deadlines(data: MappingOrNone, now: float) -> dict[str, float]:
+    """Preflight signed session expiry ages before mutating restored state."""
+    if not math.isfinite(now) or now < 0:
+        raise ValueError("invalid session restore clock")
+    if data is None:
+        return {}
+    if not isinstance(data, Mapping):
+        raise ValueError("invalid session deadline snapshot")
+    deadlines: dict[str, float] = {}
+    for key, d in data.items():
+        if not isinstance(d, Mapping):
+            raise ValueError("invalid session deadline snapshot")
+        raw_age = d.get("expires_in")
+        if raw_age is None:
+            age = 0.0  # Old missing/null lifetime is the unset sentinel.
+        elif type(raw_age) in (int, float):
+            try:
+                age = float(raw_age)
+            except OverflowError:
+                raise ValueError("invalid session deadline snapshot") from None
+            if not math.isfinite(age):
+                raise ValueError("invalid session deadline snapshot")
+        else:
+            raise ValueError("invalid session deadline snapshot")
+        due = "expires_at_set" in d
+        if due and (d["expires_at_set"] is not True
+                    or type(raw_age) not in (int, float) or age != 0):
+            raise ValueError("invalid session deadline snapshot marker")
+        if age == 0:
+            if due and now == 0:
+                raise ValueError("cannot represent due session at this restore clock")
+            deadline = now if due else 0.0
+        else:
+            deadline = now - age
+            if not math.isfinite(deadline) or (age < 0 and deadline <= now):
+                raise ValueError("unrepresentable session deadline snapshot")
+            if age > 0 and (deadline == 0 or deadline >= now):
+                # It was already expired at save. Rebase rounding must not
+                # turn it into unset zero or a live exact-equality deadline.
+                deadline = -math.ulp(0.0)
+        deadlines[key] = deadline
+    return deadlines
+
+
+def _load_sessions(store: SessionStore, data: MappingOrNone, now: float,
+                   deadlines: Mapping[str, float]) -> None:
     if not data:
         return
     for key, d in data.items():
-        exp = d.get("expires_in")
         sess = SessionPolicy(
             session_key=key,
             workload=WorkloadClass(d["workload"]),
@@ -85,7 +133,7 @@ def _load_sessions(store: SessionStore, data: MappingOrNone, now: float) -> None
             pinned_at=now - float(d.get("pinned_at_age") or 0.0),
             switched_at=(now - float(d["switched_at_age"])
                          if d.get("switched_at_age") is not None else None),
-            expires_at=(now - float(exp)) if exp else 0.0,
+            expires_at=deadlines[key],
             turns_seen=int(d.get("turns_seen", 0)),
             prefix_tokens=int(d.get("prefix_tokens", 0)),
             observed_cache_hit_rate=d.get("observed_cache_hit_rate"),
@@ -288,7 +336,8 @@ def restore_snapshot(router: Any, snap: Mapping[str, Any]) -> None:
     _validate_snapshot_identity(router, snap)
     now = time.monotonic()
     deadlines = _health_deadlines(snap.get("backend_health"), now)
-    _load_sessions(router.sessions, snap.get("sessions"), now)
+    session_deadlines = _session_deadlines(snap.get("sessions"), now)
+    _load_sessions(router.sessions, snap.get("sessions"), now, session_deadlines)
     _load_health(router.backends, snap.get("backend_health"), deadlines)
     _load_fingerprints(router.resolver.fingerprints, snap.get("fingerprints"))
     _load_pairs(router.pairs, snap.get("pairs"))

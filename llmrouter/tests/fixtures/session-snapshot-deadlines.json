@@ -1,0 +1,179 @@
+{
+  "cases": [
+    {
+      "id": "active-before",
+      "saved": 4599.75,
+      "restored": 2000,
+      "feedback": 2000.125,
+      "age": -0.25,
+      "marker": false,
+      "deadline": 2000.25,
+      "live": true,
+      "unset": false
+    },
+    {
+      "id": "active-equality",
+      "saved": 4599.75,
+      "restored": 2000,
+      "feedback": 2000.25,
+      "age": -0.25,
+      "marker": false,
+      "deadline": 2000.25,
+      "live": true,
+      "unset": false
+    },
+    {
+      "id": "active-later",
+      "saved": 4599.75,
+      "restored": 2000,
+      "feedback": 2000.5,
+      "age": -0.25,
+      "marker": false,
+      "deadline": 2000.25,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "active-origin-zero",
+      "saved": 4599.75,
+      "restored": 0,
+      "feedback": 0.25,
+      "age": -0.25,
+      "marker": false,
+      "deadline": 0.25,
+      "live": true,
+      "unset": false
+    },
+    {
+      "id": "captured-due-equality",
+      "saved": 4600,
+      "restored": 2000,
+      "feedback": 2000,
+      "age": 0,
+      "marker": true,
+      "deadline": 2000,
+      "live": true,
+      "unset": false
+    },
+    {
+      "id": "captured-due-later",
+      "saved": 4600,
+      "restored": 2000,
+      "feedback": 2000.25,
+      "age": 0,
+      "marker": true,
+      "deadline": 2000,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "expired-normal",
+      "saved": 4605,
+      "restored": 2000,
+      "feedback": 2000.25,
+      "age": 5,
+      "marker": false,
+      "deadline": 1995,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "expired-zero-rebase",
+      "saved": 4605,
+      "restored": 5,
+      "feedback": 5.25,
+      "age": 5,
+      "marker": false,
+      "deadline": -5e-324,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "expired-younger-clock",
+      "saved": 4605,
+      "restored": 4,
+      "feedback": 4.25,
+      "age": 5,
+      "marker": false,
+      "deadline": -1,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "expired-origin-zero",
+      "saved": 4605,
+      "restored": 0,
+      "feedback": 0,
+      "age": 5,
+      "marker": false,
+      "deadline": -5,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "expired-precision",
+      "saved": 4600.25,
+      "restored": 1e+16,
+      "feedback": 1e+16,
+      "age": 0.25,
+      "marker": false,
+      "deadline": -5e-324,
+      "live": false,
+      "unset": false
+    },
+    {
+      "id": "legacy-unset",
+      "saved": 8000,
+      "restored": 0,
+      "feedback": 1000,
+      "age": 0,
+      "marker": false,
+      "deadline": 0,
+      "live": true,
+      "unset": true
+    }
+  ],
+  "refused": [
+    {
+      "id": "due-origin-zero",
+      "saved": 4600,
+      "restored": 0,
+      "marker": true
+    },
+    {
+      "id": "future-precision",
+      "saved": 4599.75,
+      "restored": 1e+16,
+      "marker": false
+    }
+  ],
+  "request": {
+    "messages": [
+      {
+        "role": "system",
+        "content": "s",
+        "repeat": 8000
+      },
+      {
+        "role": "user",
+        "content": "synthetic note"
+      }
+    ],
+    "workload": "chat",
+    "session_id": "synthetic-deadline",
+    "constraints": {
+      "allowed_pairs": [
+        {
+          "model_id": "gpt-mini-class",
+          "backend_id": "openai"
+        }
+      ]
+    }
+  },
+  "feedback": {
+    "input_tokens": 100,
+    "output_tokens": 5,
+    "cache_read_tokens": 900,
+    "cache_write_tokens": 100
+  }
+}
