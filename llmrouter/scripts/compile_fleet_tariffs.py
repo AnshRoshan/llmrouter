@@ -48,7 +48,7 @@ def sha256(raw: bytes) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def read_pinned(path: Path, expected: str, label: str) -> bytes:
+def read_pinned(path: Path, expected: str, label: str, *, limit: int = MAX_CONFIG_BYTES) -> bytes:
     if type(expected) is not str or DIGEST.fullmatch(expected) is None:
         raise CompileError(f"{label}: expected a lowercase SHA-256 digest")
     try:
@@ -58,11 +58,11 @@ def read_pinned(path: Path, expected: str, label: str) -> bytes:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise CompileError(f"{label}: expected a regular local file")
             with os.fdopen(fd, "rb", closefd=False) as stream:
-                raw = stream.read(MAX_CONFIG_BYTES + 1)
+                raw = stream.read(limit + 1)
         finally:
             os.close(fd)
-        if len(raw) > MAX_CONFIG_BYTES:
-            raise CompileError(f"{label}: file exceeds 1 MiB")
+        if len(raw) > limit:
+            raise CompileError(f"{label}: file exceeds {limit // (1024 * 1024)} MiB")
     except OSError:
         raise CompileError(f"{label}: cannot read local file") from None
     if sha256(raw) != expected:

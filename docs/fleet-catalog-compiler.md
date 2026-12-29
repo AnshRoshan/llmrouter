@@ -140,10 +140,60 @@ fleet configuration workflow](fleet-config.md). Rollback: stop/reconfigure
 using the original pinned v1 or previously reviewed still-valid fleet and its
 own state; never change deployed state or auto-roll out from compiler output.
 
+## Optional read-only snapshot preflight
+
+Before an operator uses or rolls back to a compiled snapshot, check the four
+separately pinned artifacts and the intended check time. The verifier is a
+source-checkout tool, not a deployment step or runtime expiry check. For the
+invented June 1 example above, first save the exact compiler stdout as a
+**new** `reviewed-report.json` in a scratch location, and emit
+`reviewed-fleet.json` using `--emit-fleet`. Never redirect over a deployed
+file or edit the JSON output. The fixture's exact known hashes are:
+
+```sh
+python -ISB llmrouter/scripts/verify_fleet_tariff_snapshot.py \
+  --base docs/fleet-catalog.base.example.json \
+  --base-sha256 5d0768b401d785526b6a98fe82ded5652c7f32214c11a7af456c0e3da8e03b3c \
+  --catalog docs/fleet-catalog.example.json \
+  --catalog-sha256 6fcaa4ae01f33b1a70715ce2397c1b3ad2e79995cc341403a11d0be3c4b4fc33 \
+  --report reviewed-report.json \
+  --report-sha256 48d6560903dedb91688d7cdf0e779cc209e2c66cb9acb464f5f08fcff02438a0 \
+  --fleet reviewed-fleet.json \
+  --fleet-sha256 bb813cbe6e27fe74a44f3ade549e526e067be47d55f8ab01b2cb56da3b57bfb3 \
+  --at 2026-06-30T23:59:59Z
+```
+
+The same example refuses at `2026-07-01T00:00:00Z`, even if some or all
+prices happen to remain unchanged. The tool reads the four regular files
+once, checks their independently supplied byte pins, reproduces the
+compiler's entire report and fleet at the report's original as-of UTC, and
+requires exact byte equality. It does not trust a deadline, rate or
+provenance field copied from an altered report. It accepts only
+`as_of_utc <= check_at_utc < catalog_next_boundary_utc`, using the
+**reproduced** conservative boundary. An absent deadline, malformed input,
+changed catalog, tampered report/artifact, future-reviewed snapshot or
+expired review is refused (exit 2, no stdout). A new review is needed even
+for an adjacent equal-rate catalog record with different provenance: a
+fleet hash alone cannot establish which review is current.
+
+The verifier outputs only compact scope, dates and digests, writes no
+files, uses no network, and adds no runtime or provider dependency. The
+base, catalog and fleet each retain the 1 MiB limit; the expanded compiler
+report can be up to 16 MiB for this preflight. Pin all four independently
+reviewed bytes beforehand, use an explicitly chosen check time and the
+same compiler format; a formatting edit or changed compiler output must be
+reviewed again. Pins and declared source metadata are not signatures,
+proof of human approval or when anyone reviewed a report, true provider
+prices, proof of actual deployment or permission to dispatch traffic. For
+example, a newly pinned report exactly equivalent to compiler output at
+a different as-of within the same interval may pass; that does not prove
+a new human review happened. This check does not substitute for
+validating which configuration a running gateway actually uses.
+
 ## Verify the actual artifacts
 
 ```sh
-python -m pytest -q llmrouter/tests/test_tariff_compiler.py
+python -m pytest -q llmrouter/tests/test_tariff_compiler.py llmrouter/tests/test_tariff_snapshot_preflight.py
 cd npm/llmrouter && npm run build
 cd ../.. && python llmrouter/scripts/tariff_compiler_parity.py
 ```
