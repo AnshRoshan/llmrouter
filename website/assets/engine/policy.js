@@ -573,8 +573,9 @@ export class PolicyEngine {
                     }
                 }
             }
-            else if (!wantsSwitch || forced) {
-                // Same model: keep the backend sticky, overflow accepts the miss.
+            else if (!wantsSwitch) {
+                // Same model only: keep the backend sticky, overflow accepts the miss.
+                // Forced cross-model failover retains the ranked eligible pair.
                 const healthyIds = available(chosenModel)
                     .filter((b) => req.allowsPair(chosenModel, b.backendId))
                     .map((b) => b.backendId);
