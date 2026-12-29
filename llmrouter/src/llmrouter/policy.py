@@ -760,8 +760,9 @@ class PolicyEngine:
                         chosen_model = session.pinned_model
                         chosen_backend = stay.backend.backend_id
                         reasons.append(f"staying pinned: {verdict.reason}")
-            else:
-                # Same model: keep the backend sticky, overflow accepts the miss.
+            elif not wants_switch:
+                # Same model only: keep the backend sticky, overflow accepts the miss.
+                # Forced cross-model failover retains the ranked eligible pair.
                 chosen_backend = pick_backend(
                     sticky_key,
                     [b.backend_id for b in

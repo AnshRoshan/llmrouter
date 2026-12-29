@@ -1,0 +1,25 @@
+{
+  "basis": "Synthetic bundled rates, shared backend factor 1 and cheap backend factor 0.1. Losing a model pin must not inherit backend stickiness on a different model. Quotes are modeled, not billed.",
+  "old_model": "gpt-mini-class",
+  "target_model": "claude-haiku-class",
+  "shared_backend": "shared",
+  "cheap_backend": "cheap",
+  "cheap_factor": 0.1,
+  "system_chars": 8000,
+  "user_text": "hello fixture",
+  "gap_s": 5,
+  "turns": 10,
+  "legacy_outage_sessions": {"legacy-v1": "outage-0", "canonical-v2": "outage-2"},
+  "legacy_outage_namespace": "forced-independent",
+  "target_costs_usd": {"cheap": 0.0004503, "shared": 0.004503},
+  "cases": [
+    {"id": "forced-shared", "initial_model": "old", "target": ["cheap", "shared"], "chosen": "cheap", "switched": true},
+    {"id": "forced-one", "initial_model": "old", "target": ["cheap"], "chosen": "cheap", "switched": true},
+    {"id": "forced-one-shared", "initial_model": "old", "target": ["shared"], "chosen": "shared", "switched": true},
+    {"id": "forced-cap", "initial_model": "old", "target": ["cheap", "shared"], "cap": 0.001, "chosen": "cheap", "switched": true, "ranked": ["cheap"]},
+    {"id": "all-overcap", "initial_model": "old", "target": ["cheap", "shared"], "cap": 0.0001, "chosen": "cheap", "switched": true},
+    {"id": "forced-model-filter", "initial_model": "old", "target": ["cheap", "shared"], "old_pair_allowed": true, "target_model_only": true, "chosen": "cheap", "switched": true},
+    {"id": "same-model-sticky", "initial_model": "target", "target": ["cheap", "shared"], "chosen": "shared", "switched": false},
+    {"id": "same-model-revoked", "initial_model": "target", "target": ["cheap"], "chosen": "cheap", "switched": false}
+  ]
+}
