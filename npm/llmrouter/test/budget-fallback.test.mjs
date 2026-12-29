@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
-  BackendRegistry, BackendSpec, PolicyEngine, PriceRegistry, RoutingRequest, buildEngine,
+  BackendRegistry, BackendSpec, PolicyEngine, PriceRegistry, RoutingRequest, buildEngine, parseFleet,
 } from "../dist/index.js";
 
 function request(constraints, longPrefix = false) {
@@ -49,3 +50,23 @@ for (const [factor,expected] of [[2,"base"],[1,"pinned"]]) {
     assert.equal(session.alreadySwitched,false);
   });
 }
+
+
+test("explicit zero uses minimum budget horizon, not workload prior", () => {
+  const fixture = JSON.parse(readFileSync(new URL(
+    "../../../llmrouter/tests/fixtures/expected-turn-horizon.json", import.meta.url), "utf8"));
+  const {prices, backends} = parseFleet(fixture.fleet);
+  const engine = new PolicyEngine(prices, backends);
+  for (const c of fixture.cases) {
+    if (c.status !== 200) continue; // Wire validation belongs to the CLI parity test.
+    const req = RoutingRequest.fromPayload({...fixture.request, ...c.fields});
+    const d = engine.decide(req, undefined, null, false);
+    assert.deepEqual([d.modelId, d.backendId], [c.model_id, c.backend_id], c.id);
+    assert.equal(d.candidates.length, Object.keys(fixture.candidate_cost_usd).length, c.id);
+    for (const candidate of d.candidates) {
+      assert.ok(Math.abs(candidate.costUsd - fixture.candidate_cost_usd[candidate.modelId]) < 1e-12, c.id);
+    }
+    const premium = d.candidates.find(candidate => candidate.modelId === "synthetic-premium");
+    assert.equal(premium.reasons.some(r => r.includes("budget pacing")), c.premium_pacing, c.id);
+  }
+});

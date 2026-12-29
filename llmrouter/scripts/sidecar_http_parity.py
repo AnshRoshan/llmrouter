@@ -290,6 +290,40 @@ def json_depth_guard(runtime: str, folder: Path) -> None:
     print(f"HTTP JSON DEPTH {runtime}: exact 128 bound, quoted delimiters, ignored 129/100000 depths, unchanged state/recovery PASS")
 
 
+
+def expected_turn_horizon(runtime: str, folder: Path) -> None:
+    """Explicit zero must not acquire the six-turn chat prior under pressure."""
+    fixture = json.loads((ROOT / "llmrouter/tests/fixtures/expected-turn-horizon.json").read_text())
+    fleet = folder / f"{runtime}-horizon-fleet.json"
+    fleet.write_text(json.dumps(fixture["fleet"]))
+    for scheme in ("legacy-v1", "canonical-v2"):
+        extra = ("--fleet-config", str(fleet), "--outcomes-v2")
+        if scheme == "canonical-v2":
+            extra += ("--identity-scheme", scheme, "--identity-namespace", "synthetic/horizon")
+        with launch(runtime, None, None, extra=extra) as base:
+            for path in ("/decide", "/decide/v2"):
+                for case in fixture["cases"]:
+                    request = {**fixture["request"], **case["fields"],
+                               "session_id": f"horizon-{path == '/decide/v2'}-{case['id']}",
+                               "request_id": f"horizon-{case['id']}"}
+                    before = call(base, "/stats")[1]
+                    status, data, _ = call(base, path, request)
+                    assert status == case["status"], (runtime, scheme, path, case, status, data)
+                    if status != 200:
+                        assert call(base, "/stats")[1] == before, (runtime, scheme, path, case)
+                        continue
+                    assert data["reused_session"] is False
+                    assert (data["model_id"], data["backend_id"]) == (case["model_id"], case["backend_id"])
+                    candidates = {c["model_id"]: c for c in data["candidates"]}
+                    assert set(candidates) == set(fixture["candidate_cost_usd"])
+                    for model, cost in fixture["candidate_cost_usd"].items():
+                        assert math.isclose(candidates[model]["cost_usd"], cost, abs_tol=1e-12)
+                    assert any("budget pacing" in r for r in candidates["synthetic-premium"]["reasons"]) is case["premium_pacing"]
+                    if path == "/decide/v2":
+                        assert data["session_learning"] is False
+                        assert call(base, "/stats")[1] == before
+    print(f"HTTP TURN HORIZON {runtime}: v1/stateless v2, both identity schemes, modeled budget/invalid inputs PASS")
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="llmrouter-http-parity-") as tmp:
         folder = Path(tmp)
@@ -299,6 +333,8 @@ def main() -> None:
         print("HTTP PARITY: Python and Node CLI sidecars agree on recorded turns, feedback, batch, validation, restart")
         json_depth_guard("python", folder)
         json_depth_guard("node", folder)
+        expected_turn_horizon("python", folder)
+        expected_turn_horizon("node", folder)
         # The broader stateful authorization/cost matrix uses the same real
         # CLI entrypoints and independently derived expected eligible sets.
         from sidecar_route_matrix import run as route_matrix
