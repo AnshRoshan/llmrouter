@@ -5,14 +5,16 @@ virtual time and the scenario card in the manifest, without tariffs.py.
 """
 from __future__ import annotations
 
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run import read_jsonl, report, workload
+from run import GATEWAY_EVAL, read_jsonl, report, workload
 
 SUITE = os.environ.get("LLMROUTER_TARIFF_SUITE_DIR")
 SCENARIOS = ("equal-neutral", "warm-expensive-cold-cheap", "mixed-ttl", "below-minimum", "hidden-expiry")
@@ -110,6 +112,56 @@ class ReplayedSuite(unittest.TestCase):
         for private in ("synthetic alpha stable prefix", "Synthetic replay response.", "fixture-tenant",
                         "llmrouter-local-fixture-key", "http://"):
             self.assertNotIn(private, published)
+
+    def test_group_task_artifacts_match_declared_cohort_and_independent_charge_sums(self):
+        # Older unflagged suites remain runnable; CI explicitly requires the opt-in files.
+        required = os.environ.get("LLMROUTER_REQUIRE_TASK_EVIDENCE") == "1"
+        if not required and not any((self.suite / scenario / "task-evidence").exists() for scenario in SCENARIOS):
+            self.skipTest("replay suite without optional --task-evidence")
+        tasks = {"outage": ["outage-t01"],
+                 **{session: [f"{session}-t{turn:02d}" for turn in range(1, 5)]
+                    for session in ("s01", "s02", "s03")}}
+        for scenario in SCENARIOS:
+            for baseline in ("native-default", "native-affinity"):
+                with self.subTest(scenario=scenario, baseline=baseline):
+                    directory = self.suite / scenario / "task-evidence" / baseline
+                    manifest = json.loads((directory / "manifest.json").read_text())
+                    self.assertEqual(manifest["schema"], "llmrouter-gateway-task-manifest-v1")
+                    self.assertEqual({task["task_id"]: task["case_ids"] for task in manifest["tasks"]}, tasks)
+                    group = manifest["experiment_id"]
+                    self.assertEqual(group, f"loopback-{scenario}-{baseline}-v1-seed-{self.manifests[scenario]['seed']}")
+                    expected_rows = [row for row in self.rows[scenario] if row["experiment_id"] == group]
+                    rows = [json.loads(line) for line in (directory / "observations.jsonl").read_text().splitlines()]
+                    self.assertEqual(rows, expected_rows)
+                    self.assertEqual(len(rows), 26)
+                    cli = subprocess.run([sys.executable, "-B", str(GATEWAY_EVAL / "task_report.py"),
+                                          str(directory / "manifest.json"), str(directory / "observations.jsonl")],
+                                         capture_output=True, text=True, check=True, timeout=20)
+                    result = json.loads(cli.stdout)
+                    self.assertEqual(result, json.loads((directory / "report.json").read_text()))
+                    self.assertEqual(result["comparison"], {"complete_request_cohort": True,
+                                                             "complete_verdict_cohort": False,
+                                                             "complete_score_cohort": False,
+                                                             "comparable_cost_source": "fixture",
+                                                             "cost_quality_points": None})
+                    self.assertIsNone(result["label_provenance"])
+                    for arm, audit in result["arms"].items():
+                        arm_rows = [row for row in rows if row["arm"] == arm]
+                        self.assertEqual((audit["expected_tasks"], audit["expected_cases"], audit["observed_cases"],
+                                          audit["task_verdicts"]["unknown"]), (4, 13, 13, 4))
+                        self.assertIsNone(audit["cost"]["usd_per_successful_task"])
+                        self.assertEqual(audit["cost"]["total_usd"],
+                                         float(sum(Decimal(str(row["cost"]["usd"])) for row in arm_rows)))
+                        for task in audit["tasks"]:
+                            own = [row for row in arm_rows if row["case_id"] in tasks[task["task_id"]]]
+                            self.assertEqual(task["observed_request_ids"], [row["request_id"] for row in own])
+                            self.assertEqual(task["cost"]["total_usd"],
+                                             float(sum(Decimal(str(row["cost"]["usd"])) for row in own)))
+                            self.assertIsNone(task["verdict"])
+                            self.assertIsNone(task["score"])
+                            if task["task_id"] == "outage":
+                                self.assertEqual(task["cost"]["total_usd"], 0)
+                                self.assertEqual(task["request_status"], {"success": 0, "failure": 1, "cancelled": 0})
 
     def test_the_policies_ran_alike_and_the_sidecar_run_is_shared(self):
         for scenario, manifest in self.manifests.items():
