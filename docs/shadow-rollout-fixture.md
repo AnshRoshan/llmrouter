@@ -110,6 +110,61 @@ and the killed branch is the next proposal's fixed operator switch. The
 unfiltered case is strictly a separate negative-control witness, never a
 fallback. No new product plugin, policy default or permissions are introduced.
 
+## Pinned SDK synthetic native dispatch and child deadline witness
+
+A separate optional integration test advances the actual wire/timeout boundary
+without replacing the preceding mock selector evidence:
+
+```sh
+python -B -m unittest discover -s integrations/litellm/tests -p test_shadow_deadline_native.py -v
+```
+
+The test uses pinned LiteLLM 1.115.1 in a disposable process. A fixed synthetic
+host grant permits A/B; the unblocked foreign model C is in the fixture inventory
+but excluded before constructing the native SDK Router. Native rules block B,
+so the authorized native A route remains authoritative even though a separate
+real detached preview recommends B. The configured endpoints are literal
+loopback mocks, with native/transport retries and fallbacks disabled and no
+`mock_response`. Count **every raw HTTP POST** independently of whether the mock
+accepts its body, and verify the actual native SDK deployment ID and response:
+
+- Completed preview: a separate process enters the real detached scorer and
+  pauses at a deterministic pipe gate. Native A actually reaches its mock
+  endpoint while the scorer is still blocked. Release the gate, reap the
+  child, and ignore the eligible B recommendation. Exactly one A POST, no B/C.
+- Real deadline: with the same entered barrier, the native task starts
+  independently. Deliberately withhold the gate; an actual bounded process
+  completion wait expires. Terminate/reap the child and verify no late result.
+  Native A still completes with exactly one POST, no B/C. This is a deliberately
+  blocked fixture process, not a benchmark of an unconstrained scorer or a
+  production deadline/latency promise.
+- Kill switch skips the child entirely on the next synthetic proposal; native
+  A again makes one POST, no B/C. With both granted native registrations blocked,
+  the SDK refuses (native selector error with status 429), makes zero POSTs,
+  and cannot substitute C despite an eligible B preview. Wrong requested group,
+  empty grant or grant including foreign C declines before creating the SDK
+  Router or preview child, with zero POSTs. These preflight checks operate only
+  on independently supplied fixture constants, not real authenticated scope.
+
+Both the parent and the completed child seed invented live routing state and
+check that session pins/turns, fingerprints, raw health/canaries, feedback/debug
+context, priced/unpriced cost coverage and the feedback outbox remain unchanged.
+The child uses fresh detached null-session state in its own synthetic engine,
+not a real host's persisted session, a production IPC contract or a stateful
+preview. Bounded waits, child termination/reaping and mock-server teardown
+cover each branch; no raw prompt, credentials or deployment records are emitted.
+The actual local test was exercised with only loopback interfaces/routes and a
+sanitized environment. Python DNS/connect guards are additional fixture checks,
+not a general sandbox (the normal hosted integration test does not provision an
+OS network namespace). There is no external collector or live model request.
+
+This closes a **synthetic SDK** wire/child-deadline evidence gap, not authenticated
+native Proxy eligibility, dynamic cohort persistence, active canary rollout,
+real latency improvement, in-flight rollback, native retry attribution or final
+client delivery. The host still needs authenticated exact-pair grant and native
+admission proof on every real attempt; we do not install a production shadow
+plugin or change the earlier pure detached API.
+
 ## Remaining host proof
 
 The pinned [LiteLLM 1.115.1 plugin pipeline](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/plugins.py)
