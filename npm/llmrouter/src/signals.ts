@@ -119,13 +119,18 @@ export class FingerprintRegistry {
 
   snapshotSeenByClient(): Record<string, string[]> {
     const out: Record<string, string[]> = {};
-    for (const [k, v] of this.seenByClient) out[k] = [...v];
+    // Client names are data, including the inherited __proto__ setter.
+    for (const [k, v] of this.seenByClient) {
+      Object.defineProperty(out, k, {value: [...v], enumerable: true, writable: true, configurable: true});
+    }
     return out;
   }
 
   cardinalityByClient(): Record<string, number> {
     const out: Record<string, number> = {};
-    for (const [k, v] of this.seenByClient) out[k] = v.size;
+    for (const [k, v] of this.seenByClient) {
+      Object.defineProperty(out, k, {value: v.size, enumerable: true, writable: true, configurable: true});
+    }
     return out;
   }
 
