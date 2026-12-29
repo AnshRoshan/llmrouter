@@ -370,10 +370,13 @@ class AffinityOutcomeCoordinator:
                 if (current is not pending.existing or current.prompt_fp != pending.prompt_fp
                         or current.policy.invalidators_hash != pending.inv_fp):
                     return AffinityFinalReceipt(receipt, "session_changed")
-                session = current.policy
-                if (session.pinned_model, session.pinned_backend) != (
+                if (current.policy.pinned_model, current.policy.pinned_backend) != (
                         attempt.actual.model_id, attempt.actual.backend_id):
                     return AffinityFinalReceipt(receipt, "route_mismatch")
+                # Derive on detached scalar policy state; a failure before
+                # installation must not partially learn or advance a live pin.
+                # The accepted ledger final is still consumed, not retried.
+                session = replace(current.policy)
                 created = False
             status = _learn_usage(session, attempt.usage)
             session.record_turn()

@@ -340,10 +340,15 @@ export class AffinityOutcomeCoordinator {
       if (current !== p.existing || current.promptFp !== p.promptFp || current.policy.invalidatorsHash !== p.invFp) {
         return result(receipt, "session_changed");
       }
-      session = current.policy;
-      if (session.pinnedModel !== attempt.actual.model_id || session.pinnedBackend !== attempt.actual.backend_id) {
+      if (current.policy.pinnedModel !== attempt.actual.model_id || current.policy.pinnedBackend !== attempt.actual.backend_id) {
         return result(receipt, "route_mismatch");
       }
+      // Derive before installing a replacement, not by mutating the live pin.
+      // The accepted ledger final remains consumed if derivation fails.
+      session = cloneSession(current.policy);
+      // The constructor argument is also a public scalar field. Preserve it
+      // for the stored policy without changing existing detached view behavior.
+      session.lastSeenNow = current.policy.lastSeenNow;
       created = false;
     }
     const learned = learnUsage(session, attempt.usage);

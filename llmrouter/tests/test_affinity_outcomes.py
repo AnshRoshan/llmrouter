@@ -5,6 +5,7 @@ from threading import Barrier
 
 import pytest
 
+from llmrouter.affinity import SessionPolicy
 from llmrouter.affinity_outcomes import AffinityOutcomeCoordinator, AffinityPlan
 from llmrouter.outcomes import OutcomeLedgerError, RoutePair
 from llmrouter.types import WorkloadClass, WorkloadSource
@@ -131,6 +132,52 @@ def test_bootstrap_actual_winner_only_and_detached_known_session():
     assert c.snapshot(SCOPE, REF).turns_seen == 2
 
 
+@pytest.mark.parametrize("method", ["record_usage", "record_turn"])
+def test_failed_warm_derivation_does_not_partially_update_session(monkeypatch, method):
+    c, clock = make(session_ttl_s=20)
+    delivered(c, issue(c, "boot"), B)
+    before = c.snapshot(SCOPE, REF)
+    clock.now = 105
+    d = issue(c, "fault")
+    zero_hit = dict(input_tokens=100, output_tokens=1, cache_read_tokens=0,
+                    cache_write_tokens=0, cache_miss_tokens=100)
+    c.record(SCOPE, attempt(d, B, zero_hit))
+    original = getattr(SessionPolicy, method)
+    calls = []
+
+    def fail_after_mutation(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        calls.append((self.ewma_total, self.turns_seen))
+        raise RuntimeError("synthetic warm update failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(SessionPolicy, method, fail_after_mutation)
+        with pytest.raises(RuntimeError, match="synthetic warm update failure"):
+            c.finalize(SCOPE, final(d))
+
+    assert calls == [(pytest.approx(.51), 2 if method == "record_turn" else 1)]
+    # The injected exception occurred after the intended mutation.
+    assert c.snapshot(SCOPE, REF) == before  # all stored policy fields
+    assert c.finalize(SCOPE, final(d)).to_payload() == dict(
+        replayed=True, status="replayed", turn_recorded=False,
+        session_created=False, learning_status="not_applied", learning_applied=False)
+    assert c.snapshot(SCOPE, REF) == before
+
+    # The accepted final is consumed, not reapplied. The next distinct request
+    # can record normally and learns once from the original warm state.
+    clock.now = 107
+    fresh = issue(c, "after-fault")
+    assert fresh.reused_session
+    assert delivered(c, fresh, B, zero_hit).to_payload() == dict(
+        replayed=False, status="recorded", turn_recorded=True,
+        session_created=False, learning_status="applied", learning_applied=True)
+    hits = .7 * before.ewma_hits
+    total = .7 * before.ewma_total + .3
+    assert c.snapshot(SCOPE, REF) == replace(
+        before, turns_seen=2, last_seen=107, expires_at=127,
+        ewma_hits=hits, ewma_total=total, observed_cache_hit_rate=hits / total)
+
+
 @pytest.mark.parametrize("usage,expected,hit", [
     (None, "missing_usage", None),
     (dict(input_tokens=20, output_tokens=2, cache_read_tokens=80, cache_write_tokens=0),
@@ -153,6 +200,21 @@ def test_cache_evidence_missing_vs_known_zero(usage, expected, hit):
     assert f.learning_applied is (expected == "applied")
     assert s.turns_seen == 1
     assert s.observed_cache_hit_rate == (None if hit is None else pytest.approx(hit))
+
+    # The same evidence classes on a warm pin preserve all other policy fields.
+    c, clock = make(session_ttl_s=20)
+    delivered(c, issue(c, "warm"))
+    before = c.snapshot(SCOPE, REF)
+    clock.now = 105
+    f = delivered(c, issue(c, "next"), usage=usage)
+    assert f.status == "recorded" and f.turn_recorded and f.learning_status == expected
+    expected_policy = replace(before, turns_seen=2, last_seen=105, expires_at=125)
+    if hit is not None:
+        hits = .7 * before.ewma_hits + .3 * hit
+        total = .7 * before.ewma_total + .3
+        expected_policy = replace(expected_policy, ewma_hits=hits, ewma_total=total,
+                                  observed_cache_hit_rate=hits / total)
+    assert c.snapshot(SCOPE, REF) == expected_policy
 
 
 def test_failure_cancel_and_known_route_mismatch_never_mutate():
