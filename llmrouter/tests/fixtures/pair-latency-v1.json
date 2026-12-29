@@ -1,0 +1,56 @@
+{
+  "schema": "llmrouter.trusted-latency-test.v1",
+  "basis": "Invented comparable successful exact-pair attempt p50 milliseconds; prices $1/M input/output; four user ASCII chars=1 estimated input token, 500 expected output, equal .8 quality, .0002 latency weight. Expected score=.8-.000501-.0002*p50. No actual observed performance.",
+  "context": {
+    "session_key": "sid:aff2:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "scope_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "frame_ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "source_ref": "fixture-host", "source_epoch": "epoch-1", "cohort_ref": "fixture-buffered-chat",
+    "max_age_ms": 1000, "max_window_ms": 10000, "min_samples": 3
+  },
+  "signals": {
+    "version": 1, "metric": "successful_completed_exact_pair_attempt_p50_ms",
+    "scope_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "frame_ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "source_ref": "fixture-host", "source_epoch": "epoch-1", "cohort_ref": "fixture-buffered-chat",
+    "window_start_ms": 99000, "window_end_ms": 99500, "accepted_at_ms": 99900,
+    "rows": [
+      {"model_id": "a-model", "backend_id": "shared", "sample_count": 10, "p50_ms": 1500},
+      {"model_id": "b-model", "backend_id": "shared", "sample_count": 10, "p50_ms": 100}
+    ]
+  },
+  "pair_id_bounds": [
+    {"id":"ascii-256","character":"x","count":256,"accepted":true},
+    {"id":"ascii-257","character":"x","count":257,"accepted":false},
+    {"id":"astral-256","character":"\ud83d\ude00","count":256,"accepted":true},
+    {"id":"astral-257","character":"\ud83d\ude00","count":257,"accepted":false},
+    {"id":"lone-surrogate","character":"\ud800","count":1,"accepted":false}
+  ],
+  "cases": [
+    {"id":"fresh","now":100,"selected":"b-model","latency":{"a-model":1500,"b-model":100},"score":{"a-model":0.499499,"b-model":0.779499},"applied":true},
+    {"id":"last-fresh-ms","now":100.499,"selected":"b-model","latency":{"a-model":1500,"b-model":100},"score":{"a-model":0.499499,"b-model":0.779499},"applied":true},
+    {"id":"expired-at-boundary","now":100.5,"selected":"a-model","latency":{"a-model":100,"b-model":800},"score":{"a-model":0.779499,"b-model":0.639499},"applied":false},
+    {"id":"late-accepted-expired","now":100.6,"patch":{"accepted_at_ms":100600},"selected":"a-model","latency":{"a-model":100,"b-model":800},"score":{"a-model":0.779499,"b-model":0.639499},"applied":false},
+    {"id":"absent","now":100,"absent":true,"selected":"a-model","latency":{"a-model":100,"b-model":800},"score":{"a-model":0.779499,"b-model":0.639499},"applied":false},
+    {"id":"missing-row","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":10,"p50_ms":1500}]},"selected":"a-model","latency":{"a-model":100,"b-model":800},"score":{"a-model":0.779499,"b-model":0.639499},"applied":false},
+    {"id":"undersampled","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":2,"p50_ms":1500},{"model_id":"b-model","backend_id":"shared","sample_count":10,"p50_ms":100}]},"selected":"a-model","latency":{"a-model":100,"b-model":800},"score":{"a-model":0.779499,"b-model":0.639499},"applied":false},
+    {"id":"unknown-p50","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":0,"p50_ms":null},{"model_id":"b-model","backend_id":"shared","sample_count":10,"p50_ms":100}]},"selected":"a-model","latency":{"a-model":100,"b-model":800},"score":{"a-model":0.779499,"b-model":0.639499},"applied":false},
+    {"id":"known-zero-p50","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":10,"p50_ms":0},{"model_id":"b-model","backend_id":"shared","sample_count":10,"p50_ms":100}]},"selected":"a-model","latency":{"a-model":0,"b-model":100},"score":{"a-model":0.799499,"b-model":0.779499},"applied":true},
+    {"id":"wrong-frame","now":100,"patch":{"frame_ref":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"reject":true},
+    {"id":"wrong-scope","now":100,"patch":{"scope_ref":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},"reject":true},
+    {"id":"wrong-source","now":100,"patch":{"source_ref":"another-host"},"reject":true},
+    {"id":"changed-source-epoch","now":100,"patch":{"source_epoch":"epoch-2"},"reject":true},
+    {"id":"unmatched-cohort","now":100,"patch":{"cohort_ref":"another-cohort"},"reject":true},
+    {"id":"future-acceptance","now":100,"patch":{"accepted_at_ms":100001},"reject":true},
+    {"id":"future-window","now":100,"patch":{"window_end_ms":100001,"accepted_at_ms":100001},"reject":true},
+    {"id":"overlong-window","now":100,"patch":{"window_start_ms":1},"reject":true},
+    {"id":"future-version","now":100,"patch":{"version":2},"reject":true},
+    {"id":"non-comparable-metric","now":100,"patch":{"metric":"ttft_ms"},"reject":true},
+    {"id":"extra-field","now":100,"patch":{"credentials":"fixture-not-a-key"},"reject":true},
+    {"id":"duplicate-pair","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":10,"p50_ms":1500},{"model_id":"a-model","backend_id":"shared","sample_count":10,"p50_ms":100}]},"reject":true},
+    {"id":"extra-unauthorized-pair","now":100.5,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":10,"p50_ms":1500},{"model_id":"c-model","backend_id":"shared","sample_count":10,"p50_ms":100}]},"reject":true},
+    {"id":"zero-samples-with-measurement","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":0,"p50_ms":0}]},"reject":true},
+    {"id":"negative-p50","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":10,"p50_ms":-1}]},"reject":true},
+    {"id":"boolean-count","now":100,"patch":{"rows":[{"model_id":"a-model","backend_id":"shared","sample_count":true,"p50_ms":0}]},"reject":true}
+  ]
+}

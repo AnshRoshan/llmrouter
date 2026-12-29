@@ -141,11 +141,12 @@ jobs:
           python llmrouter/scripts/sidecar_canonical_identity.py
           python llmrouter/scripts/sidecar_authoritative_affinity.py
           python llmrouter/scripts/sidecar_transport.py
-      - name: cross-runtime live cost coverage and exact pair tariff decisions
+      - name: cross-runtime live cost coverage and exact-pair decision diagnostics
         id: cost_coverage
         run: |
           python llmrouter/scripts/sidecar_cost_coverage.py
           python llmrouter/scripts/pair_tariff_parity.py
+          python llmrouter/scripts/pair_latency_parity.py
           python llmrouter/scripts/trace_rotation_parity.py
       - name: deployed playground engine freshness
         id: playground

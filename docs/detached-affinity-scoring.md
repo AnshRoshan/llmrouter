@@ -80,3 +80,7 @@ no-session semantics; this explicit new mode does not change existing HTTP
 behavior. A future dedicated private capability must wire the trusted
 host and coordinator to this scorer and prove actual next-request learning;
 this module alone is not a deployed learning loop.
+
+For the separate trusted in-process latency-only opt-in, see
+[trusted latency snapshots](trusted-latency-snapshot.md). The original detached
+method and private HTTP capability do not accept external observation fields.

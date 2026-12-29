@@ -29,9 +29,11 @@ jobs:
     uses: ./.github/workflows/test.yml
 
   package-smoke:
+    # Keep existing check names stable even when a matrix row pins its runner.
+    name: package-smoke (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.node }})
     needs: test
     if: ${{ always() && !cancelled() && (needs.test.result == 'success' || (github.event_name == 'pull_request' && needs.test.result == 'skipped')) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -48,13 +50,25 @@ jobs:
           - os: windows-latest
             python: "3.12"
             node: "22"
+          # Keep the legacy check label, but pin the same standard arm64 OS
+          # major to avoid future -latest migration; this is not a queue fix.
           - os: macos-latest
             python: "3.13"
             node: "24"
+            runner: macos-26
     defaults:
       run:
         shell: bash
     steps:
+      - name: Verify pinned macOS runner major and architecture
+        if: matrix.os == 'macos-latest'
+        run: |
+          set -euo pipefail
+          version="$(sw_vers -productVersion)"
+          arch="$(uname -m)"
+          printf 'macOS %s (%s)\n' "$version" "$arch"
+          test "${version%%.*}" = 26
+          test "$arch" = arm64
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

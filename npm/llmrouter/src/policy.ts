@@ -25,6 +25,7 @@ import {
   prefixCost,
 } from "./economics.js";
 import { extractFeatures, QualityModel } from "./learning.js";
+import { resolvePairLatencies, type LatencyContext, type PairLatencySnapshot, type PairLatencyLookup } from "./latency_snapshot.js";
 import { PriceCard, PriceRegistry } from "./pricing.js";
 import {
   GAP_PRIOR,
@@ -308,6 +309,27 @@ export class PolicyEngine {
    * ordinary scoring logic may mutate only a privately copied session. */
   decideDetached(req: RoutingRequest, snapshot: SessionPolicy | null,
                  now: number = nowMonotonic(), atUtc: Date | null = null): Decision {
+    const copy = this.prepareDetached(req,snapshot,now);
+    return this.decideInternal(req, now, atUtc, false, true, copy);
+  }
+
+  /** Trusted in-process opt-in preview. Host independently supplies the
+   * bound context, eligible pairs and existing monotonic seconds clock.
+   * Complete fresh measured E2E p50 replaces latency, not authorization.
+   * Missing/stale/partial signals preserve the ordinary detached decision. */
+  decideDetachedWithLatency(req: RoutingRequest, snapshot: SessionPolicy | null,
+                            context: LatencyContext, signals: PairLatencySnapshot | null | undefined,
+                            now: number, atUtc: Date | null = null): Decision {
+    const copy = this.prepareDetached(req,snapshot,now);
+    this.validateAllowedPairs(req);
+    const pairs = req.constraints.allowedPairs;
+    if (!pairs?.length) throw new Error("invalid authoritative detached request");
+    const latencies = resolvePairLatencies(context,signals,pairs,req.stickyKey(),now);
+    return this.decideInternal(req, now, atUtc, false, true, copy, latencies);
+  }
+
+  private prepareDetached(req: RoutingRequest, snapshot: SessionPolicy | null,
+                          now: number): SessionPolicy | null {
     this.validateIdentity(req);
     const key = req.stickyKey();
     if (this.identity.scheme !== CANONICAL_V2
@@ -334,7 +356,7 @@ export class PolicyEngine {
       copy.invalidatorsHash = snapshot.invalidatorsHash;
       this.validateDetachedSession(req, copy, now);
     }
-    return this.decideInternal(req, now, atUtc, false, true, copy);
+    return copy;
   }
 
   private validateDetachedSession(req: RoutingRequest, s: SessionPolicy, now: number): void {
@@ -362,7 +384,8 @@ export class PolicyEngine {
   }
 
   private decideInternal(req: RoutingRequest, now: number, atUtc: Date | null,
-                         useSession: boolean, detached: boolean, snapshot: SessionPolicy | null): Decision {
+                         useSession: boolean, detached: boolean, snapshot: SessionPolicy | null,
+                         pairLatencies: PairLatencyLookup | null = null): Decision {
     this.validateIdentity(req);
     this.validateAllowedPairs(req);
     if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
@@ -467,10 +490,17 @@ export class PolicyEngine {
 
         const health = detached ? this.backends.peekHealth(backend.backendId) : this.backends.health(backend.backendId);
         if (!health) throw new Error("backend health changed during detached scoring");
-        const latency =
+        let latency =
           (health.ewmaLatencyMs || card.p50LatencyMs) +
           health.inFlight * 5.0 +
           backend.coldStartRisk * 2000.0;
+        // Whole measured E2E p50, not an additive queue/cold penalty.
+        // Backend health and half-open/saturation checks still apply.
+        if (pairLatencies !== null) {
+          const observed = pairLatencies(card.modelId,backend.backendId);
+          if (observed === undefined) throw new Error("latency snapshot no longer matches eligible pair");
+          latency = observed;
+        }
 
         const isWarm =
           cacheEligible && !!session &&
@@ -499,6 +529,7 @@ export class PolicyEngine {
         }
 
         const candReasons = [`hit_rate=${hitRate.toFixed(2)}`, `warm=${isWarm}`];
+        if (pairLatencies !== null) candReasons.push("latency_source=trusted_attempt_p50");
         if (effectiveCard.pairTariff !== null) candReasons.push("price_source=pair_tariff");
         if (budgetPenalty > 0) {
           candReasons.push(
