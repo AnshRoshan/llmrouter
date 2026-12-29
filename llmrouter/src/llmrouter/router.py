@@ -503,6 +503,11 @@ class Router:
         """
         if req.identity != self.identity:
             raise ValueError("request identity does not match configured router")
+        # An explicitly empty host grant denies before inspecting affinity,
+        # matching PolicyEngine's preflight in both runtimes. A denied lookup
+        # must not change the eviction order of otherwise live sessions.
+        if req.constraints.allowed_pairs is not None and not req.constraints.allowed_pairs:
+            raise RuntimeError("allowed_pairs explicitly empty; no eligible routes")
         session = self.sessions.touch(req.sticky_key())
         decision = self.engine_decide(req, session, at_utc=at_utc)
         self._remember_decision(req, decision)

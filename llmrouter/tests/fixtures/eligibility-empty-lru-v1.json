@@ -1,0 +1,14 @@
+{
+  "schema": "llmrouter.eligibility-empty-lru.v1",
+  "max_sessions": 2,
+  "prefix_chars": 8000,
+  "model_id": "fixture-model",
+  "backends": {"A": "fixture-a", "B": "fixture-b"},
+  "steps": [
+    {"now": 100, "session_id": "first", "allowed": ["B"], "expected": "B"},
+    {"now": 101, "session_id": "second", "allowed": ["B"], "expected": "B"},
+    {"now": 102, "session_id": "first", "allowed": [], "expected": null},
+    {"now": 103, "session_id": "third", "allowed": ["A"], "expected": "A"},
+    {"now": 104, "session_id": "first", "allowed": ["A", "B"], "expected": "A"}
+  ]
+}

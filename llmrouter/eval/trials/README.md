@@ -50,6 +50,15 @@ by a gateway is not a mandatory switch-back. A gateway-specific comparison
 must independently capture actual attempts and served outcomes before drawing
 conclusions about a deployment.
 
+A separate [shared two-slot regression](../../tests/fixtures/eligibility-empty-lru-v1.json)
+checks the temporary all-denied case in both decision SDKs and their evaluation
+functions. An explicit empty host grant returns no route without touching the
+old session's eviction order or expiry; when the host later restores eligibility,
+the same session can be fresh if normal capacity eviction occurred. A denied
+preview does not authorize a retry or establish provider cache warmth. These
+are local route decisions under declared eligibility, not observed provider
+quota resets, delivery, billed cost or successful tasks.
+
 ## Does returning to A actually save a cache write?
 
 From a **source checkout** (Python 3.10+, no install or keys):

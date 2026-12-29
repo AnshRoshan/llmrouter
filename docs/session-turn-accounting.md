@@ -14,6 +14,7 @@ Inspection and feedback cannot consume the horizon.
 | --- | --- | --- |
 | `SessionStore.get` or `touch` | Check expiry, update last-seen LRU; do not extend expiry | No |
 | `peek` | No expiry sweep or LRU update | No |
+| Ordinary decision with explicit empty `allowed_pairs` | Deny before session lookup (no expiry sweep or LRU update) | No |
 | `SessionStore.put` | Refresh expiry as before | No |
 | Python `Router.acomplete` / `astream` successfully completes | Record/pin as before | +1 |
 | Python `note_decision` / TypeScript `recordDecision` | Explicitly record/pin as before | +1 per call |
