@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'integrations/agentgateway/**'
+      - 'integrations/fixtures/**'
       - 'llmrouter/src/**'
       - 'npm/llmrouter/src/**'
       - 'npm/llmrouter/package*.json'
@@ -13,6 +14,7 @@ on:
     branches: [main]
     paths:
       - 'integrations/agentgateway/**'
+      - 'integrations/fixtures/**'
       - 'llmrouter/src/**'
       - 'npm/llmrouter/src/**'
       - 'npm/llmrouter/package*.json'
@@ -62,3 +64,13 @@ jobs:
           ' sh "$(id -un)" "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" PYTHONDONTWRITEBYTECODE=1 \
             python integrations/agentgateway/smoke.py --agentgateway "$RUNNER_TEMP/agentgateway" \
             --node-sidecar npm/llmrouter/dist/cli.js
+      - name: Shared text-chat golden fixture on the same pinned native binary (offline)
+        # A separate process/config in its own loopback-only namespace. No artifact publication.
+        run: |
+          sudo unshare --net -- sh -ec '
+            ip link set lo up
+            user="$1"; shift
+            exec runuser -u "$user" -- env -i "$@"
+          ' sh "$(id -un)" "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" PYTHONDONTWRITEBYTECODE=1 \
+            timeout -k 5s 90s python -B integrations/agentgateway/golden_text_smoke.py \
+            --agentgateway "$RUNNER_TEMP/agentgateway"

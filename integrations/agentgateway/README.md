@@ -76,6 +76,40 @@ The smoke harness was exercised against the **real pinned v1.8.1 binary** and cu
 
 This verifies the native runtime path without live model credentials. It is **not** a production multi-tenant deployment, proof of warm cache hits, provider region/key pinning, budget reservation semantics, or an integration with Kubernetes/Envoy Agent Router/other gateway releases.
 
+### Shared text-chat golden fixture (#111; hosted native proof pending)
+
+The optional [golden harness](golden_text_smoke.py) reuses the [shared synthetic
+fixture](../fixtures/text-chat-golden-v1.json) and the existing pinned Linux
+v1.8.1 binary. The static dedicated pool already uses the same two symbolic
+pairs. The harness retains the existing configuration and its separate native
+target authorization; it does not imply equivalence to Bifrost's A-only grant
+or dynamic per-request authorization. The original default Python/Node smoke
+command and limits tests remain unchanged.
+
+The new required CI phase is intended to check the actual native gateway,
+configured Python decision service and two loopback mocks in a separate
+loopback-only network namespace. It verifies one actual callout and same-response
+proof/selected exact pair, one mapped A inference POST (zero B), the four
+ordered text messages, `.25` temperature, the one unambiguous 37-token cap
+(regardless of the actual OpenAI-compatible cap spelling), a nonstreaming
+response, and exactly one correlated decision trace with the expected first-user
+redaction digest. It checks known synthetic prompt/credential markers against
+raw and decoded values, permits prompts only in the original message field and
+the proper credential only in its singleton authorization header, and retains
+every normalized header occurrence. A valid function-tool request must receive a
+native 4xx with zero new decision/inference POSTs or trace rows. A mismatch
+fails the check; no capability inference is made from a mock response or an
+unrelated probe.
+
+**Evidence status:** native execution of this shared fixture has not yet been
+verified. Pure witness controls and source compatibility do not establish the
+actual native converter field spelling, denial status, or authorization result.
+The existing pinned hosted workflow must execute the new phase successfully
+before treating these as observed behaviors. The fixture does not prove
+Node golden parity, real provider costs, cache warmth, latency, final client
+delivery, or broader gateway compatibility. No new binary download, credentials,
+or artifact publication is required beyond the existing verified pinned workflow.
+
 ### Why this seam first
 
 The direct HTTP callout is substantially lighter than separate Envoy ExtProc or API-gateway custom plugin servers. Agentgateway's [native virtual models](https://agentgateway.dev/docs/standalone/latest/documentation/llm/virtual-models/) give a supported pre-provider routing hook with fail-closed behavior. Generic Envoy ExtProc can be a later integration, but route cache mutation needs deliberate authorization ordering; Kong and APISIX need additional version-specific plugin/lifecycle proofs. No provider proxy is implemented in this directory.
