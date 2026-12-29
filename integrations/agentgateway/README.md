@@ -76,7 +76,7 @@ The smoke harness was exercised against the **real pinned v1.8.1 binary** and cu
 
 This verifies the native runtime path without live model credentials. It is **not** a production multi-tenant deployment, proof of warm cache hits, provider region/key pinning, budget reservation semantics, or an integration with Kubernetes/Envoy Agent Router/other gateway releases.
 
-### Shared text-chat golden fixture (#111; hosted native proof pending)
+### Shared text-chat golden fixture (#111; pinned native proof verified)
 
 The optional [golden harness](golden_text_smoke.py) reuses the [shared synthetic
 fixture](../fixtures/text-chat-golden-v1.json) and the existing pinned Linux
@@ -86,7 +86,7 @@ target authorization; it does not imply equivalence to Bifrost's A-only grant
 or dynamic per-request authorization. The original default Python/Node smoke
 command and limits tests remain unchanged.
 
-The new required CI phase is intended to check the actual native gateway,
+The additional required CI phase checks the actual native gateway,
 configured Python decision service and two loopback mocks in a separate
 loopback-only network namespace. It verifies one actual callout and same-response
 proof/selected exact pair, one mapped A inference POST (zero B), the four
@@ -109,11 +109,12 @@ This is not ideal client 4xx validation, and this test does not normalize status
 or change production CEL, authorization or native handling. No capability
 inference is made from a mock response or an unrelated probe.
 
-**Evidence status:** the initial hosted run observed the positive text path
-(`max_tokens=37`) and native 503/error diagnostic for the unsupported tool.
-The corrected exact refusal/zero-dispatch check still requires a fresh
-successful hosted run; do not claim that negative proof before it passes. The fixture does not prove
-Node golden parity, real provider costs, cache warmth, latency, final client
+**Evidence status:** the [successful hosted pinned v1.8.1 CI run](https://github.com/AnshRoshan/llmrouter/actions/runs/52619303947)
+verified the positive text path: native `max_tokens=37`, exactly one mapped A
+inference POST and zero B. The corrected unsupported-tool control passed the
+exact native 503 response and diagnostic, with zero new decision/inference POSTs
+and unchanged trace bytes, rechecked after host and mock shutdown. This fixture
+does not prove Node golden parity, real provider costs, cache warmth, latency, final client
 delivery, or broader gateway compatibility. No new binary download, credentials,
 or artifact publication is required beyond the existing verified pinned workflow.
 
