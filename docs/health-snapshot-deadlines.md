@@ -1,6 +1,7 @@
 # Local snapshot health deadlines
 
 The in-process circuit breaker and Retry-After gate protect backend eligibility.
+Session lifetime restoration has a separate [session deadline contract](session-snapshot-deadlines.md).
 The existing local snapshot fields `open_until_age` and `rate_limited_until_age`
 are **signed ages**, computed as save monotonic clock minus a nonzero deadline:
 

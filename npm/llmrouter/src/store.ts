@@ -47,12 +47,15 @@ export function takeSnapshot(engine: PolicyEngine): Snapshot {
   const sessions: Snapshot["sessions"] = {};
   for (const s of engine.sessions.all()) {
     const [hits, total] = s.ewma;
+    const expiresAge = s.expiresAt ? mono - s.expiresAt : 0.0;
     sessions[s.sessionKey] = {
       workload: s.workload, source: s.source, confidence: s.confidence,
       pinned_model: s.pinnedModel, pinned_backend: s.pinnedBackend,
       pinned_at_age: age(s.pinnedAt),
       switched_at_age: age(s.switchedAt),
-      expires_in: s.expiresAt ? age(s.expiresAt) : 0.0,
+      expires_in: expiresAge,
+      // Distinguish a known deadline at equality from the old unset zero.
+      ...(s.expiresAt && expiresAge === 0 ? {expires_at_set: true} : {}),
       turns_seen: s.turnsSeen,
       turns_seen_semantics: s.turnsSeenSemantics,
       prefix_tokens: s.prefixTokens,
@@ -149,14 +152,47 @@ function healthDeadlines(data: Snapshot["backend_health"] | null | undefined,
   return deadlines;
 }
 
+function sessionDeadlines(data: Snapshot["sessions"] | null | undefined,
+                          now: number): Map<string, number> {
+  if (!Number.isFinite(now) || now < 0) throw new Error("invalid session restore clock");
+  const deadlines = new Map<string, number>();
+  if (data === null || data === undefined) return deadlines;
+  if (typeof data !== "object" || Array.isArray(data)) throw new Error("invalid session deadline snapshot");
+  for (const [key, d] of Object.entries(data)) {
+    if (typeof d !== "object" || d === null || Array.isArray(d)) throw new Error("invalid session deadline snapshot");
+    const rawAge = d.expires_in;
+    const age = rawAge === null || rawAge === undefined ? 0 : rawAge;
+    if (typeof age !== "number" || !Number.isFinite(age)) throw new Error("invalid session deadline snapshot");
+    const due = Object.hasOwn(d, "expires_at_set");
+    if (due && (d.expires_at_set !== true || typeof rawAge !== "number" || age !== 0)) {
+      throw new Error("invalid session deadline snapshot marker");
+    }
+    let deadline: number;
+    if (age === 0) {
+      if (due && now === 0) throw new Error("cannot represent due session at this restore clock");
+      deadline = due ? now : 0;
+    } else {
+      deadline = now - age;
+      if (!Number.isFinite(deadline) || (age < 0 && deadline <= now)) {
+        throw new Error("unrepresentable session deadline snapshot");
+      }
+      // A positive age was already expired; rounding at the new origin
+      // cannot make it unset zero or an equality-live deadline.
+      if (age > 0 && (deadline === 0 || deadline >= now)) deadline = -Number.MIN_VALUE;
+    }
+    deadlines.set(key, deadline);
+  }
+  return deadlines;
+}
+
 export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
   validateSnapshotIdentity(engine, snap);
   const now = nowMonotonic();
   // Reject malformed deadline fields before restoring any sessions/health.
   const deadlines = healthDeadlines(snap.backend_health, now);
+  const sessionExpiry = sessionDeadlines(snap.sessions, now);
 
   for (const [key, d] of Object.entries(snap.sessions ?? {})) {
-    const exp = d.expires_in as number;
     const switchedAge = d.switched_at_age as number | null;
     const sess = new SessionPolicy(
       key,
@@ -168,7 +204,7 @@ export function restoreSnapshot(engine: PolicyEngine, snap: Snapshot): void {
       now - Number(d.pinned_at_age ?? 0),
     );
     sess.switchedAt = switchedAge === null ? null : now - switchedAge;
-    sess.expiresAt = exp ? now - exp : 0.0;
+    sess.expiresAt = sessionExpiry.get(key)!;
     sess.turnsSeen = Number(d.turns_seen ?? 0);
     sess.turnsSeenSemantics = d.turns_seen_semantics === "recorded"
       ? "recorded" : "legacy_lookup_baseline";
