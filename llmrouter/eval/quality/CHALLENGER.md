@@ -124,3 +124,71 @@ generalization, a license to exclude inconvenient outcomes, or evidence that
 task groups are independent. It describes sensitivity to this one specific
 perturbation of the fixed synthetic cohort. It cannot authorize promotion,
 calibrated probability, or an automatic routing quality floor.
+
+## Do repeated task rows dominate the reliability curve?
+
+The existing reliability bins pool labeled rows equally, while the
+challenger's fit and group-balanced Brier give each declared task group
+equal total weight. To also see reliability at the latter weighting, append
+`--group-weighted-reliability` to the same frozen **evaluate** command:
+
+```sh
+python -IB challenger.py evaluate "$p-checkpoint.synthetic.json" \
+  "$p-cal-manifest.synthetic.json" "$p-cal-labels.synthetic.json" \
+  "$p-test-manifest.synthetic.json" "$seal" "$p-test-labels.synthetic.json" \
+  --group-weighted-reliability
+```
+
+This adds a separately versioned
+`llmrouter-quality-challenger-group-reliability-v1` report view. The default
+and group-deletion-only reports stay unchanged. Both flags may be combined
+(the group-reliability report then contains both diagnostic sections, with
+all original metrics and the same seal).
+
+For the **known-label subset only**, let `G` be the number of distinct
+declared groups with at least one known label and `n_g` the number of known
+labels in group `g`. Give each known row weight `1/(G*n_g)` *before*
+partitioning the forecasts into the original fixed bins. Each labeled group
+has the same total mass even if its rows straddle multiple bins. Do not
+give each group a separate full weight inside every bin.
+
+For each available prior, deployed and (if fitted) challenger forecast,
+`group_weighted_reliability.forecasts` reports the fixed bin limits,
+row and distinct-group counts, bin mass, weighted mean prediction and
+weighted observed success fraction. The `group_weighted_bin_gap` is
+the sum of the bin masses times their absolute prediction/observation
+gaps. The weighting and aggregation use exact ratios of the binary64
+scores, rounded to binary64 only for the JSON report. Empty bins have
+zero mass when any labels are known, and null means/fractions. With no
+known labels, all masses, means, fractions and the aggregate gap are null;
+there is no invented reliability estimate. An unfitted challenger has
+no curve. The report retains expected/labeled row and group support and
+counts of fully labeled groups; missing labels are not imputed and a
+wholly unlabeled group is outside this **labeled-only** weighting.
+The existing full-cohort missing-outcome bounds remain the separate
+diagnostic for missing judgments.
+
+In the independent synthetic repeated-group regression, the original eight
+test forecasts and invented binary judgments are unchanged, but four source
+task groups are declared before fit: the three low-score failures belong to
+one repeated task group, the three high-score successes to another, and
+the two remaining judgments belong to separate singleton groups. The
+same sealed 5/8 challenger has row-weighted Brier .1875 and row-weighted
+bin gap 0. Under equal labeled-task weighting, Brier is .3125 (prior .25),
+and both bins have mass .5 and observed success fraction .5, but predicted
+means .25 and .75. The corresponding group-weighted bin gap is **.25**.
+This illustrates why a favorable row-weighted reliability curve can be
+misleading when repeated turns dominate it. It does not change any binary
+judgments, forecasts, decisions, training or evaluation selections.
+Reproduce the repeated-group and cross-bin controls from the repository root:
+
+```sh
+python -ISB -m unittest discover -s llmrouter/tests -p test_quality_challenger_group_reliability.py
+```
+
+Both reliability views are descriptive grouped-bin diagnostics, not a
+statistical confidence interval, proof of calibration, generalization or
+answer quality, a recommended quality floor, or grounds for automatic
+promotion or exclusion of test rows. The task-group declarations remain
+caller-attested and unauthenticated, and label coverage and dataset shift
+remain limitations.

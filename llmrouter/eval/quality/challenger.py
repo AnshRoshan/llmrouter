@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from fractions import Fraction
 import json
 from pathlib import Path
@@ -17,6 +18,7 @@ METHOD = "single-slice-prior-deployed-eighths-v1"
 SEAL = "llmrouter-quality-challenger-seal-v1"
 REPORT = "llmrouter-quality-challenger-report-v1"
 GROUP_DELETION_REPORT = "llmrouter-quality-challenger-group-deletion-v1"
+GROUP_RELIABILITY_REPORT = "llmrouter-quality-challenger-group-reliability-v1"
 DENOMINATOR = 8
 
 
@@ -141,6 +143,54 @@ def group_deletion_sensitivity(rows, fitted):
                 for name in ("prior", "deployed")}}
 
 
+def group_weighted_reliability(rows, fitted):
+    """Descriptive fixed bins with equal total weight per group with known labels."""
+    known = [row for row in rows if row["outcome"] is not None]
+    audit.require(all(type(row["outcome"]) is int and row["outcome"] in (0, 1)
+                      for row in known), "group reliability requires known binary judgments")
+    counts = Counter(row["group_id"] for row in known)
+    expected_groups = {row["group_id"] for row in rows}
+    partial_groups = {row["group_id"] for row in rows if row["outcome"] is None}
+
+    def forecast(key):
+        audit.require(all(audit.unit(row.get(key)) for row in rows),
+                      "group reliability requires paired valid forecasts")
+        bins = [[] for _ in audit.EDGES[1:]]
+        # Set weights globally BEFORE binning. Groups can straddle bins;
+        # they must not acquire a full equal-group weight inside each bin.
+        for row in known:
+            weight = Fraction(1, len(counts) * counts[row["group_id"]])
+            bins[bisect_right(audit.EDGES[1:-1], row[key])].append((row, weight))
+        reliability, gap = [], Fraction(0)
+        for i, bucket in enumerate(bins):
+            mass = sum((w for _, w in bucket), Fraction(0))
+            predicted = sum((w * Fraction(r[key]) for r, w in bucket), Fraction(0))
+            observed = sum((w * r["outcome"] for r, w in bucket), Fraction(0))
+            # mass * |weighted mean prediction - weighted event fraction|;
+            # empty bins add zero to the known-label aggregate.
+            gap += abs(predicted - observed)
+            reliability.append({
+                "lower": audit.EDGES[i], "upper": audit.EDGES[i + 1],
+                "upper_inclusive": i == len(bins) - 1,
+                "rows": len(bucket), "groups": len({r["group_id"] for r, _ in bucket}),
+                "mass": float(mass) if known else None,
+                "weighted_mean_score": float(predicted / mass) if mass else None,
+                "weighted_observed_success_fraction": float(observed / mass) if mass else None,
+            })
+        return {"reliability_bins": reliability,
+                "group_weighted_bin_gap": float(gap) if known else None}
+
+    names = ("prior", "deployed", "challenger") if fitted else ("prior", "deployed")
+    return {"target": "known_binary_labels_of_frozen_declared_synthetic_test_cohort_only",
+            "weighting": "equal_labeled_group_mass_then_equal_known_row_mass_within_group",
+            "missing_outcomes": "excluded_from_weights_and_bins_not_imputed",
+            "expected_rows": len(rows), "known_labels": len(known),
+            "missing_labels": len(rows) - len(known),
+            "expected_groups": len(expected_groups), "labeled_groups": len(counts),
+            "fully_labeled_groups": len(expected_groups - partial_groups),
+            "forecasts": {name: forecast(name + "_score") for name in names}}
+
+
 def evaluate(args, seal, model, test, cards, cases):
     # Re-derive the sealed result from calibration-only inputs before even
     # opening test labels. Canonical JSON also distinguishes false/0 and 1/1.0.
@@ -173,6 +223,9 @@ def evaluate(args, seal, model, test, cards, cases):
     if getattr(args, "group_deletion_sensitivity", False):
         output["schema"] = GROUP_DELETION_REPORT
         output["group_deletion_sensitivity"] = group_deletion_sensitivity(rows, seal["status"] == "fitted")
+    if getattr(args, "group_weighted_reliability", False):
+        output["schema"] = GROUP_RELIABILITY_REPORT
+        output["group_weighted_reliability"] = group_weighted_reliability(rows, seal["status"] == "fitted")
     return output
 
 
@@ -188,6 +241,8 @@ def main(argv=None):
             command.add_argument("test_labels", type=Path)
             command.add_argument("--group-deletion-sensitivity", action="store_true",
                                  help="stress fixed paired Brier differences by omitting each one declared test group")
+            command.add_argument("--group-weighted-reliability", action="store_true",
+                                 help="also report fixed reliability bins weighted equally by labeled task group")
     args = parser.parse_args(argv)
     try:
         prepared = prepare(args)
