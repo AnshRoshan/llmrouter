@@ -76,6 +76,40 @@ native selection and do not implement timeout scheduling. They emit no
 production evidence, measured savings, learning, billing, final receipt
 or durable rollout service.
 
+## Pinned SDK selector witness (still mock-only)
+
+With `integrations/litellm/requirements.txt` installed in a disposable test
+environment, the existing LiteLLM integration suite also runs:
+
+```sh
+python -B -m unittest discover -s integrations/litellm/tests -p test_shadow_native_selection.py -v
+```
+
+A separate clean child runs the actual pinned SDK 1.115.1 native
+`mock_response` selector, using the shared cohort fixture and actual detached
+scorer. The three registrations have distinct provider strings and exact
+pairs. The independently supplied synthetic grant permits A and B; C is a
+unblocked foreign model at A's backend. The preview recommends B yet the
+fixture plugin passes **both** granted candidates to native filtering. With B
+blocked, native selects A in shadow, killed (no preview) and manufactured
+pre-preview failure cases. When A and B are both blocked, all three modes
+refuse, not C. Controls reverse the block to select B and, in a separate
+no-grant counterfactual, establish that C really is selectable when A and B
+are blocked and nothing narrows the registered list. The actual mock response
+role and content, and the SDK's synthetic deployment ID, must agree with the
+fixture. The seeded router snapshot, feedback/debug context, raw health,
+process-local priced/unpriced usage coverage and feedback outbox remain
+unchanged. Their initial values use invented counters and feedback, not
+provider observations. No guarded Python DNS/connect calls are made
+(including during SDK import).
+
+This tests selection mechanics, not HTTP gateway authorization, real provider
+dispatch, actual request timeout/cancellation, in-flight rollback, latency,
+learning or outcome receipts. The failed preview is a synthetic raised signal,
+and the killed branch is the next proposal's fixed operator switch. The
+unfiltered case is strictly a separate negative-control witness, never a
+fallback. No new product plugin, policy default or permissions are introduced.
+
 ## Remaining host proof
 
 The pinned [LiteLLM 1.115.1 plugin pipeline](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/plugins.py)
