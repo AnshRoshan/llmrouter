@@ -1,0 +1,172 @@
+# Scoped structured-output capability planning (RFC for #120)
+
+**Status:** proposed, not an implemented gateway feature. Evidence checked against
+LLM Router main `e773b992e131055d0cbd6e05f42f3bb07787bf86` and the Bifrost
+host revision already pinned in [the real-host workflow](../.github/workflows/bifrost-host-smoke.yml),
+`8dd4e5ce78e8571546a0020561ae66b141cc4ceb` (transports v2.9.2 / core v1.21.0).
+
+## What is already shipped, and the actual gap
+
+[#99](https://github.com/AnshRoshan/llmrouter/issues/99) intentionally made
+`llmrouter-auto` decline non-text response formats, rather than silently
+schedule a request whose requirements it cannot represent. Explicit routes
+bypass the plugin. The real-host smoke checks a JSON-object alias rejection
+and explicit-route preservation. Keep this safe default.
+[#105](https://github.com/AnshRoshan/llmrouter/issues/105) already checks
+exact candidate pairs in offline evaluations; reuse that mechanism.
+
+The current [request parsers](../llmrouter/src/llmrouter/types.py) and
+[Node equivalent](../npm/llmrouter/src/types.ts) do not expose response
+format or requested output reserve. Fleet v1/v2 contain model-level tool,
+vision and context-window capabilities, with v2 exact-pair pricing only.
+They cannot distinguish structured-output capability of two deployments
+of one symbolic model. The policy filters model capabilities and permitted
+pairs, not response-format contracts. This is an unsupported capability,
+not a claim that the existing Bifrost rejection is broken.
+
+**Executed synthetic reproduction:** use one model `fixture-model`
+(context 10,000, quality .8, latency prior 120 ms, input/output $1/Mtok)
+on `plain-only` (cost multiplier .1) and `structured` (multiplier 1),
+both explicitly authorized. Both actual Python and committed compiled
+JavaScript engines at the revision above select `plain-only`. Adding
+an OpenAI-shaped `response_format: {"type":"json_schema",...}` and
+`max_completion_tokens: 20000` to that ordinary request payload changes
+neither parsed routing inputs nor decision. This direct SDK diagnostic is
+not a supported structured-output wire field. Narrowing the existing
+`constraints.allowed_pairs` to just `fixture-model@structured` makes
+both engines select exactly that pair; an explicitly empty set abstains.
+Also, `max_latency_ms: 1` does not turn the estimate of 120 ms into a
+hard SLO. No external provider was contacted.
+
+Reproduce the pair mechanism in existing tests/fixtures (read the actual
+candidate list, not just the selected model); the first structured fixture
+should preserve this result through the native host, not invent a second
+routing algorithm.
+
+## Why an ordinary “supports schema” flag is insufficient
+
+The pinned Bifrost source deliberately stores response-format objects as
+[`json.RawMessage`](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/schemas/chatcompletions.go#L334-L349).
+Decoding and re-encoding the schema as a generic object can change property
+order, round an integer above 2^53, or turn a numeric literal such as
+`1.0` into `1`. The pinned
+[OpenAI converter regression](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/providers/openai/responseformatordering_test.go#L97-L112)
+checks exact schema bytes after inbound parsing and outbound conversion.
+
+There is an adverse path within that same converter. Its
+[DeepSeek conversion](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/providers/openai/chat.go#L562-L601)
+intentionally lowers `json_schema` into `json_object` and adds a
+schema-as-prompt instruction. The model catalog's schema capability may
+still be true, reflecting JSON mode. The pinned
+[converter tests](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/providers/openai/chat_test.go#L3257-L3291)
+assert the downgrade, including inserted prompt text. Its
+[custom-provider tests](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/providers/openai/chat_test.go#L3352-L3370)
+distinguish custom OpenAI-base preservation from custom DeepSeek-base
+lowering. A provider's name, model name or generic catalog flag cannot
+establish the required native serialization contract.
+
+These upstream converter claims are **source and existing-test evidence only**.
+The reviewed machine had no working pinned Go toolchain; no local converter
+or native Bifrost binary execution is claimed in this RFC.
+
+## Narrow first vertical slice (proposed)
+
+1. Add a separate, versioned, opt-in **host-side** capability declaration,
+   not new fields to the existing fleet v1/v2, pricing model or HTTP decision
+   schema. Represent exact symbolic pair + concrete provider/model identity,
+   separate known/unsupported/unknown verdicts for `json_object` and
+   `json_schema_passthrough`, and a trusted immutable host configuration
+   generation. Missing or unknown support never authorizes a target. The host
+   must attest actual endpoint/configuration support for the documented
+   normalized chat envelope; no inference from provider brand or prices.
+2. Only recognize a bounded, unambiguous normalized non-stream chat response
+   format. In the first slice allow exactly the JSON-object wrapper, or a
+   documented JSON-schema envelope containing an opaque raw schema object,
+   bounded name and explicit strict setting. Reject malformed/duplicate or
+   unsupported envelopes, unknown wrapper/extra control combinations, typed
+   maps lacking exact raw schema representation, and the already unsupported
+   tools, multimodal, reasoning/region or passthrough cases. Detect duplicate
+   keys at every nested level of the retained raw format/schema by comparing
+   decoded JSON member names, including escaped spellings; do not rebuild
+   the nested schema. The upstream normalized object alone cannot reveal a
+   duplicate top-level `response_format` erased during ingress parsing.
+   Require trusted raw-ingress evidence that there was exactly one
+   unambiguous format member and that it corresponds to the retained raw
+   object, including escaped-name duplicates. If that evidence cannot be
+   established, decline before sidecar or provider dispatch. Leave schema-dialect
+   acceptance and actual generated-output validation to the gateway/provider;
+   do not imply OpenAI-compatible transport means every schema is supported.
+3. Intersect the independently authorized Bifrost grant, provider allowlist
+   and declared exact capability pairs **before** submitting the existing
+   `/decide` request. Require the existing exact-pair mode and the successful
+   response's `allowed_pairs_v1` capability. No model-only fallback. An
+   empty set declines before the sidecar or provider is called. Revalidate
+   the intended request requirement and actual permitted target on every
+   subsequent attempt, including late narrowing/fallback. Do not send the
+   raw schema to the sidecar, place it in routing traces, generate a prompt
+   instruction, or change the original request's parameters.
+4. Restrict the initial demonstrated path to a native OpenAI-compatible
+   buffered chat converter whose exact schema forwarding and config binding
+   have been verified. Start the fixture with fixed host config, exactly
+   one provider key and one endpoint per symbolic route. Explicitly disable
+   or reject native retry/fallback/key rotation, response-cache hits, target
+   substitution and request-rewriting plugins; check actual arrival counts,
+   rather than inferring a single dispatch from the final result. Turn off router session
+   affinity for these structured trials (the existing independent random
+   sidecar session path), because current invalidator fingerprints do not
+   represent response-format/rendered-prefix effects. Do not imply observed
+   cache locality or final delivery.
+
+**Configuration drift is a real blocker for a general production promise.**
+Pinned `tryRequest` runs
+[PreLLMHook before enqueue](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/bifrost.go#L6648-L6706);
+the worker stamps the actual
+[base-provider type after dequeue](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/bifrost.go#L8503-L8510).
+Therefore a prehook reading the context's base-provider value cannot prove
+the current custom provider base (or rule out a stale value). A production
+adapter must use an authoritative host configuration binding, stable for
+the entire attempt, or a verified last-dispatch guard. Merely copying a
+generation label into plugin config does not establish that binding.
+Reject unknown/changed generation, unresolved custom base, late
+request/target mutation or conflicting plugins. If the pinned host cannot
+provide this seam, keep custom/structured auto-routing disabled in production;
+the fixed-configuration fixture is still worthwhile. Do not expand this
+slice into a replacement gateway or trusted remote telemetry API.
+
+## Acceptance through the real pinned host
+
+Build the exact ABI-matched Bifrost host and plugin from the existing
+[workflow](../.github/workflows/bifrost-host-smoke.yml), in an isolated
+network environment using only loopback providers and fixture keys. Run
+the upstream pinned converter checks where the Go toolchain is available:
+
+```sh
+# In the pinned upstream core module, not the llmrouter repository:
+go test -mod=readonly ./providers/openai -run 'TestResponseFormatSchemaBytesReachOpenAIVerbatim|TestToOpenAIChatRequest_DeepSeekDowngradesJSONSchema|TestToOpenAIChatRequest_JSONSchemaDowngradeScope'
+```
+
+Extend the existing `integrations/bifrost/smoke_bifrost.py` host journey,
+with three concrete test targets under the same symbolic model: cheaper
+JSON-object-only/unknown, known exact-schema passthrough, and a denied or
+lowering target. No external calls, production prompts or real credentials.
+
+| Controlled request/config | Required actual witness |
+| --- | --- |
+| Legacy text, structured opt-in absent | Prior text routing behavior; non-text alias still declines. |
+| Opt-in valid schema; cheap incompatible/unknown route and authorized known passthrough route | Existing exact-pair request includes only known authorized compatible target; actual HTTP 200 from that loopback target, exactly one arrival, no other provider arrival. |
+| Explicit `json_object` | Exact JSON-object capability considered separately; never substitute it for a schema passthrough requirement. |
+| Schema forwarding | Send an invented, minified schema with deliberately ordered properties (e.g. `z` then `a`), integer `9007199254740993`, and literal `1.0` (same numeric-fidelity principle as upstream [schema fixture](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/internal/schemaorder/schemaorder.go#L91-L105)). Capture bounded raw provider POST bytes in the fixture; extract the original and forwarded schema slices using a JSON-aware raw scanner. Assert byte equality of this minified schema object, correct name/strict wrapper and property order, exact numeric lexemes, and unchanged original messages. Do not compare only parsed JSON values or reserialize either schema. Add a unique synthetic schema-only description marker; verify it appears in provider bytes but nowhere in the sidecar request payload or routing trace. This minified fixture invariant is not a blanket assertion about preserving arbitrary surrounding whitespace or alternative escape spellings. |
+| Duplicate or ambiguous JSON | Raw HTTP ingress containing repeated `response_format` or its escaped alias `response_\u0066ormat`, even if normalization leaves a single value; nested format/schema objects containing duplicate decoded keys (e.g. `type` and `\u0074ype`). Reject before sidecar/provider dispatch. If the trusted ingress evidence is unavailable, do not assume the normalized form proves uniqueness. |
+| Malformed envelope, unsupported shape, no known authorized pair, missing exact-pair proof, forged/out-of-pool decision | Decline before provider dispatch, with no sidecar call when eligibility is empty, no model-only downgrade. |
+| Configured target changes to custom DeepSeek base or config-generation binding disappears | Deny before dispatch; never accept `json_object` substitution or added instruction as schema passthrough. Verify with actual pinned custom-base behavior, not a fabricated capability flag. If the host cannot prove config stability/last-dispatch checking, leave that path unsupported. |
+| Retry, fallback, cache, key rotation, late provider/format rewrite or substitution | No unsupported or additional pair dispatched; this single-key/single-endpoint fixed-config fixture disables or rejects these paths. Assert exactly one provider arrival for an admitted success and zero extra arrivals on negative controls; reject drift or demonstrate a verified guard covering the actual attempt. |
+| Explicit compatible and explicit DeepSeek routes | Plugin bypass remains identical to the gateway's existing explicit-route behavior. OpenAI path preserves original schema; DeepSeek's native lowering behavior remains visible and is not advertised as exact passthrough by llmrouter. |
+
+Use the same exact-pair fixtures with the actual Python and Node sidecars.
+Assert unchanged schema bytes only in the loopback provider's raw capture,
+not in sidecar messages. A 200 here proves request/route behavior only, not
+generated schema conformance, production quality, savings, or a latency
+SLO. Additional trusted input/output token reserves, hard planning
+abstention and comparable latency constraints belong to later #120
+slices; do not silently reinterpret existing `max_latency_ms` or change
+legacy context-headroom or budget behavior.
