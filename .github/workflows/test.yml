@@ -146,6 +146,7 @@ jobs:
         run: |
           python llmrouter/scripts/sidecar_cost_coverage.py
           python llmrouter/scripts/pair_tariff_parity.py
+          python llmrouter/scripts/trace_rotation_parity.py
       - name: deployed playground engine freshness
         id: playground
         run: |
