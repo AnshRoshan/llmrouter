@@ -132,6 +132,13 @@ as free usage. Provider invoices/normalized authoritative gateway
 observations remain separate. Do not use this data as billing or production
 budget enforcement.
 
+## Optional offline tariff compilation
+
+The [byte-pinned operator catalog compiler](fleet-catalog-compiler.md) can
+produce a reviewable static fleet-v2 snapshot from a local fleet-v1 base and
+explicit flat tariff/override records at a UTC instant. It is a separate
+source-checkout tool: current runtime schema and defaults are unchanged.
+
 ## Use the loader
 
 Python (package source or installed package):
