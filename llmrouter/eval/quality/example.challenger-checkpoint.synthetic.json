@@ -1,0 +1,48 @@
+{
+  "feature_names": [
+    "wl_agent",
+    "wl_chat",
+    "wl_rag",
+    "wl_batch",
+    "wl_code",
+    "wl_vision",
+    "has_tools",
+    "has_tool_results",
+    "has_images",
+    "n_tools",
+    "tool_schema_size",
+    "prefix_size",
+    "turn_depth",
+    "is_first_turn",
+    "code_markers",
+    "retrieved_count",
+    "user_text_size"
+  ],
+  "format": "llmrouter-quality-v2",
+  "heads": {
+    "fixture-m": {
+      "bias": -0.8,
+      "samples": 20,
+      "weights": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.6
+      ]
+    }
+  },
+  "shrinkage_k": 20
+}
