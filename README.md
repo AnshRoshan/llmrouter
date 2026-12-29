@@ -44,9 +44,25 @@ Use the decision engine in **Python**, **Node.js**, or as a **private HTTP sidec
 
 ## Quick start
 
-The planned public distribution name is `llmprism` on PyPI and npm. Python imports and the existing CLI remain `llmrouter`. The GitHub repository and website paths are unchanged. Until a release is published, use the source installation below.
+LLMPrism is available on [PyPI](https://pypi.org/project/llmprism/) and [npm](https://www.npmjs.com/package/llmprism). Python imports and the existing CLI remain `llmrouter`; Node.js imports use `llmprism`. The GitHub repository and website paths are unchanged.
 
-Run a decision against the bundled example fleet. Start from source so the examples match this repository, independent of registry availability:
+**Install the published package** (choose either runtime):
+
+```bash
+# Python 3.10+ (in an activated virtual environment)
+python -m pip install llmprism
+python -m llmrouter explain --prompt "Refactor this function" --workload code
+```
+
+```bash
+# Node.js 20+ (in your project directory)
+npm install llmprism
+npm exec -- llmrouter explain --prompt "Refactor this function" --workload code
+```
+
+Both examples run decision-only against the bundled example fleet, without provider keys.
+
+**Install from source** to work on the repository or reproduce examples against the current checkout:
 
 ```bash
 git clone https://github.com/AnshRoshan/llmrouter.git
