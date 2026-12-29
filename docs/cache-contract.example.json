@@ -1,0 +1,55 @@
+{
+  "evidence": "synthetic",
+  "fleet_sha256": "bb813cbe6e27fe74a44f3ade549e526e067be47d55f8ab01b2cb56da3b57bfb3",
+  "records": [
+    {
+      "api_scope_ref": "invented-api-a-v1",
+      "backend_id": "cloud-region-a",
+      "deployment_ref": "invented-deployment-a",
+      "flat_five_lane_shape": true,
+      "max_breakpoints": 4,
+      "min_cacheable_tokens": 1024,
+      "mixed_ttl": true,
+      "model_id": "example/cloud-large",
+      "placement": "explicit",
+      "provenance": {
+        "recorded_at_utc": "2026-05-31T00:00:00Z",
+        "source_ref": "invented-cache-contract",
+        "source_sha256": null
+      },
+      "read_refresh": "same_tier_restart",
+      "retention_kind": "nominal_tier_duration",
+      "ttl_seconds": [
+        300,
+        3600
+      ],
+      "valid_from": "2026-06-01T00:00:00Z",
+      "valid_until": "2026-07-01T00:00:00Z"
+    },
+    {
+      "api_scope_ref": "invented-api-b-v1",
+      "backend_id": "cloud-region-b",
+      "deployment_ref": "invented-deployment-b",
+      "flat_five_lane_shape": false,
+      "max_breakpoints": 6,
+      "min_cacheable_tokens": null,
+      "mixed_ttl": true,
+      "model_id": "example/cloud-large",
+      "placement": "explicit_or_implicit",
+      "provenance": {
+        "recorded_at_utc": "2026-05-31T00:00:00Z",
+        "source_ref": "invented-cache-contract",
+        "source_sha256": null
+      },
+      "read_refresh": "tier_specific",
+      "retention_kind": "minimum_billing_coverage",
+      "ttl_seconds": [
+        1800,
+        43200
+      ],
+      "valid_from": "2026-06-01T00:00:00Z",
+      "valid_until": "2026-07-01T00:00:00Z"
+    }
+  ],
+  "schema": "llmrouter-cache-contract-declarations-v1"
+}
