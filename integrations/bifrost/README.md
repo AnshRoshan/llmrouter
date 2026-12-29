@@ -97,15 +97,17 @@ after the older smoke groups; hosted verification is separate and its normal
 runner is not an OS network sandbox. Pure fixture/schema checks run in the
 pinned hook workflow. All observations and credentials are synthetic.
 
-**Adoption status:** only Bifrost's pinned native host has been verified on
-this shared fixture. Agentgateway and LiteLLM have other integration tests,
-but have not yet adopted this fixture; that remains open under #111. The A-only
-grant is a Bifrost-specific control (not equivalent to Agentgateway's static
-pool or SDK-supplied scope). LiteLLM's scoped bridge does not expose arbitrary
-tool-generation kwargs, and future adopters must record declines versus
-not-expressible inputs rather than pretending identical capability. Streaming
-and other request shapes need their own evidence. This is not a final client
-delivery acknowledgement, cache/quality/latency proof, equivalent production
+**Adoption status:** Bifrost's pinned native host and the [pinned LiteLLM SDK
+host](../litellm/README.md#shared-text-chat-golden-fixture-111) have been verified
+on this shared fixture. Agentgateway adoption remains open under #111. The
+A-only grant is a Bifrost-specific control (not equivalent to Agentgateway's
+static pool or LiteLLM's B-only SDK-supplied scope). LiteLLM's scoped bridge
+does not expose arbitrary tool-generation kwargs, and its pinned local
+OpenAI-compatible transport uses `max_tokens` instead of Bifrost's
+`max_completion_tokens`. Adopters must record declines versus not-expressible
+inputs rather than pretending identical capability. Streaming and other
+request shapes need their own evidence. This is not a final client delivery
+acknowledgement, cache/quality/latency proof, equivalent production
 authorization, or new runtime routing support.
 
 ## Configuration
