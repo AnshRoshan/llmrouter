@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { AffinityOutcomeCoordinator, affinityFinalReceiptPayload, WorkloadClass, WorkloadSource } from "../dist/index.js";
+import { SessionPolicy } from "../dist/affinity.js";
 
 const SCOPE = "authenticated-tenant", REF = "a".repeat(64), REF2 = "b".repeat(64);
 const PF = "pf2:" + "c".repeat(32), IV = "iv2:" + "d".repeat(32);
@@ -84,6 +85,53 @@ test("bootstrap actual winner only and detached known session",()=>{
   assert.equal(c.snapshot(SCOPE,REF).turnsSeen,2);
 });
 
+
+for (const method of ["recordUsage", "recordTurn"]) {
+  test("failed warm derivation leaves the live session unchanged: " + method, () => {
+    const [c, clock] = make({session_ttl_s:20});
+    delivered(c, issue(c, "boot"), B);
+    const before = c.snapshot(SCOPE, REF);
+    clock.now = 105;
+    const d = issue(c, "fault");
+    const zero = {input_tokens:100,output_tokens:1,cache_read_tokens:0,
+      cache_write_tokens:0,cache_miss_tokens:100};
+    c.record(SCOPE, attempt(d, B, zero));
+    const original = SessionPolicy.prototype[method], calls = [];
+    try {
+      SessionPolicy.prototype[method] = function (...args) {
+        original.apply(this, args);
+        calls.push([this.ewma[1], this.turnsSeen]);
+        throw new Error("synthetic warm update failure");
+      };
+      assert.throws(() => c.finalize(SCOPE, final(d)), /synthetic warm update failure/);
+    } finally {
+      SessionPolicy.prototype[method] = original;
+    }
+    assert.equal(calls.length, 1);
+    close(calls[0][0], .51);
+    assert.equal(calls[0][1], method === "recordTurn" ? 2 : 1);
+    assert.deepEqual(c.snapshot(SCOPE, REF), before); // all stored policy fields
+    assert.deepEqual(affinityFinalReceiptPayload(c.finalize(SCOPE, final(d))),
+      {replayed:true,status:"replayed",turn_recorded:false,session_created:false,
+        learning_status:"not_applied",learning_applied:false});
+    assert.deepEqual(c.snapshot(SCOPE, REF), before);
+
+    // The accepted final is consumed, not reapplied. A fresh request applies
+    // precisely one new sample against the original warm session.
+    clock.now = 107;
+    const fresh = issue(c, "after-fault");
+    assert.equal(fresh.reused_session, true);
+    assert.deepEqual(affinityFinalReceiptPayload(delivered(c, fresh, B, zero)),
+      {replayed:false,status:"recorded",turn_recorded:true,session_created:false,
+        learning_status:"applied",learning_applied:true});
+    const [hits0,total0] = before.ewma, hits = .7 * hits0, total = .7 * total0 + .3;
+    // The expected image starts from the detached pre-fault policy.
+    Object.assign(before, {turnsSeen:2,lastSeen:107,lastSeenNow:107,expiresAt:127});
+    before.hydrateEwma(hits, total, hits / total);
+    assert.deepEqual(c.snapshot(SCOPE, REF), before);
+  });
+}
+
 for(const [usage,expected,hit] of [
   [null,"missing_usage",null],
   [{input_tokens:20,output_tokens:2,cache_read_tokens:80,cache_write_tokens:0},"missing_cache_misses",null],
@@ -96,6 +144,21 @@ for(const [usage,expected,hit] of [
   assert.equal(f.turn_recorded,true); assert.equal(f.learning_status,expected);
   assert.equal(f.learning_applied,expected==="applied"); assert.equal(s.turnsSeen,1);
   if(hit===null) assert.equal(s.observedCacheHitRate,null); else close(s.observedCacheHitRate,hit);
+
+  // The same evidence classes on a warm pin preserve all other policy fields.
+  const [warm, clock] = make({session_ttl_s:20});
+  delivered(warm, issue(warm, "warm"));
+  const before = warm.snapshot(SCOPE, REF);
+  clock.now = 105;
+  const next = delivered(warm, issue(warm, "next"), A, usage);
+  assert.equal(next.status, "recorded"); assert.equal(next.turn_recorded, true);
+  assert.equal(next.learning_status, expected);
+  Object.assign(before, {turnsSeen:2,lastSeen:105,lastSeenNow:105,expiresAt:125});
+  if (hit !== null) {
+    const [hits0,total0] = before.ewma, hits = .7 * hits0 + .3 * hit, total = .7 * total0 + .3;
+    before.hydrateEwma(hits, total, hits / total);
+  }
+  assert.deepEqual(warm.snapshot(SCOPE, REF), before);
 });
 
 test("failure cancel and known route mismatch never mutate",()=>{

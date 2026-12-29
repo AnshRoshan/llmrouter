@@ -122,11 +122,14 @@ ordinary stateful decide paths can mutate live state. The returned
 `session_created`, `learning_status`, and `learning_applied`. For a replay
 it returns `status: "replayed"` and all mutation flags false, not a claim
 about whether the original response reached the host. The underlying
-ledger emits a fresh receipt only once; a process failure or exception
-after acceptance can lose an application. There is no durable exactly-once
-claim. The legacy/stateless endpoint response validation must not be
-silently changed; a future private affinity capability and gateway client
-must negotiate new response semantics.
+ledger emits a fresh receipt only once. A warm session's learning, turn
+and TTL update are derived on a detached policy before installation. An
+exception during derivation leaves that live policy unchanged, but the
+accepted final remains consumed; replay does not try the update again. A
+process failure or exception after acceptance can still lose an application.
+There is no durable transaction or exactly-once claim. The legacy/stateless
+endpoint response validation must not be silently changed; a future private
+affinity capability and gateway client must negotiate new response semantics.
 
 ## Bounds and clock
 
