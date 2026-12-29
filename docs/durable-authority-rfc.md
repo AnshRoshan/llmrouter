@@ -100,6 +100,57 @@ migrate #198, #199, or JSON stores, establish a trustworthy clock across
 reboots/namespaces, mint production IDs, authenticate a tenant, prove
 end-to-end delivery or provide a supported durable sidecar capability.
 
+### Synthetic committed issuance identity across retention
+
+The separate [issuance-serial fixture](../llmrouter/tests/test_private_authority_issuance_serial.py)
+exercises the owner responsibility left open by the earlier fixtures. In the
+read/score/CAS fixture, the synthetic proposal's decision ID was derived from
+the logical request. After a restart at exact decision expiry and pruning all
+retained rows, repeating that logical request can produce the same expired
+ID. A delayed exact old attempt/final can then bind to the new pending
+reservation, even with a different generation. This is an explicitly
+unsupported owner behavior, not a vulnerability claim about a deployed
+coordinator.
+
+The new fixture uses a deliberately distinct configuration and an empty
+local file with one bounded synthetic issuance serial. It gives accepted
+issuance distinct test-only decision and generation labels and stages the
+serial in the **same** transaction as CAS/decision/pending insertion. Two
+independently admitted sessions in competing spawned processes commit distinct
+serials and their matching generations. Separate spawned processes exercise
+exact retention and reject the old immutable
+attempt/final before admitting fresh synthetic evidence on a new decision;
+no pin, turns or cache usage are inferred from the expired receipt. Process
+death after staging but before commit leaves none of the three records
+visible. An unexpected post-stage injected fault, even one shaped like an
+ordinary policy refusal, rolls back the whole transaction rather than
+committing rejected authority. A rolled-back, never-acknowledged serial is
+reusable only because no provisional plan left the transaction. Process death
+after commit but before
+the reply leaves all three visible; duplicates remain refused while retained
+and the next accepted issuance after expiry has a different serial. A
+single retained scalar avoids indefinite receipt tombstones; exhaustion
+fails closed instead of wrapping/resetting it. Issuance refuses malformed or
+missing serial metadata and mismatched binding, and no prior fixture database
+is upgraded. All attempts
+and clock ticks are invented; a lost plan acknowledgement is never treated as
+a dispatch permit.
+
+A deliberate negative control opens an older consistent disposable SQLite
+copy with the **same** test binding and a later injected tick: the counter
+can repeat an ID previously acknowledged on the newer file. This proves the
+local serial is **not** rollback detection. The demonstrated invariant is
+limited to one never-restored database under the unchanged synthetic binding,
+not global or cryptographic ID uniqueness, safe backup restore, power-loss
+durability, trusted epoch/key/clock selection, or a production decision-ID
+format. A real owner must independently resolve those design requirements.
+No public API, storage migration, sidecar capability or runtime ID minting
+changes follow from this fixture.
+
+```sh
+python -B -m unittest discover -s llmrouter/tests -p test_private_authority_issuance_serial.py -v
+```
+
 ### Future implementation acceptance (synthetic data, no provider credentials/calls):
 1. **Two real local authoritative sidecar processes** under the opt-in mode share the reference DB; either can accept known valid attempts/finals. Race identical scoped request IDs and distinct requests for one session: exactly one reservation, other duplicate/busy; restart and retain only verified, unexpired state. A lost plan ack must never authorize another dispatch.
 2. Race matching and conflicting attempt/final receipts; reject cross-decision attempt-event reuse in one scope but allow the same attempt ID in different decisions and the same symbolic attempt-event/final-event ID in separate namespaces. Late valid hedges cannot alter one immutable final winner, count another turn or renew TTL. Failure/cancellation never bootstrap. An absent session bootstraps on its actual authorized delivered winner even when alternate to the plan; an existing-pin mismatch never repins, learns or refreshes. A final before its named successful attempt is rejected but may be retried after the attempt arrives.
