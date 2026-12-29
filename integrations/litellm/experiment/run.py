@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import copy
 import hashlib
+import io
 from importlib.metadata import version
 import json
 import os
@@ -30,11 +31,13 @@ sys.path.insert(0, str(ROOT / "llmrouter" / "src"))
 from llmrouter import __version__ as CORE_VERSION
 from local_mock import FLEET_PATH, MOCK_KEY, LocalProvider, SidecarProcess, system_prefix
 from report import SCHEMA, read_jsonl, report
+import task_report
 from tariffs import SCENARIOS, CacheMeter, Clock, fixture_charge, scenario_fleet
 
 PIN = "1.115.1"
 VIRTUAL_MODEL = "fixture-auto"
-POLICIES = ("native-default", "native-affinity", "sidecar")
+BASELINES = ("native-default", "native-affinity")
+POLICIES = (*BASELINES, "sidecar")
 ROUTES = (
     ("fixture-chat", "local-primary", "openai/gpt-4o-mini"),
     ("fixture-chat", "local-alternate", "openai/gpt-4o"),
@@ -418,7 +421,58 @@ def _write_json(path: Path, value: Record) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def run(seed: int, out: Path, scenario: str | None = None) -> Record:
+def _group(name: str, baseline: str, seed: int) -> Record:
+    return {"experiment_id": f"{name}-{baseline}-v1-seed-{seed}",
+            "gateway": f"litellm-sdk-{PIN}", "evidence": "synthetic"}
+
+
+def _declare_task_groups(out: Path, cases: list[Record], name: str, seed: int) -> dict[str, Record]:
+    # This denominator is derived from the planned workload, never surviving
+    # observations. Write it before any policy executes. It is not an adjudication.
+    by_session: dict[str, list[str]] = {}
+    for case in cases:
+        by_session.setdefault(case["session_id"], []).append(case["case_id"])
+    tasks = [{"task_id": session, "case_ids": ids} for session, ids in sorted(by_session.items())]
+    manifests = {}
+    for baseline in BASELINES:
+        manifest = {"schema": task_report.MANIFEST, **_group(name, baseline, seed), "tasks": tasks}
+        task_report.task_manifest(manifest)
+        directory = out / "task-evidence" / baseline
+        directory.mkdir(parents=True, exist_ok=False)
+        _write_json(directory / "manifest.json", manifest)
+        manifests[baseline] = manifest
+    return manifests
+
+
+def _write_task_evidence(out: Path, manifests: dict[str, Record], observations: list[Record]) -> None:
+    # Reuse the exact v1 logical rows and existing task audit. No task verdict
+    # is implied by an HTTP status, expected fixture failure or cost counters.
+    groups = {task_report.group(manifest): baseline for baseline, manifest in manifests.items()}
+    task_maps = {baseline: task_report.task_manifest(manifest) for baseline, manifest in manifests.items()}
+    expected = {baseline: {case: task for task, cases in tasks.items() for case in cases}
+                for baseline, tasks in task_maps.items()}
+    lines: dict[str, list[str]] = {baseline: [] for baseline in manifests}
+    for row in observations:
+        baseline = groups.get(task_report.group(row))
+        if baseline is None:
+            raise HarnessError("task evidence outside predeclared replay groups")
+        if row.get("case_id") not in expected[baseline] or row.get("session_id") != expected[baseline][row["case_id"]]:
+            raise HarnessError("task evidence does not match predeclared case/session")
+        lines[baseline].append(json.dumps(row, sort_keys=True, allow_nan=False))
+    outputs = {}
+    for baseline, manifest in manifests.items():
+        data = "".join(line + "\n" for line in lines[baseline])
+        arms = task_report.read_observations(io.BytesIO(data.encode("utf-8")), task_report.group(manifest),
+                                             set(expected[baseline]))
+        audited = task_report.build_report(manifest, task_maps[baseline], arms, None, {})
+        outputs[baseline] = (data, audited)
+    for baseline, (data, audited) in outputs.items():
+        directory = out / "task-evidence" / baseline
+        (directory / "observations.jsonl").write_text(data, encoding="utf-8")
+        _write_json(directory / "report.json", audited)
+
+
+def run(seed: int, out: Path, scenario: str | None = None, *, task_evidence: bool = False) -> Record:
     if version("litellm") != PIN:
         raise HarnessError("install the pinned LiteLLM integration version")
     try:
@@ -430,22 +484,22 @@ def run(seed: int, out: Path, scenario: str | None = None) -> Record:
         source_revision, source_dirty = None, None
     out.mkdir(parents=True, exist_ok=False)
     cases = workload(seed)
+    name = f"loopback-{scenario}" if scenario else "loopback"
+    task_groups = _declare_task_groups(out, cases, name, seed) if task_evidence else {}
     order = list(POLICIES)
     random.Random(seed).shuffle(order)
     with tempfile.TemporaryDirectory(prefix="llmrouter-experiment-") as tmp:
         results = {policy: _run_worker(policy, seed, Path(tmp) / policy, scenario) for policy in order}
 
-    name = f"loopback-{scenario}" if scenario else "loopback"
     # The same executed sidecar replay is paired with each native run in its
     # own experiment group. Do not pool those groups as independent trials.
     observations = []
-    for baseline in ("native-default", "native-affinity"):
+    for baseline in BASELINES:
         for policy in (baseline, "sidecar"):
             for row in results[policy]["observations"]:
                 observations.append({
                     "schema": SCHEMA,
-                    "experiment_id": f"{name}-{baseline}-v1-seed-{seed}",
-                    "gateway": f"litellm-sdk-{PIN}", "evidence": "synthetic",
+                    **_group(name, baseline, seed),
                     "arm": "sidecar" if policy == "sidecar" else "native_baseline",
                     **row,
                 })
@@ -508,13 +562,34 @@ def run(seed: int, out: Path, scenario: str | None = None) -> Record:
     (out / "observations.jsonl").write_text("\n".join(encoded) + "\n", encoding="utf-8")
     _write_json(out / "report.json", scorecard)
     _write_json(out / "manifest.json", manifest)
+    if task_evidence:
+        _write_task_evidence(out, task_groups, observations)
     return manifest
 
 
-def run_suite(seed: int, out: Path) -> Record:
+def run_suite(seed: int, out: Path, *, task_evidence: bool = False) -> Record:
     """Every declared scenario, one after another. The aggregate files are written only when all are complete."""
     out.mkdir(parents=True, exist_ok=False)
-    manifests = {name: run(seed, out / name, name) for name in SCENARIOS}
+    manifests = {}
+    for name in SCENARIOS:
+        directory = out / name
+        # Preserve the pre-existing three-argument replay seam unless the
+        # caller explicitly opts into the new task-evidence export.
+        manifests[name] = (run(seed, directory, name, task_evidence=True)
+                           if task_evidence else run(seed, directory, name))
+        if task_evidence:
+            # Request-level pair coverage only compares surviving matched rows.
+            # The predeclared task cohort catches a case absent in both arms.
+            # Preserve the scenario evidence, but never emit a complete suite
+            # aggregate for a missing declared task case.
+            for baseline in BASELINES:
+                task_audit = json.loads((directory / "task-evidence" / baseline / "report.json").read_text(encoding="utf-8"))
+                if not task_audit["comparison"]["complete_request_cohort"] or any(
+                    arm["expected_cases"] != manifests[name]["cases_per_policy"]
+                    or arm["observed_cases"] != manifests[name]["cases_per_policy"]
+                    for arm in task_audit["arms"].values()
+                ):
+                    raise HarnessError(f"{name}/{baseline}: incomplete predeclared task cohort")
     lines = [line for name in SCENARIOS
              for line in (out / name / "observations.jsonl").read_text(encoding="utf-8").splitlines()]
     scorecard = report(read_jsonl(lines))
@@ -546,12 +621,16 @@ def main(argv: list[str] | None = None) -> int:
     which = parser.add_mutually_exclusive_group()
     which.add_argument("--scenario", choices=tuple(SCENARIOS), help="replay one declared tariff scenario")
     which.add_argument("--tariff-suite", action="store_true", help="replay every declared tariff scenario")
+    parser.add_argument("--task-evidence", action="store_true",
+                        help="also export predeclared task cohorts and unlabeled audits per comparison")
     parser.add_argument("--worker", choices=POLICIES, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not 0 <= args.seed <= 2**32 - 1:
         parser.error("seed must fit an unsigned 32-bit integer")
     try:
         if args.worker:
+            if args.task_evidence:
+                raise HarnessError("task evidence must be declared by the parent command")
             if os.environ.get("LITELLM_OFFLINE_MODE") != "True" or os.environ.get("LITELLM_LOCAL_MODEL_COST_MAP") != "True":
                 raise HarnessError("use the parent command; workers require offline fixture mode")
             try:
@@ -566,12 +645,12 @@ def main(argv: list[str] | None = None) -> int:
             args.out.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
             return 0
         if args.tariff_suite:
-            manifest = run_suite(args.seed, args.out)
+            manifest = run_suite(args.seed, args.out, task_evidence=args.task_evidence)
             print(f"Synthetic tariff suite: {len(manifest['scenarios'])} scenarios, "
                   f"{manifest['physical_policy_runs']} isolated policy runs, {manifest['logical_rows']} rows in "
                   f"{manifest['matched_groups']} separate groups; wrote one folder per scenario and the aggregate files.")
             return 0
-        manifest = run(args.seed, args.out, args.scenario)
+        manifest = run(args.seed, args.out, args.scenario, task_evidence=args.task_evidence)
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"experiment failed: {exc}", file=sys.stderr)
         return 2

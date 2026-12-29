@@ -1,11 +1,14 @@
 """Contracts for the separate matched synthetic gateway experiment."""
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -56,7 +59,7 @@ class ReplayContract(unittest.TestCase):
     def test_actual_three_policy_replay_normalizes_two_matched_reports(self):
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp) / "out"
-            experiment.run(11, out)
+            experiment.run(11, out, task_evidence=True)
             manifest = json.loads((out / "manifest.json").read_text())
             rows = [json.loads(line) for line in (out / "observations.jsonl").read_text().splitlines()]
             result = json.loads((out / "report.json").read_text())
@@ -64,6 +67,29 @@ class ReplayContract(unittest.TestCase):
             # a second definition of coverage, cost or quality.
             with (out / "observations.jsonl").open() as stream:
                 self.assertEqual(experiment.report(experiment.read_jsonl(stream)), result)
+            # Both portable task audits must reproduce from their own files on
+            # the actual task CLI; no transport outcome supplies a task verdict.
+            for baseline in ("native-default", "native-affinity"):
+                directory = out / "task-evidence" / baseline
+                task_manifest = json.loads((directory / "manifest.json").read_text())
+                self.assertEqual(task_manifest["tasks"], [
+                    {"task_id": "outage", "case_ids": ["outage-t01"]},
+                    *[{"task_id": session, "case_ids": [f"{session}-t{turn:02d}" for turn in range(1, 5)]}
+                      for session in ("s01", "s02", "s03")],
+                ])
+                rerun = subprocess.run([sys.executable, "-B", str(experiment.GATEWAY_EVAL / "task_report.py"),
+                                        str(directory / "manifest.json"), str(directory / "observations.jsonl")],
+                                       capture_output=True, text=True, check=True, timeout=20)
+                task_audit = json.loads(rerun.stdout)
+                self.assertEqual(task_audit, json.loads((directory / "report.json").read_text()))
+                self.assertTrue(task_audit["comparison"]["complete_request_cohort"])
+                self.assertIsNone(task_audit["comparison"]["cost_quality_points"])
+                for arm in task_audit["arms"].values():
+                    self.assertEqual((arm["expected_tasks"], arm["observed_cases"], arm["task_verdicts"]["unknown"]),
+                                     (4, 13, 4))
+                    self.assertIsNone(arm["cost"]["total_usd"])
+                    self.assertIsNone(arm["cost"]["usd_per_successful_task"])
+                    self.assertEqual(arm["tasks"][0]["request_status"], {"success": 0, "failure": 1, "cancelled": 0})
 
         self.assertEqual(manifest["physical_policy_runs"], 3)
         self.assertEqual(manifest["cases_per_policy"], 13)
@@ -136,6 +162,204 @@ class ReplayContract(unittest.TestCase):
         sidecar = [r for r in rows if "native-affinity" in r["experiment_id"]
                    and r["arm"] == "sidecar" and r["status"] == "success"]
         self.assertEqual(sum(r["usage"]["cache_read_tokens"] > 0 for r in sidecar), 6)
+
+
+class TaskExportContract(unittest.TestCase):
+    """No SDK/network: reuse the independent hand ledger and actual task CLI.
+
+    These worker stubs test artifact wiring, not actual LiteLLM behavior. The
+    actual replay above and tariff suite independently exercise real workers.
+    """
+    def setUp(self):
+        gateway = experiment.GATEWAY_EVAL
+        self.manifest = json.loads((gateway / "example.tasks.synthetic.json").read_text())
+        self.labels = json.loads((gateway / "example.task-labels.synthetic.json").read_text())
+        self.rows = [json.loads(line) for line in (gateway / "example.task-observations.synthetic.jsonl").read_text().splitlines()]
+        self.session_by_case = {case: task["task_id"] for task in self.manifest["tasks"] for case in task["case_ids"]}
+        self.cases = [{"case_id": case, "session_id": task, "messages": [{"content": "not-exported"}]}
+                      for case, task in self.session_by_case.items()]
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def run_stub(self, out, *, task_evidence=True, missing=None, unknown_cost=False, fail=False, suite=False):
+        def worker(policy, seed, directory, scenario):
+            # The cohort must already be on disk even before the first worker.
+            scenario_out = out / scenario if suite else out
+            for baseline in ("native-default", "native-affinity"):
+                path = scenario_out / "task-evidence" / baseline / "manifest.json"
+                self.assertEqual(path.exists(), task_evidence)
+                if task_evidence:
+                    doc = json.loads(path.read_text())
+                    self.assertEqual(doc["tasks"], sorted(self.manifest["tasks"], key=lambda task: task["task_id"]))
+                    self.assertFalse((path.parent / "report.json").exists())
+            if fail:
+                raise experiment.HarnessError("fixture worker interrupted")
+            arm = "sidecar" if policy == "sidecar" else "native_baseline"
+            result = []
+            for row in self.rows:
+                if row["arm"] != arm or row["case_id"] == missing:
+                    continue
+                values = {k: copy.deepcopy(v) for k, v in row.items()
+                          if k not in ("schema", "experiment_id", "gateway", "evidence", "arm")}
+                values["session_id"] = self.session_by_case[row["case_id"]]
+                if unknown_cost and row["status"] == "failure":
+                    values.pop("cost", None)
+                result.append(values)
+            return {"observations": result, "audit": {}}
+
+        with patch.object(experiment, "version", return_value=experiment.PIN), \
+             patch.object(experiment, "workload", return_value=self.cases), \
+             patch.object(experiment, "_run_worker", side_effect=worker):
+            args = ["--seed", "11", "--out", str(out)]
+            if task_evidence:
+                args.append("--task-evidence")
+            if suite:
+                args.append("--tariff-suite")
+            self.assertEqual(experiment.main(args), 2 if fail or (suite and task_evidence and missing) else 0)
+
+    def task_cli(self, directory, labels=None):
+        args = [sys.executable, "-B", str(experiment.GATEWAY_EVAL / "task_report.py"),
+                str(directory / "manifest.json"), str(directory / "observations.jsonl")]
+        if labels is not None:
+            label_file = self.root / "external-labels.json"
+            label_file.write_text(json.dumps(labels), encoding="utf-8")
+            args += ["--labels", str(label_file)]
+        result = subprocess.run(args, capture_output=True, text=True, check=True, timeout=20)
+        self.assertFalse(result.stderr)
+        return json.loads(result.stdout)
+
+    def test_opt_in_split_is_lossless_and_does_not_change_the_original_reports(self):
+        out, default = self.root / "opt-in", self.root / "default"
+        self.run_stub(out)
+        self.run_stub(default, task_evidence=False)
+        for artifact in ("manifest.json", "report.json", "observations.jsonl"):
+            self.assertEqual((out / artifact).read_bytes(), (default / artifact).read_bytes())
+        self.assertFalse((default / "task-evidence").exists())
+        all_rows = (out / "observations.jsonl").read_text().splitlines()
+        regrouped = []
+        for baseline in ("native-default", "native-affinity"):
+            directory = out / "task-evidence" / baseline
+            manifest = json.loads((directory / "manifest.json").read_text())
+            self.assertNotIn("not-exported", json.dumps(manifest))
+            group_lines = (directory / "observations.jsonl").read_text().splitlines()
+            self.assertEqual(group_lines, [line for line in all_rows if json.loads(line)["experiment_id"] == manifest["experiment_id"]])
+            regrouped.extend(group_lines)
+            result = self.task_cli(directory)
+            self.assertEqual(result, json.loads((directory / "report.json").read_text()))
+            self.assertTrue(result["comparison"]["complete_request_cohort"])
+            self.assertIsNone(result["comparison"]["cost_quality_points"])
+            self.assertIsNone(result["label_provenance"])
+            for arm, total in (("native_baseline", .07), ("sidecar", .06)):
+                a = result["arms"][arm]
+                self.assertEqual((a["expected_tasks"], a["expected_cases"], a["observed_cases"]), (3, 5, 5))
+                self.assertEqual(a["cost"]["total_usd"], total)
+                self.assertIsNone(a["cost"]["usd_per_successful_task"])
+                self.assertEqual(a["task_verdicts"]["unknown"], 3)
+            # Separate independent labels bind exact observed IDs. Reuse the
+            # pre-existing manually adjudicated fixture, not status-derived labels.
+            labels = {**self.labels, **{k: manifest[k] for k in ("experiment_id", "gateway", "evidence")}}
+            adjudicated = self.task_cli(directory, labels)
+            for arm, total, score in (("native_baseline", .07, .4), ("sidecar", .06, .3)):
+                a = adjudicated["arms"][arm]
+                self.assertEqual(a["cost"]["usd_per_successful_task"], total)
+                self.assertEqual(a["mean_task_score"], score)
+                self.assertEqual(a["task_verdicts"], {"success": 1, "failure": 1, "cancelled": 1, "unknown": 0})
+        self.assertEqual(all_rows, regrouped)
+
+    def test_both_arms_missing_and_unpriced_failure_stay_unknown(self):
+        out = self.root / "incomplete"
+        self.run_stub(out, missing="turn-02", unknown_cost=True)
+        directory = out / "task-evidence" / "native-default"
+        manifest = json.loads((directory / "manifest.json").read_text())
+        labels = {**self.labels, **{k: manifest[k] for k in ("experiment_id", "gateway", "evidence")}}
+        result = self.task_cli(directory, labels)
+        self.assertFalse(result["comparison"]["complete_request_cohort"])
+        self.assertIsNone(result["comparison"]["cost_quality_points"])
+        for arm in result["arms"].values():
+            self.assertEqual((arm["expected_cases"], arm["observed_cases"], arm["bound_task_verdicts"]), (5, 4, 2))
+            self.assertIsNone(arm["cost"]["total_usd"])
+            self.assertIsNone(arm["cost"]["usd_per_successful_task"])
+            self.assertIsNone(arm["task_success_rate"])
+
+    def test_complete_labels_with_unknown_failed_charge_do_not_create_a_cost_quality_point(self):
+        out = self.root / "unpriced-failure"
+        self.run_stub(out, unknown_cost=True)
+        directory = out / "task-evidence" / "native-default"
+        manifest = json.loads((directory / "manifest.json").read_text())
+        labels = {**self.labels, **{k: manifest[k] for k in ("experiment_id", "gateway", "evidence")}}
+        result = self.task_cli(directory, labels)
+        self.assertTrue(result["comparison"]["complete_request_cohort"])
+        self.assertTrue(result["comparison"]["complete_verdict_cohort"])
+        self.assertTrue(result["comparison"]["complete_score_cohort"])
+        self.assertIsNone(result["comparison"]["cost_quality_points"])
+        native, sidecar = (result["arms"][arm] for arm in ("native_baseline", "sidecar"))
+        self.assertEqual(native["task_success_rate"], 1 / 3)
+        self.assertEqual(native["cost"]["unpriced_or_missing_cases"], 1)
+        self.assertIsNone(native["cost"]["total_usd"])
+        self.assertIsNone(native["cost"]["usd_per_successful_task"])
+        self.assertEqual(sidecar["cost"]["usd_per_successful_task"], .06)
+
+    def test_suite_refuses_symmetric_missing_cases_before_aggregate(self):
+        out = self.root / "partial-suite"
+        # The separate hand ledger is not the tariff runner's own case-ID
+        # format. Only the unused virtual-time metadata needs a test stub;
+        # the actual tariff suite exercises real clock/tariff calculations.
+        with patch.object(type(experiment.SCENARIOS["equal-neutral"]), "at_s", return_value=0):
+            self.run_stub(out, missing="turn-02", suite=True)
+        scenario = out / "equal-neutral"
+        # Existing request-level comparison sees matching surviving rows.
+        request_report = json.loads((scenario / "report.json").read_text())
+        self.assertTrue(all(group["paired_comparison"]["complete_pair_coverage"]
+                            for group in request_report["groups"]))
+        # The opt-in predeclared cohort correctly recognizes missing rows.
+        for baseline in ("native-default", "native-affinity"):
+            directory = scenario / "task-evidence" / baseline
+            result = self.task_cli(directory)
+            self.assertFalse(result["comparison"]["complete_request_cohort"])
+            self.assertEqual(result, json.loads((directory / "report.json").read_text()))
+        self.assertFalse((out / "report.json").exists())
+        self.assertFalse((out / "manifest.json").exists())
+        self.assertFalse((out / "observations.jsonl").exists())
+
+    def test_complete_opt_in_suite_and_legacy_unflagged_suite_keep_existing_aggregate(self):
+        complete, legacy = self.root / "complete-suite", self.root / "legacy-suite"
+        with patch.object(type(experiment.SCENARIOS["equal-neutral"]), "at_s", return_value=0):
+            self.run_stub(complete, suite=True)
+            # The legacy mode is intentionally unchanged: only the opt-in
+            # suite adds predeclared task coverage to the promotion gate.
+            self.run_stub(legacy, missing="turn-02", suite=True, task_evidence=False)
+        self.assertEqual(len(list(complete.glob("*/task-evidence/*/report.json"))), 10)
+        self.assertFalse(any(legacy.glob("*/task-evidence")))
+        for out, cases in ((complete, 5), (legacy, 4)):
+            report = json.loads((out / "report.json").read_text())
+            self.assertEqual(len(report["groups"]), 10)
+            self.assertTrue(all(g["paired_comparison"]["matched_cases"] == cases for g in report["groups"]))
+
+    def test_worker_interruption_preserves_only_predeclared_cohort(self):
+        out = self.root / "interrupted"
+        self.run_stub(out, fail=True)
+        self.assertFalse((out / "report.json").exists())
+        for baseline in ("native-default", "native-affinity"):
+            directory = out / "task-evidence" / baseline
+            self.assertEqual(list(directory.iterdir()), [directory / "manifest.json"])
+
+    def test_wrong_group_session_or_duplicate_is_rejected_before_any_task_report(self):
+        for variant in ("wrong-group", "wrong-session", "duplicate"):
+            with self.subTest(variant=variant):
+                out = self.root / variant
+                manifests = experiment._declare_task_groups(out, self.cases, "loopback", 11)
+                first = self.rows[0]
+                row = {**first, **experiment._group("loopback", "native-default", 11),
+                       "session_id": self.session_by_case[first["case_id"]]}
+                if variant == "wrong-group":
+                    row["experiment_id"] = "unplanned-group"
+                elif variant == "wrong-session":
+                    row["session_id"] = "unplanned-session"
+                rows = [row, row] if variant == "duplicate" else [row]
+                with self.assertRaises((ValueError, experiment.HarnessError)):
+                    experiment._write_task_evidence(out, manifests, rows)
+                self.assertFalse(any(out.rglob("report.json")))
 
 
 if __name__ == "__main__":

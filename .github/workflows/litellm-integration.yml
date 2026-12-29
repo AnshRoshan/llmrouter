@@ -6,6 +6,9 @@ on:
       - 'integrations/litellm/**'
       - 'llmrouter/src/llmrouter/**'
       - 'llmrouter/pyproject.toml'
+      - 'llmrouter/eval/gateway/report.py'
+      - 'llmrouter/eval/gateway/task_report.py'
+      - 'llmrouter/eval/gateway/example.task*.synthetic.json*'
       - '.github/workflows/litellm-integration.yml'
   push:
     branches: [main]
@@ -13,6 +16,9 @@ on:
       - 'integrations/litellm/**'
       - 'llmrouter/src/llmrouter/**'
       - 'llmrouter/pyproject.toml'
+      - 'llmrouter/eval/gateway/report.py'
+      - 'llmrouter/eval/gateway/task_report.py'
+      - 'llmrouter/eval/gateway/example.task*.synthetic.json*'
       - '.github/workflows/litellm-integration.yml'
   workflow_dispatch:
 
