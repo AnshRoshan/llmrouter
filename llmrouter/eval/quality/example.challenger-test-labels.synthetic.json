@@ -1,0 +1,19 @@
+{
+  "dataset_id": "invented-shrinkage-test",
+  "evaluator": "invented-adjudicator-v1",
+  "evidence": "synthetic",
+  "label_kind": "absolute_binary",
+  "manifest_sha256": "b6f08bb7fb1c25d55e3b74c851d6d50cb3c2eddd5597dcab50436de6bb72437b",
+  "rubric": "invented-binary-v1",
+  "schema": "llmrouter-quality-audit-labels-v1",
+  "labels": [
+    {"case_id": "test-case-0","group_id": "test-group-0","model_id": "fixture-m","outcome": 1,"workload": "chat"},
+    {"case_id": "test-case-1","group_id": "test-group-1","model_id": "fixture-m","outcome": 0,"workload": "chat"},
+    {"case_id": "test-case-2","group_id": "test-group-2","model_id": "fixture-m","outcome": 0,"workload": "chat"},
+    {"case_id": "test-case-3","group_id": "test-group-3","model_id": "fixture-m","outcome": 0,"workload": "chat"},
+    {"case_id": "test-case-4","group_id": "test-group-4","model_id": "fixture-m","outcome": 0,"workload": "chat"},
+    {"case_id": "test-case-5","group_id": "test-group-5","model_id": "fixture-m","outcome": 1,"workload": "chat"},
+    {"case_id": "test-case-6","group_id": "test-group-6","model_id": "fixture-m","outcome": 1,"workload": "chat"},
+    {"case_id": "test-case-7","group_id": "test-group-7","model_id": "fixture-m","outcome": 1,"workload": "chat"}
+  ]
+}
