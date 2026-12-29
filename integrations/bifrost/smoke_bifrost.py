@@ -133,6 +133,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     body = response.read(MAX_TRACE_BYTES + 1)
                     assert len(body) <= MAX_TRACE_BYTES
                     caps = response.headers.get("X-LLMRouter-Capabilities")
+                    if self.server.capture_forwarded:
+                        self.server.forwarded_responses.append((response.code, caps, fixture_json(body)))
                     return self.send_raw(body, response.code, {"X-LLMRouter-Capabilities":caps} if caps else {})
             prompt = r["messages"][-1]["content"]
             chosen = "backend-b" if prompt == "denied" else "backend-a"
@@ -167,7 +169,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.send({"id":"mock","object":"chat.completion","created":1,"model":MODEL,"choices":[{"index":0,"message":{"role":"assistant","content":kind},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}})
 
 @contextlib.contextmanager
-def mock(kind, forward_endpoint=None):
+def mock(kind, forward_endpoint=None, *, capture_forwarded=False):
     if forward_endpoint is not None:
         # Fixture creates the actual CLI endpoint; no client-selected target.
         from urllib.parse import urlsplit
@@ -178,6 +180,7 @@ def mock(kind, forward_endpoint=None):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     srv.kind, srv.calls, srv.received_headers, srv.provider_statuses = kind, [], [], []
     srv.post_arrivals, srv.get_arrivals, srv.raw_posts, srv.forward_endpoint = 0, 0, [], forward_endpoint
+    srv.capture_forwarded, srv.forwarded_responses = capture_forwarded, []
     t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
     try: yield srv
     finally: srv.shutdown(); srv.server_close(); t.join()
@@ -221,8 +224,9 @@ def req_raw(port, body, key=VK_FULL, session=None, metadata=False):
 
 
 @contextlib.contextmanager
-def actual_cli(root):
-    """Run the repository's actual Python CLI with one explicit toy model/fleet."""
+def actual_cli(root, fleet_path=None, expected_counts=(1, 2)):
+    """Run the repository's actual Python CLI with an explicit synthetic fleet."""
+    fleet_path = fleet_path if fleet_path is not None else HERE / "fixtures" / "local-fleet.json"
     trace = root / "cli-decisions.jsonl"
     with socket.socket() as reserve:
         reserve.bind(("127.0.0.1", 0))
@@ -235,7 +239,7 @@ def actual_cli(root):
         child = subprocess.Popen([
             sys.executable, "-B", "-m", "llmrouter", "serve", "--host", "127.0.0.1",
             "--port", str(port), "--token", TOKEN, "--fleet-config",
-            str(HERE / "fixtures" / "local-fleet.json"),
+            str(fleet_path),
             "--trace", str(trace), "--trace-redact",
         ], cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -248,7 +252,7 @@ def actual_cli(root):
                     with OPEN_LOCAL.open(health, timeout=.5) as resp:
                         data = json.loads(resp.read(16384))
                         assert data["ok"] is True and data["engine"] == "llmrouter"
-                        assert (data["models"], data["backends"]) == (1, 2)
+                        assert (data["models"], data["backends"]) == expected_counts
                         assert "allowed_pairs_v1" in data["capabilities"]
                         break
                 except (OSError, TimeoutError):
@@ -416,17 +420,160 @@ def structured_schema_checks(port, trace, host_log, side, a, b):
           "schema marker absent from sidecar tap and redacted trace: PASS")
 
 
-def smoke(binary, plugin, real_sidecar=False, structured_only=False):
-    assert not structured_only or real_sidecar
+def load_golden_text_fixture():
+    # Only the optional golden phase imports the shared fixture loader.
+    original_path = sys.path[:]
+    try:
+        sys.path.insert(0, str(HERE.parent / "fixtures"))
+        from text_chat_golden import load
+        return load()
+    finally:
+        sys.path[:] = original_path
+
+
+def golden_text_checks(port, trace, host_log, side, a, b, fixture):
+    """Same real recommendation and native dispatch, for one shared text fixture."""
+    request = fixture["request"]
+    messages = request["messages"]
+    marker = "golden-private-marker"
+    assert marker in messages[0]["content"]
+    params = {"temperature": request["temperature"], "max_tokens": request["max_tokens"]}
+    expected = fixture["expected_pair"]
+
+    def counts():
+        return side.post_arrivals, a.post_arrivals, b.post_arrivals, len(decision_rows(trace)), len(side.forwarded_responses)
+
+    def pairs(rows):
+        return {(row["model_id"], row["backend_id"]) for row in rows}
+
+    def bounded_bytes(path):
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_TRACE_BYTES + 1)
+        assert len(raw) <= MAX_TRACE_BYTES, "oversized synthetic diagnostic"
+        return raw
+
+    def assert_absent(value, forbidden):
+        # Check decoded string values and keys, including nested lists/objects.
+        # Also search escaped string variants for a synthetic body embedded
+        # as a JSON string; this is a fixture-marker test, not a redactor.
+        terms = set(forbidden)
+        terms.update(json.dumps(term, ensure_ascii=ascii_only)[1:-1]
+                     for term in forbidden for ascii_only in (True, False))
+        pending = [value]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, str):
+                assert not any(term in current for term in terms), "synthetic marker reached wrong boundary"
+            elif isinstance(current, dict):
+                pending.extend(current.keys())
+                pending.extend(current.values())
+            elif isinstance(current, list):
+                pending.extend(current)
+
+    ids = set()
+    # The full grant is the portable case. The A-only grant is a separate
+    # native Bifrost negative-eligibility control, not a common auth contract.
+    for index, (key, allowed) in enumerate(((VK_FULL, fixture["allowed_pairs"]), (VK_LIMITED, [expected]))):
+        before = counts()
+        session = "golden-synthetic-session-" + str(index)
+        status, reply, headers = req(port, messages, key=key,
+                                     session=session,
+                                     stream=request["stream"], metadata=True, params=params)
+        assert status == 200, (status, reply)
+        assert tuple(x - y for x, y in zip(counts(), before)) == (1, 1, 0, 1, 1)
+        tap = fixture_json(side.raw_posts[-1])
+        assert tap["messages"] == messages
+        # These generation controls belong to native execution, not the
+        # router's current projected text decision input.
+        assert all(name not in tap for name in ("temperature", "max_tokens", "max_completion_tokens", "stream"))
+        sent_pairs = tap["constraints"]["allowed_pairs"]
+        assert len(sent_pairs) == len(allowed) and pairs(sent_pairs) == pairs(allowed)
+        allowed_models = tap["constraints"]["allowed_models"]
+        assert len(allowed_models) == len(allowed) and set(allowed_models) == {p["model_id"] for p in allowed}
+        tap_headers = side.received_headers[-1]
+        assert tap_headers.get("authorization") == "Bearer " + TOKEN
+        assert_absent(tap, (TOKEN, VK_FULL, VK_LIMITED, VK_B_ONLY, session, *PROVIDER_KEYS.values()))
+        assert_absent(tap_headers, (VK_FULL, VK_LIMITED, VK_B_ONLY, session, *PROVIDER_KEYS.values()))
+        assert not any(name in tap_headers for name in ("x-bf-vk", "x-bf-session-id"))
+
+        # The returned pair and capability proof belong to the *same* actual
+        # forwarded /decide response, not a separate direct core request.
+        code, proof, selected = side.forwarded_responses[-1]
+        assert code == 200 and "allowed_pairs_v1" in [v.strip() for v in (proof or "").split(",")]
+        assert selected["error"] is None and {k: selected[k] for k in expected} == expected
+        row = decision_rows(trace)[-1]
+        assert {k: row[k] for k in expected} == expected
+        assert row["request_id"] and row["request_id"] == tap["request_id"]
+        assert row["request_id"] not in ids
+        ids.add(row["request_id"])
+
+        # Native OpenAI-base conversion is allowed to map the token-cap field
+        # name; this pinned fixture expects its precise semantic value.
+        received = fixture_json(a.raw_posts[-1])
+        assert received["messages"] == messages
+        assert received["model"] == MODEL and received["temperature"] == params["temperature"]
+        assert received["max_completion_tokens"] == params["max_tokens"] and "max_tokens" not in received
+        assert received.get("stream", False) is False
+        provider_headers = a.received_headers[-1]
+        assert a.provider_statuses[-1] == 200 and provider_headers.get("authorization") == (
+            "Bearer " + PROVIDER_KEYS["mock-a"])
+        assert_absent(provider_headers, (TOKEN,))
+        assert_absent(received, (TOKEN,))
+        assert headers.get("x-bifrost-routing-info-provider") == "mock-a"
+        assert headers.get("x-bifrost-routing-info-model") == MODEL
+        assert headers.get("x-bifrost-routing-info-is-fallback", "").lower() != "true"
+        assert fixture_json(reply)["choices"][0]["message"]["content"] == "mock-a"
+        assert b.post_arrivals == 0 and b.calls == []
+        trace_bytes = bounded_bytes(trace)
+        forbidden = (marker, TOKEN, VK_FULL, VK_LIMITED, VK_B_ONLY, session, *PROVIDER_KEYS.values(),
+                     *(m["content"] for m in messages))
+        assert all(term.encode("utf-8") not in trace_bytes for term in forbidden)
+        for line in trace_bytes.splitlines():
+            assert_absent(fixture_json(line), forbidden)
+    print("portable text golden: full/A-only grant, same response selection, exact messages/controls and one provider POST each: PASS")
+
+    before = counts()
+    prior_gets = side.get_arrivals
+    trace_before = bounded_bytes(trace)
+    log_before = bounded_bytes(host_log)
+    status, denial = req(port, messages, key=VK_FULL, session="golden-unsupported",
+                         params={**params, "tools": [fixture["unsupported_tool"]]})
+    assert status == 400, (status, denial)
+    assert fixture_json(denial)["error"]["message"] == (
+        "could not auto resolve a provider for the request, please specify a provider explicitly")
+    after = bounded_bytes(host_log)
+    assert after.startswith(log_before)
+    assert (b"error in PreRequestHook for plugin llmrouter: llmrouter-auto does not select models "
+            b"for tools or containers; use an explicit provider/model") in after[len(log_before):]
+    assert counts() == before and side.get_arrivals == prior_gets and bounded_bytes(trace) == trace_before
+    print("portable unsupported function-tool control: intended native 400, zero new decision or inference POSTs: PASS")
+
+
+def smoke(binary, plugin, real_sidecar=False, structured_only=False, golden_text_only=False):
+    assert not (structured_only and golden_text_only)
+    assert real_sidecar or not (structured_only or golden_text_only)
     with contextlib.ExitStack() as stack:
         a = stack.enter_context(mock("mock-a"))
         b = stack.enter_context(mock("mock-b"))
         td = stack.enter_context(tempfile.TemporaryDirectory(prefix="bifrost-smoke-"))
         root = pathlib.Path(td)
+        backend_a, backend_b = "backend-a", "backend-b"
+        fixture = None
         if real_sidecar:
-            endpoint, trace = stack.enter_context(actual_cli(root))
-            model_a = model_b = "fixture-chat"
-            side = stack.enter_context(mock("sidecar", forward_endpoint=endpoint)) if structured_only else None
+            if golden_text_only:
+                fixture = load_golden_text_fixture()
+                fleet_path = root / "golden-fleet.json"
+                fleet_path.write_text(json.dumps(fixture["fleet"]), encoding="utf-8")
+                endpoint, trace = stack.enter_context(actual_cli(root, fleet_path, (2, 2)))
+                chosen = fixture["expected_pair"]
+                alternate = next(p for p in fixture["allowed_pairs"] if p != chosen)
+                model_a, backend_a = chosen["model_id"], chosen["backend_id"]
+                model_b, backend_b = alternate["model_id"], alternate["backend_id"]
+            else:
+                endpoint, trace = stack.enter_context(actual_cli(root))
+                model_a = model_b = "fixture-chat"
+            side = (stack.enter_context(mock("sidecar", forward_endpoint=endpoint, capture_forwarded=golden_text_only))
+                    if structured_only or golden_text_only else None)
             if side is not None:
                 endpoint = url(side) + "/decide"
         else:
@@ -443,10 +590,10 @@ def smoke(binary, plugin, real_sidecar=False, structured_only=False):
           "providers":{"mock-a":provider(a),"mock-b":provider(b)},
           "governance":{"auth_config":{"is_enabled":False},"virtual_keys":[vk(VK_FULL,"smoke-full",["mock-a","mock-b"]),vk(VK_LIMITED,"smoke-limited",["mock-a"])] + ([vk(VK_B_ONLY,"smoke-b-only",["mock-b"])] if real_sidecar else []),
              "routing_rules":[{"id":"local-fallback","name":"Mock fallback","enabled":True,"cel_expression":"provider == 'mock-a' && model == '"+MODEL+"'","targets":[{"provider":"mock-a","model":MODEL,"weight":1.0}],"fallbacks":["mock-b/"+MODEL],"scope":"global","priority":0}]},
-          "plugins":[{"name":"telemetry","enabled":False},{"name":"llmrouter","enabled":True,"path":str(plugin),"placement":"builtin","order":4,"config":{"endpoint":endpoint,"token_env":"LLMROUTER_TOKEN","identity_key_env":"LLMROUTER_ID_KEY","require_exact_pairs":True,"timeout_ms":3000,"deployments":[{"backend_id":"backend-a","model_id":model_a,"provider":"mock-a","model":MODEL},{"backend_id":"backend-b","model_id":model_b,"provider":"mock-b","model":MODEL}]}}]
+          "plugins":[{"name":"telemetry","enabled":False},{"name":"llmrouter","enabled":True,"path":str(plugin),"placement":"builtin","order":4,"config":{"endpoint":endpoint,"token_env":"LLMROUTER_TOKEN","identity_key_env":"LLMROUTER_ID_KEY","require_exact_pairs":True,"timeout_ms":3000,"deployments":[{"backend_id":backend_a,"model_id":model_a,"provider":"mock-a","model":MODEL},{"backend_id":backend_b,"model_id":model_b,"provider":"mock-b","model":MODEL}]}}]
         }
-        if structured_only:
-            # Separate fixed-config test: exactly one key/endpoint per
+        if structured_only or golden_text_only:
+            # Separate fixed-config tests: exactly one key/endpoint per
             # provider, retry=0, no configured native fallback/cache routing.
             config["governance"]["routing_rules"] = []
             config["plugins"].append({"name":"semantic_cache","enabled":False})
@@ -464,9 +611,12 @@ def smoke(binary, plugin, real_sidecar=False, structured_only=False):
                     except urllib.error.HTTPError: time.sleep(.2)
                     except (OSError,TimeoutError): time.sleep(.2)
                 else: raise RuntimeError("Bifrost startup timed out")
-                if structured_only:
+                if structured_only or golden_text_only:
                     config_before = (root/"config.json").read_bytes()
-                    structured_schema_checks(port, trace, root/"host.log", side, a, b)
+                    if golden_text_only:
+                        golden_text_checks(port, trace, root/"host.log", side, a, b, fixture)
+                    else:
+                        structured_schema_checks(port, trace, root/"host.log", side, a, b)
                     assert (root/"config.json").read_bytes() == config_before
                     return
                 if real_sidecar:
@@ -537,7 +687,11 @@ if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("--bifrost",required=True,type=lambda p:pathlib.Path(p).resolve())
     p.add_argument("--plugin",required=True,type=lambda p:pathlib.Path(p).resolve())
+    p.add_argument("--golden-text-only", action="store_true", help="run only the shared portable text-chat witness")
     args=p.parse_args()
-    smoke(args.bifrost, args.plugin)
-    smoke(args.bifrost, args.plugin, real_sidecar=True)
-    smoke(args.bifrost, args.plugin, real_sidecar=True, structured_only=True)
+    if args.golden_text_only:
+        smoke(args.bifrost, args.plugin, real_sidecar=True, golden_text_only=True)
+    else:
+        smoke(args.bifrost, args.plugin)
+        smoke(args.bifrost, args.plugin, real_sidecar=True)
+        smoke(args.bifrost, args.plugin, real_sidecar=True, structured_only=True)

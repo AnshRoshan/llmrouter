@@ -7,6 +7,7 @@ on:
       - 'integrations/bifrost/go.mod'
       - 'integrations/bifrost/go.sum'
       - 'integrations/bifrost/smoke_bifrost.py'
+      - 'integrations/fixtures/**'
       - 'integrations/bifrost/fixtures/local-fleet.json'
       - '.github/workflows/bifrost-host-smoke.yml'
   push:
@@ -16,6 +17,7 @@ on:
       - 'integrations/bifrost/go.mod'
       - 'integrations/bifrost/go.sum'
       - 'integrations/bifrost/smoke_bifrost.py'
+      - 'integrations/fixtures/**'
       - 'integrations/bifrost/fixtures/local-fleet.json'
       - '.github/workflows/bifrost-host-smoke.yml'
   workflow_dispatch:
@@ -77,3 +79,10 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 180s python3 integrations/bifrost/smoke_bifrost.py \
             --bifrost "${RUNNER_TEMP}/bifrost-smoke/bifrost-http" \
             --plugin "${RUNNER_TEMP}/bifrost-smoke/llmrouter.so"
+      - name: Exercise the shared text-chat golden fixture on the same pinned host
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 timeout -k 10s 90s python3 integrations/bifrost/smoke_bifrost.py \
+            --bifrost "${RUNNER_TEMP}/bifrost-smoke/bifrost-http" \
+            --plugin "${RUNNER_TEMP}/bifrost-smoke/llmrouter.so" --golden-text-only
