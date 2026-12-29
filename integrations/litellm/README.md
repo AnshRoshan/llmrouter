@@ -613,6 +613,27 @@ CI workflow does not provision that namespace.
   end for a static one-to-one configured pool, do not install this bridge as
   a Proxy YAML plugin or rewrite a model after policy checks. Native rejection
   after an early narrowing is not evidence that the narrowed pool was authorized.
+  A second mock-only control in the same test examines the
+  [pinned exact-deployment filter callback](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/callbacks.py#L554-L587).
+  Unlike the provider-string plugin, it receives distinct logical IDs even
+  for the same provider-model string. Native blocked/team/cooldown controls
+  restrict its input, and injecting an ID outside the original callback-stage
+  cohort is refused. But registration order matters: an early callback sees
+  both synthetic deployments, one of which has exceeded its local native
+  deployment budget; the native limiter then leaves only A for a manually
+  appended late callback. Narrowing to B early fails before the late callback.
+  The native stage's [final ID intersection](https://github.com/BerriAI/litellm/blob/v1.115.1/litellm/router_rust/steps/callbacks.py#L888-L916)
+  is against its original cohort. In a deliberately adverse synthetic control,
+  a trusted late callback can reintroduce the removed B and obtain its mock
+  result. A fixture-only guard instead rejects a return outside the current
+  callback input. A proposed adapter must only narrow the current exact-ID
+  list, not reuse saved records, and must establish native ordering at the
+  authenticated host for every attempt. SDK deployment records can contain
+  credentials; never forward or serialize them. This witness uses only
+  synthetic mock responses, direct SDK metadata, local budget/cooldown state,
+  and a disposable child with DNS/connect guards. It demonstrates neither an
+  external-user authorization bypass nor actual provider dispatch, authenticated
+  Proxy order, native fallback behavior, or a supported production plugin.
 * v1 records the planned recommendation. It does not provide a reliable
   idempotent actual execution/usage feedback transaction. This adapter never
   invents `observed_usage`, feeds recommended pairs back as actual execution,

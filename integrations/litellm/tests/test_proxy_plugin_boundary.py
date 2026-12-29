@@ -105,6 +105,29 @@ class ProxyPluginBoundary(unittest.TestCase):
             self.assertLessEqual(after, before, "new routing callback holder in parent")
 
 
+    def test_pinned_exact_id_filter_order_in_disposable_process(self):
+        # Keep this independent from the provider-string plugin proof; do not
+        # import/register the SDK in the test-discovery process.
+        parent_sdk = sys.modules.get("litellm")
+        parent_env = dict(os.environ)
+        with tempfile.TemporaryDirectory(prefix="llmrouter-exact-filter-") as tmp:
+            home = Path(tmp)
+            with (home / "result").open("wb") as output:
+                run = subprocess.run([sys.executable, "-IB", str(Path(__file__).resolve()),
+                                      "--exact-filter-probe"], env=worker_env(home),
+                                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+                                     timeout=120, check=False)
+            with (home / "result").open("rb") as output:
+                result = output.read(MAX_DIAGNOSTIC_BYTES + 1)
+        # Do not print raw SDK diagnostics, even on fixture failure.
+        self.assertTrue(len(result) <= MAX_DIAGNOSTIC_BYTES, "oversized mock diagnostic")
+        self.assertEqual(run.returncode, 0, "pinned exact-ID mock witness failed (11–22: case ordinal + 10)")
+        self.assertTrue(json.loads(result) == {"cases": 12, "retired": 12, "network_calls": 0},
+                        "unexpected exact-ID mock evidence")
+        self.assertIs(sys.modules.get("litellm"), parent_sdk)
+        self.assertTrue(dict(os.environ) == parent_env, "parent environment changed")
+
+
 def run_worker():
     """Invoked only in the dedicated, sanitized child process."""
     if not __debug__:
@@ -188,7 +211,160 @@ def run_worker():
         return 0
 
 
+def run_exact_filter_worker():
+    """Actual pinned SDK callbacks over synthetic mock results, never Proxy auth."""
+    import asyncio
+    from contextlib import redirect_stdout, redirect_stderr
+
+    if not __debug__:
+        raise RuntimeError("verification must not be disabled")
+    guard = AssertionError("mock-only witness must not connect to a network endpoint")
+    with patch.object(socket.socket, "connect", side_effect=guard) as connect, \
+         patch.object(socket.socket, "connect_ex", side_effect=guard) as connect_ex, \
+         patch.object(socket, "getaddrinfo", side_effect=guard) as dns, \
+         open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        # Deployment records can contain secrets. Only synthetic IDs are kept
+        # for assertions; never print/serialize SDK records or error messages.
+        import litellm
+        from litellm.integrations.custom_logger import CustomLogger
+        from litellm.router_utils import global_callback_holders as callback_holders
+        from litellm.types.router import RouterErrors, RouterRateLimitError
+
+        assert importlib.metadata.version("litellm") == "1.115.1"
+        a, b, c = ID_A, ID_B, "llmrouter-proxy-fixture-other-group"
+        ids = {a, b, c}
+        assert not ids.intersection(litellm.model_cost)
+        initial_holders = holders(callback_holders)
+        retired = started = 0
+        refused = "fixture selection outside current callback IDs"
+
+        def entry(deployment_id, *, blocked=False, team=None, budget=False, other=False):
+            row = deployment(A, deployment_id, blocked=blocked, team=team)
+            if budget:
+                row["litellm_params"].update(max_budget=1.0, budget_duration="1h")
+            if other:
+                row["model_name"] = GROUP + "-other"
+            return row
+
+        class Observe(CustomLogger):
+            def __init__(self, stages, label, choose=None, *, inject=None, guard_current=False):
+                super().__init__()
+                self.stages, self.label = stages, label
+                self.choose, self.inject, self.guard_current = choose, inject, guard_current
+
+            async def async_filter_deployments(self, model, healthy_deployments, messages,
+                                               request_kwargs=None, parent_otel_span=None):
+                current = tuple(row["model_info"]["id"] for row in healthy_deployments)
+                self.stages.append((self.label, current))
+                if self.inject is not None:
+                    # Adverse control only: a fabricated record from this
+                    # fixture, not an adapter or reuse of real SDK records.
+                    if self.guard_current and self.inject["model_info"]["id"] not in current:
+                        raise ValueError(refused)
+                    return [self.inject]
+                if self.choose is None:
+                    return healthy_deployments
+                return [row for row in healthy_deployments if row["model_info"]["id"] == self.choose]
+
+        async def run(entries, expected, selected, *, choose=a, team=None, cooldown=False,
+                      budget=False, early_choose=None, inject=None, guard_current=False, denial=None):
+            nonlocal retired, started
+            started += 1
+            stages = []
+            early = Observe(stages, "early", early_choose)
+            late = Observe(stages, "late", choose, inject=inject, guard_current=guard_current)
+            previous = litellm.callbacks
+            litellm.callbacks = [early]
+            router = None
+            try:
+                router = litellm.Router(
+                    model_list=entries, routing_strategy="simple-shuffle", enable_pre_call_checks=True,
+                    num_retries=0, max_fallbacks=0, cache_responses=False,
+                    fallbacks=[], default_fallbacks=[], context_window_fallbacks=[], content_policy_fallbacks=[])
+                # Deliberate local ordering after Router construction. This
+                # is NOT an authenticated Proxy configuration guarantee.
+                litellm.callbacks.append(late)
+                callbacks = [x for x in litellm.callbacks if isinstance(x, CustomLogger)]
+                if budget:
+                    limiter = router.router_budget_logger
+                    assert limiter is not None and callbacks == [early, limiter, late]
+                    key = f"deployment_spend:{b}:1h"
+                    limiter.dual_cache.set_cache(key, 2.0, local_only=True, ttl=600)
+                    assert limiter.dual_cache.get_cache(key, local_only=True) == 2.0
+                else:
+                    assert callbacks == [early, late]
+                if cooldown:
+                    router.health().cooldowns.add_deployment_to_cooldown(
+                        b, Exception("synthetic cooldown"), 429, 60)
+                metadata = {} if team is None else {"user_api_key_team_id": team}
+                try:
+                    result = await router.acompletion(model=GROUP,
+                        messages=[{"role": "user", "content": "synthetic request"}], max_tokens=8, metadata=metadata)
+                except RouterRateLimitError as error:
+                    assert denial == "stage" and error.status_code == 429 and selected is None
+                except ValueError as error:
+                    assert type(error) is ValueError and selected is None
+                    assert ((denial == "budget" and str(error).startswith(
+                        RouterErrors.no_deployments_with_provider_budget_routing.value + ":"))
+                        or (denial == "guard" and str(error) == refused))
+                else:
+                    assert denial is None and selected in ids
+                    assert result._hidden_params.get("model_id") == selected
+                    assert result.choices[0].message.content == selected
+                assert stages == expected
+            finally:
+                if router is not None:
+                    router.retire()
+                    retired += 1
+                litellm.callbacks = previous
+                for deployment_id in ids:
+                    litellm.model_cost.pop(deployment_id, None)
+                for after, before in zip(holders(callback_holders), initial_holders):
+                    assert after <= before
+
+        both = [("early", (a, b)), ("late", (a, b))]
+        only_a = [("early", (a,)), ("late", (a,))]
+        budget_filtered = [("early", (a, b)), ("late", (a,))]
+
+        async def cases():
+            # Same provider string, distinct exact logical deployment IDs.
+            await run([entry(a), entry(b)], both, b, choose=b)
+            await run([entry(a), entry(b, blocked=True)], only_a, a)
+            await run([entry(a), entry(b, blocked=True)], only_a, None,
+                      inject=entry(b, blocked=True), denial="stage")
+            await run([entry(a), entry(b, team="team-b")], only_a, a, team="team-a")
+            await run([entry(a), entry(b, team="team-b")], both, b, team="team-b", choose=b)
+            await run([entry(a), entry(b, team="team-b")], only_a, a)
+            await run([entry(a), entry(b)], only_a, a, cooldown=True)
+            await run([entry(a), entry(b, budget=True)], budget_filtered, a, budget=True)
+            await run([entry(a), entry(b, budget=True)], [("early", (a, b))], None,
+                      budget=True, early_choose=b, denial="budget")
+            # Pinned limitation: the final stage intersects with its ORIGINAL
+            # cohort; a trusted callback can reintroduce a removed member.
+            await run([entry(a), entry(b, budget=True)], budget_filtered, b,
+                      budget=True, inject=entry(b, budget=True))
+            # A safe adapter must never expand its CURRENT input cohort.
+            await run([entry(a), entry(b, budget=True)], budget_filtered, None,
+                      budget=True, inject=entry(b, budget=True), guard_current=True, denial="guard")
+            await run([entry(a), entry(b), entry(c, other=True)], both, None,
+                      inject=entry(c, other=True), denial="stage")
+
+        try:
+            asyncio.run(cases())
+            assert started == retired == 12 and not ids.intersection(litellm.model_cost)
+            assert not (connect.call_count or connect_ex.call_count or dns.call_count)
+        except Exception:
+            # Only exit status leaves this child on failure, not the SDK's
+            # raw data, exception string or captured diagnostic output. A
+            # numeric case ordinal still lets maintainers locate the failure.
+            return 10 + started
+    print(json.dumps({"cases": started, "retired": retired, "network_calls": 0}))
+    return 0
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--probe"]:
-        raise SystemExit("Run this fixture via unittest discovery")
-    raise SystemExit(run_worker())
+    if sys.argv[1:] == ["--probe"]:
+        raise SystemExit(run_worker())
+    if sys.argv[1:] == ["--exact-filter-probe"]:
+        raise SystemExit(run_exact_filter_worker())
+    raise SystemExit("Run this fixture via unittest discovery")
