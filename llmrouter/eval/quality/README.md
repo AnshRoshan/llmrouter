@@ -46,6 +46,10 @@ workload are the same despite different success frequencies. Inspect per-model,
 per-workload slices and proper scores, not just one pooled calibration number.
 Neither fixture is actual answer-quality evidence or a proof of generalization.
 
+To predeclare a *separate* calibration and frozen test cohort, see the
+[offline synthetic challenger experiment](CHALLENGER.md). It leaves this audit
+and the deployed scorer unchanged.
+
 ## Inputs and binding
 
 All three inputs are strict JSON objects, at most 1 MiB each. Use opaque IDs

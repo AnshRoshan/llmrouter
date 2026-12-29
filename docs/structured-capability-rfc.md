@@ -65,9 +65,23 @@ distinguish custom OpenAI-base preservation from custom DeepSeek-base
 lowering. A provider's name, model name or generic catalog flag cannot
 establish the required native serialization contract.
 
-These upstream converter claims are **source and existing-test evidence only**.
-The reviewed machine had no working pinned Go toolchain; no local converter
-or native Bifrost binary execution is claimed in this RFC.
+**Executed upstream converter evidence:** using an official checksum-verified
+Go 1.27.4 toolchain, the pinned Bifrost source (tree
+`ce46208c31b8cb25943f848036b626c17256db8f`) was tested with
+`go test -p=3 -c -mod=readonly` in the upstream core module. The compiled
+test binary ran twice in a clean environment and private network namespace
+with no external route or provider calls. Six top-level tests and six
+scope subtests passed: the OpenAI schema key-order, deterministic ordering
+and verbatim-byte regressions, the DeepSeek downgrade and no-system-prompt
+regressions, and the JSON-schema downgrade-scope regression. They confirm
+schema byte identity including `9007199254740993` and `1.0`, deterministic
+ordering, DeepSeek's lowered format and inserted instruction without
+mutating the caller's request, and distinct custom OpenAI/DeepSeek base
+behavior (including unchanged JSON-object control). These are actual
+pinned **converter tests**, not execution of the llmrouter plugin in the
+ABI-matched native host. They prove neither a real gateway dispatch nor
+configuration stability, actual upstream model acceptance or generated
+schema conformance.
 
 ## Narrow first vertical slice (proposed)
 
