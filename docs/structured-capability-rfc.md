@@ -83,6 +83,91 @@ ABI-matched native host. They prove neither a real gateway dispatch nor
 configuration stability, actual upstream model acceptance or generated
 schema conformance.
 
+## Remaining host-boundary evidence
+
+The [native explicit-route witness in #179](https://github.com/AnshRoshan/llmrouter/pull/179)
+ran the pinned ABI-matched Bifrost host, actual configured Python CLI and
+fixed single-key loopback targets. For a valid unique response-format field,
+the legacy alias refused a schema before a sidecar or inference POST; an
+explicit compatible OpenAI-base route forwarded the minified schema bytes
+exactly. That establishes explicit bypass, **not** opt-in structured routing.
+
+**Raw ingress ambiguity (executed negative diagnostic).** On the same
+pinned host, six synthetic bodies each had two decoded
+`response_format` members, one text and one schema, with literal or escaped
+key spellings and both orders. With text first, all three alias requests
+returned 200 after one sidecar and one authorized mock inference POST carrying
+only text; with schema first, all three hit the existing format rejection
+(400, no sidecar or inference POST). All six corresponding explicit-route
+controls forwarded only the first format, preserving exact schema bytes
+when it was first. These are malformed ambiguous bodies, not supported
+structured requests. This is a real loss of raw-ingress evidence, not a
+failure of the unique-schema explicit-route witness. It agrees with
+[the pinned parser's single `gjson` lookup](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/schemas/chatcompletions.go#L334-L350).
+
+The [HTTP transport pre-hook](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/transports/bifrost-http/handlers/middlewares.go#L1105-L1164)
+can access a [copy of a buffered body](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/transports/bifrost-http/handlers/middlewares.go#L1486-L1535)
+before normalization. This alone proves neither original ingress nor
+authenticated access. In pinned OSS, the
+[inference auth middleware passes through to downstream governance](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/transports/bifrost-http/handlers/middlewares.go#L2096-L2112);
+the [resolved virtual-key identity](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/plugins/governance/store.go#L1784-L1815)
+is established later. Also, pre-auth middleware
+[copies user values into fasthttp](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/transports/bifrost-http/handlers/middlewares.go#L1091-L1097),
+but the next transport hook uses a
+[fresh context](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/transports/bifrost-http/handlers/middlewares.go#L1428-L1429)
+whose [Value lookup intentionally does not read pooled fasthttp parents](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/schemas/context.go#L447-L475).
+
+**Separate scratch-only negative host evidence:** a native test plugin
+requiring the resolved synthetic virtual-key identity at the transport
+pre-hook refused a valid unique text alias with 400
+(`fixture_identity_unverified`); a negative-only variant checking a
+request-local pre-auth body HMAC first refused the same valid input with
+400 (`fixture_checkpoint_missing`). Both had zero sidecar or mock
+inference POSTs; the unchanged #179 unique-schema control passed separately.
+No raw body or digest was logged or sent to the sidecar by these plugins.
+Local diagnostic log SHA256s, respectively:
+`0335c224736f39e03295fdd8b62883a9d4e37c7651aa1e6e0adac9626af224bc`,
+`25e23df63538d2f743093740fb6aa073d38b1cc06462fd7e88aed071579b7f11`.
+These observations are not a working ingress guard, verified
+body-mutation detection or host authorization.
+
+A future host must prove trusted hook ordering, carry a request-local
+uniqueness observation across the actual ingress/authorization lifecycle,
+bind it to the normalized format, and revalidate after possible rewrites.
+Decline if the body was skipped, mutated without provable correspondence,
+or came from another unverified ingress. Do not bypass pooled-context
+lifetime guards, substitute a caller header/global request-ID map for
+trusted handoff, or retain/forward raw prompts or schema as routing metadata.
+
+To reproduce the historical negative diagnostic (optional, **not default
+CI**), use the exact reviewed #179 smoke fixture in its source checkout
+(SHA256 `bd2a10939df04a411d7e92595ff44a799ee5d73212a8d68492519ad587b94bf9`)
+and trusted ABI-matched Go 1.27.4 builds from the pinned workflow below.
+Run after #179 lands, or point to its reviewed checkout. On Linux, in a
+disposable private network namespace and clean environment, use synthetic
+inputs only; the script checks there is only loopback, enables it, and
+checks input digests. Record the SHA256 digests of your own verified builds;
+digest equality does not establish provenance.
+This is network isolation, not a complete sandbox for untrusted executables.
+
+```sh
+# Absolute paths: trusted builds, exact #179 smoke file in checkout,
+# and a new private temporary directory ($PRIVATE_TMP).
+PYTHON=$(command -v python3)
+timeout -k 10s 240s unshare --user --map-root-user --net env -i \
+  HOME="$PRIVATE_TMP" TMPDIR="$PRIVATE_TMP" PATH=/usr/bin:/bin \
+  "$PYTHON" -B integrations/bifrost/diagnose_duplicate_format.py \
+  --bifrost "$BIFROST" --bifrost-sha256 "$BIFROST_SHA256" \
+  --plugin "$PLUGIN" --plugin-sha256 "$PLUGIN_SHA256" \
+  --fixture "$SMOKE_179"
+```
+
+The diagnostic deliberately exits **3** when the known 12-request gap is
+reproduced; other outcomes are not proof that it was fixed. Future positive
+acceptance must instead refuse every ambiguous alias input before either
+sidecar or inference POST, prove the actual refusal reason, and preserve
+ordinary text and explicit-route controls.
+
 ## Narrow first vertical slice (proposed)
 
 1. Add a separate, versioned, opt-in **host-side** capability declaration,
@@ -136,10 +221,13 @@ Pinned `tryRequest` runs
 [PreLLMHook before enqueue](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/bifrost.go#L6648-L6706);
 the worker stamps the actual
 [base-provider type after dequeue](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/bifrost.go#L8503-L8510).
-Therefore a prehook reading the context's base-provider value cannot prove
-the current custom provider base (or rule out a stale value). A production
-adapter must use an authoritative host configuration binding, stable for
-the entire attempt, or a verified last-dispatch guard. Merely copying a
+Moreover, the pinned core can
+[replace a closing queue with its updated provider queue after the prehook](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/bifrost.go#L6706-L6728)
+without rerunning the prehook. Thus a prehook alone cannot prove the actual
+converter generation, even if it checks the pair. This is source-level
+evidence, not an executed configuration-race test. A production adapter
+must use a host-enforced immutable configuration binding (including queued
+attempts across updates), or a verified last-dispatch guard. Merely copying a
 generation label into plugin config does not establish that binding.
 Reject unknown/changed generation, unresolved custom base, late
 request/target mutation or conflicting plugins. If the pinned host cannot
