@@ -29,6 +29,10 @@ age. Invalid age/marker or impossible clock arithmetic refuses restore before
 sessions or backend health are changed. At monotonic zero a due circuit
 cannot be represented by the existing positive-deadline HALF_OPEN state, so
 restore refuses rather than closing it or inventing a future delay.
+Programmatically configured SDK backend IDs are own serialized health keys,
+including JavaScript's special property name `__proto__`; a snapshot must not
+lose a backend's cooldown/circuit merely because of its name. The stricter
+fleet-file ID grammar is unchanged.
 
 The existing local snapshot clock contract is unchanged: remaining duration
 is rebased, **not** reduced for wall-clock downtime. This is not evidence

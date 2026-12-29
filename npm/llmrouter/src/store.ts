@@ -70,17 +70,23 @@ export function takeSnapshot(engine: PolicyEngine): Snapshot {
   const health: Snapshot["backend_health"] = {};
   for (const h of engine.backends.allHealth()) {
     const openAge = h.openUntil ? mono - h.openUntil : 0.0;
-    health[h.backendId] = {
-      successes: h.successes, failures: h.failures,
-      consecutive_failures: h.consecutiveFailures,
-      ewma_latency_ms: h.ewmaLatencyMs, p99_latency_ms: h.p99LatencyMs,
-      open_until_age: openAge,
-      // Distinguish a real deadline exactly at the saved clock from the old
-      // zero sentinel; old readers ignore the optional marker.
-      ...(h.openUntil > 0 && openAge === 0 ? {open_until_set: true} : {}),
-      rate_limited_until_age: h.rateLimitedUntil ? mono - h.rateLimitedUntil : 0.0,
-      last_error: h.lastError,
-    };
+    // Programmatic backend IDs can be ordinary object property names,
+    // including __proto__. Write an own data field rather than invoking an
+    // inherited setter, preserving the ordinary snapshot object and JSON.
+    Object.defineProperty(health, h.backendId, {
+      value: {
+        successes: h.successes, failures: h.failures,
+        consecutive_failures: h.consecutiveFailures,
+        ewma_latency_ms: h.ewmaLatencyMs, p99_latency_ms: h.p99LatencyMs,
+        open_until_age: openAge,
+        // Distinguish a real deadline exactly at the saved clock from the old
+        // zero sentinel; old readers ignore the optional marker.
+        ...(h.openUntil > 0 && openAge === 0 ? {open_until_set: true} : {}),
+        rate_limited_until_age: h.rateLimitedUntil ? mono - h.rateLimitedUntil : 0.0,
+        last_error: h.lastError,
+      },
+      enumerable: true, writable: true, configurable: true,
+    });
   }
 
   const canonical = engine.identity.scheme === CANONICAL_V2;
