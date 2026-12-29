@@ -57,6 +57,49 @@ python -B -m unittest discover -s llmrouter/tests -p test_normalized_receipt_sto
 
 The whole authority transition is still not implemented: final acceptance must later stage its original result, matching reservation release and eligible pin/turn/EWMA update atomically. No live provider, two-sidecar or cross-reboot claim follows from this component.
 
+### Private detached issuance compare-and-set proof
+
+The [issuance fixture](../llmrouter/tests/test_private_authority_issuance_cas.py)
+extends the separate test-only #199 final-transaction model, not the runtime
+coordinator. It captures a scoped session incarnation/revision or absence
+and identity metadata at one injected integer tick, commits due maintenance,
+releases the transaction, scores with the actual detached Python SDK and
+revalidates the exact captured image at a fresh tick inside a new explicit
+write transaction. The complete bounded, validated policy image is captured
+as immutable canonical bytes; scoring reconstructs a fresh detached state.
+Issuance revalidates the full capture and compares the normalized image,
+including measured cache history, not merely its version or deadline. Invalid
+images and valid-but-different images at the same version are refused. The
+injected same-version storage mismatch is a defensive consistency test, not
+proof against tampering or a recovery procedure. A peer's valid final can
+change both the stored revision and actual SDK score between the two
+transactions. The stale plan must never be rebound to that new image. The
+fixture checks natural absence-to-present,
+exact expiry, and expiry/recreation with the same numeric revision but a new
+incarnation, alongside a freshly rescored positive control. These are
+synthetic exact-pair grants and a private typed capture, not a signed client
+token or a real gateway admission check.
+
+Two spawned processes race the same logical request and distinct requests for
+one session. Another connection and a freshly opened connection observe
+either both the committed decision/pending records or neither after process
+death between their inserts or after commit before the plan acknowledgement.
+Duplicate lost-ack requests remain refused while retained, not reissued for
+execution. Scope/epoch/config/key mismatch and malformed captures cannot
+write authority. Ordinary stale refusals may commit due expiry/watermark
+maintenance only. The short-lived absence witness is a fixture bound, not a
+tombstone or general absence-to-present-to-expired-to-absence ABA protocol.
+
+```sh
+python -B -m unittest discover -s llmrouter/tests -p test_private_authority_issuance_cas.py -v
+```
+
+This demonstrates only a private synthetic transaction pattern on a fresh
+explicitly initialized local file with injected test ticks. It does not
+migrate #198, #199, or JSON stores, establish a trustworthy clock across
+reboots/namespaces, mint production IDs, authenticate a tenant, prove
+end-to-end delivery or provide a supported durable sidecar capability.
+
 ### Future implementation acceptance (synthetic data, no provider credentials/calls):
 1. **Two real local authoritative sidecar processes** under the opt-in mode share the reference DB; either can accept known valid attempts/finals. Race identical scoped request IDs and distinct requests for one session: exactly one reservation, other duplicate/busy; restart and retain only verified, unexpired state. A lost plan ack must never authorize another dispatch.
 2. Race matching and conflicting attempt/final receipts; reject cross-decision attempt-event reuse in one scope but allow the same attempt ID in different decisions and the same symbolic attempt-event/final-event ID in separate namespaces. Late valid hedges cannot alter one immutable final winner, count another turn or renew TTL. Failure/cancellation never bootstrap. An absent session bootstraps on its actual authorized delivered winner even when alternate to the plan; an existing-pin mismatch never repins, learns or refreshes. A final before its named successful attempt is rejected but may be retried after the attempt arrives.
