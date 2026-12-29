@@ -1,0 +1,288 @@
+{
+  "basis": "Synthetic typed decision inputs; image data is opaque fixture metadata, no transport/provider execution.",
+  "cases": [
+    {
+      "id": "plain",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": "fixture text"
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": true
+    },
+    {
+      "id": "top-image",
+      "content": [
+        {
+          "type": "image",
+          "source": {
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+          }
+        },
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": "fixture text"
+        }
+      ],
+      "requires_vision": true,
+      "public_has_images": true,
+      "same_text_estimate": true
+    },
+    {
+      "id": "nested-image",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": [
+            {
+              "type": "image",
+              "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+              }
+            },
+            {
+              "type": "text",
+              "text": "fixture text"
+            }
+          ]
+        }
+      ],
+      "requires_vision": true,
+      "public_has_images": false,
+      "same_text_estimate": true
+    },
+    {
+      "id": "nested-image-url",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": [
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+              }
+            },
+            {
+              "type": "text",
+              "text": "fixture text"
+            }
+          ]
+        }
+      ],
+      "requires_vision": true,
+      "public_has_images": false,
+      "same_text_estimate": true
+    },
+    {
+      "id": "nested-result-wrapper",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": [
+            [
+              {
+                "type": "tool_output",
+                "output": [
+                  {
+                    "type": "image",
+                    "source": {
+                      "type": "base64",
+                      "media_type": "image/png",
+                      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": "fixture text"
+                  }
+                ]
+              }
+            ]
+          ]
+        }
+      ],
+      "requires_vision": true,
+      "public_has_images": false,
+      "same_text_estimate": true
+    },
+    {
+      "id": "literal-result-object",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": {
+            "records": [
+              {
+                "type": "image",
+                "source": {
+                  "type": "base64",
+                  "media_type": "image/png",
+                  "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+                }
+              }
+            ],
+            "label": "ordinary metadata"
+          }
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": false
+    },
+    {
+      "id": "tool-call-argument",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": "fixture text"
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": false,
+      "tool_input": {
+        "literal_records": [
+          {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "unknown-wrapper",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": [
+            {
+              "type": "ordinary_metadata",
+              "content": [
+                {
+                  "type": "image",
+                  "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": false
+    },
+    {
+      "id": "content-precedence",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": [
+            {
+              "type": "text",
+              "text": "fixture text"
+            }
+          ],
+          "output": [
+            {
+              "type": "image",
+              "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+              }
+            }
+          ]
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": true
+    },
+    {
+      "id": "direct-typed-result-object",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": {
+            "type": "image",
+            "source": {
+              "type": "base64",
+              "media_type": "image/png",
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+            }
+          }
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": false
+    },
+    {
+      "id": "input-image-alias-unchanged",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": [
+            {
+              "type": "input_image",
+              "image_url": "fixture-not-a-url"
+            }
+          ]
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": false
+    },
+    {
+      "id": "null-content-output-ignored",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "tool-a",
+          "content": null,
+          "output": [
+            {
+              "type": "image",
+              "source": {
+                "type": "base64",
+                "media_type": "image/png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jMPkAAAAASUVORK5CYII="
+              }
+            }
+          ]
+        }
+      ],
+      "requires_vision": false,
+      "public_has_images": false,
+      "same_text_estimate": false
+    }
+  ]
+}
