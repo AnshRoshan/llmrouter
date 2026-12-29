@@ -1,9 +1,12 @@
 """The per-turn cheapest-violator promise must survive stateful routing."""
+import json
+from pathlib import Path
+
 import pytest
 
 from llmrouter import (
     BackendRegistry, BackendSpec, Constraints, Message, PriceRegistry, Router,
-    RoutingRequest, WorkloadClass,
+    PolicyEngine, RoutingRequest, WorkloadClass, WorkloadResolver,
 )
 
 
@@ -51,3 +54,21 @@ def test_impossible_cap_selects_the_exact_cheapest_backend_and_keeps_equal_price
     session = router.sessions.peek(second.sticky_key())
     assert session.pinned_backend == expected
     assert not session.already_switched  # A backend-only move is not a model migration.
+
+
+def test_explicit_zero_uses_minimum_budget_horizon_not_workload_prior():
+    from llmrouter.fleet_config import parse_fleet
+
+    fixture = json.loads((Path(__file__).parent / "fixtures/expected-turn-horizon.json").read_text())
+    prices, backends = parse_fleet(fixture["fleet"])
+    engine = PolicyEngine(prices, backends, WorkloadResolver())
+    for case in fixture["cases"]:
+        if case["status"] != 200:
+            continue  # Wire validation is covered by the real CLI parity test.
+        req = RoutingRequest.from_payload({**fixture["request"], **case["fields"]})
+        decision = engine.decide(req, stateless=True)
+        assert (decision.model_id, decision.backend_id) == (case["model_id"], case["backend_id"]), case
+        assert {c.model_id: c.cost_usd for c in decision.candidates} == pytest.approx(
+            fixture["candidate_cost_usd"]), case
+        premium = next(c for c in decision.candidates if c.model_id == "synthetic-premium")
+        assert any("budget pacing" in r for r in premium.reasons) is case["premium_pacing"], case

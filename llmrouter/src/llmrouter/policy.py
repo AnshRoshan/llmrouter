@@ -476,7 +476,8 @@ class PolicyEngine:
             else GAP_PRIOR.get(workload, 60.0)
         )
         gen_s = req.expected_generation_s or 0.0
-        turns = req.expected_turns or TURNS_PRIOR.get(workload, 5)
+        turns = (req.expected_turns if req.expected_turns is not None
+                 else TURNS_PRIOR.get(workload, 5))
         # Inclusive horizon: recorded turns BEFORE this request. Old snapshots
         # retain their explicitly marked, unchanged lookup-count baseline.
         turns_remaining = max(1, turns - (session.turns_seen if session else 0))

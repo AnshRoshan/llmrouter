@@ -1,0 +1,204 @@
+{
+  "fleet": {
+    "schema": "llmrouter-fleet-v1",
+    "models": [
+      {
+        "model_id": "synthetic-economy",
+        "input_per_mtok": 1,
+        "output_per_mtok": 10,
+        "context_window": 200000,
+        "supports_tools": true,
+        "supports_vision": true,
+        "p50_latency_ms": 500,
+        "quality_prior": {
+          "agent": 0.5,
+          "chat": 0.5,
+          "rag": 0.5,
+          "batch": 0.5,
+          "code": 0.5,
+          "vision": 0.5,
+          "unknown": 0.5
+        },
+        "cache": {
+          "read_mult": 0.1,
+          "write_mult_5m": 1.25,
+          "write_mult_1h": 2,
+          "min_cacheable_tokens": 1024,
+          "ttl_options": [
+            "5m",
+            "1h"
+          ],
+          "ttl_refreshes_on_hit": true,
+          "supports_mixed_ttl": true,
+          "max_breakpoints": 4
+        }
+      },
+      {
+        "model_id": "synthetic-premium",
+        "input_per_mtok": 1,
+        "output_per_mtok": 320,
+        "context_window": 200000,
+        "supports_tools": true,
+        "supports_vision": true,
+        "p50_latency_ms": 500,
+        "quality_prior": {
+          "agent": 0.9,
+          "chat": 0.9,
+          "rag": 0.9,
+          "batch": 0.9,
+          "code": 0.9,
+          "vision": 0.9,
+          "unknown": 0.9
+        },
+        "cache": {
+          "read_mult": 0.1,
+          "write_mult_5m": 1.25,
+          "write_mult_1h": 2,
+          "min_cacheable_tokens": 1024,
+          "ttl_options": [
+            "5m",
+            "1h"
+          ],
+          "ttl_refreshes_on_hit": true,
+          "supports_mixed_ttl": true,
+          "max_breakpoints": 4
+        }
+      }
+    ],
+    "backends": [
+      {
+        "backend_id": "synthetic-a",
+        "models": [
+          "synthetic-economy"
+        ],
+        "deployment": "api",
+        "priority": 0
+      },
+      {
+        "backend_id": "synthetic-b",
+        "models": [
+          "synthetic-premium"
+        ],
+        "deployment": "api",
+        "priority": 1
+      }
+    ]
+  },
+  "request": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Explain synthetic note."
+      }
+    ],
+    "workload": "chat",
+    "constraints": {
+      "allowed_pairs": [
+        {
+          "model_id": "synthetic-economy",
+          "backend_id": "synthetic-a"
+        },
+        {
+          "model_id": "synthetic-premium",
+          "backend_id": "synthetic-b"
+        }
+      ],
+      "budget_remaining_usd": 0.2
+    }
+  },
+  "candidate_cost_usd": {
+    "synthetic-economy": 0.005005,
+    "synthetic-premium": 0.160005
+  },
+  "cases": [
+    {
+      "id": "missing",
+      "fields": {},
+      "status": 200,
+      "model_id": "synthetic-economy",
+      "backend_id": "synthetic-a",
+      "premium_pacing": true
+    },
+    {
+      "id": "null",
+      "fields": {
+        "expected_turns": null
+      },
+      "status": 200,
+      "model_id": "synthetic-economy",
+      "backend_id": "synthetic-a",
+      "premium_pacing": true
+    },
+    {
+      "id": "zero",
+      "fields": {
+        "expected_turns": 0
+      },
+      "status": 200,
+      "model_id": "synthetic-premium",
+      "backend_id": "synthetic-b",
+      "premium_pacing": false
+    },
+    {
+      "id": "half",
+      "fields": {
+        "expected_turns": 0.5
+      },
+      "status": 200,
+      "model_id": "synthetic-premium",
+      "backend_id": "synthetic-b",
+      "premium_pacing": false
+    },
+    {
+      "id": "one",
+      "fields": {
+        "expected_turns": 1
+      },
+      "status": 200,
+      "model_id": "synthetic-premium",
+      "backend_id": "synthetic-b",
+      "premium_pacing": false
+    },
+    {
+      "id": "prior",
+      "fields": {
+        "expected_turns": 6
+      },
+      "status": 200,
+      "model_id": "synthetic-economy",
+      "backend_id": "synthetic-a",
+      "premium_pacing": true
+    },
+    {
+      "id": "max-safe",
+      "fields": {
+        "expected_turns": 9007199254740991
+      },
+      "status": 200,
+      "model_id": "synthetic-economy",
+      "backend_id": "synthetic-a",
+      "premium_pacing": true
+    },
+    {
+      "id": "negative",
+      "fields": {
+        "expected_turns": -1
+      },
+      "status": 400
+    },
+    {
+      "id": "boolean",
+      "fields": {
+        "expected_turns": true
+      },
+      "status": 400
+    },
+    {
+      "id": "too-big",
+      "fields": {
+        "expected_turns": 9007199254740992
+      },
+      "status": 400
+    }
+  ]
+}

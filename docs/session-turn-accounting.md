@@ -3,7 +3,10 @@
 The migration guard interprets `expected_turns` (or the workload prior) as the
 estimated **total** logical turns in the current session, including the request
 being scored. It uses `max(1, expected_turns - turns_seen)` as the estimated
-inclusive remaining horizon. For a new session, the first recorded turn sets
+inclusive remaining horizon. Only an absent/null hint uses the workload
+prior: an explicit zero is a valid numeric hint and is clamped to the
+minimum horizon of one, rather than replaced by the prior. For a new session,
+the first recorded turn sets
 `turns_seen = 1`; the next decision sees that one turn already recorded.
 Inspection and feedback cannot consume the horizon.
 
