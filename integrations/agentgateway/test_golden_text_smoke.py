@@ -118,6 +118,47 @@ class GoldenWitnessTest(unittest.TestCase):
             with self.subTest(update=update.keys()), self.assertRaises(AssertionError):
                 g.verify_provider({**self.provider, **update}, self.provider_headers, self.request)
 
+    def test_pinned_native_tool_decline_not_generic_failure(self):
+        error = {"error": {"message": "Virtual model llmrouter-auto callout failed",
+                            "type": "invalid_request_error", "code": "virtual_model_callout_failed"}}
+        raw = json.dumps(error).encode()
+        baseline = (1, 1, 0, 1)
+        g.verify_tool_decline(503, raw, baseline, baseline, b"trace", b"trace", self.fixture)
+        # The same check at shutdown must refuse a POST/trace change that was
+        # absent when the negative response first returned.
+        for delayed_counts, delayed_trace in (((1, 2, 0, 1), b"trace"), (baseline, b"trace\nlate")):
+            with self.assertRaises(AssertionError):
+                g.verify_tool_decline(503, raw, baseline, delayed_counts, b"trace", delayed_trace, self.fixture)
+        for status, body, before, after, trace_after in (
+                (400, raw, baseline, baseline, b"trace"),
+                (502, raw, baseline, baseline, b"trace"),
+                (503, b'{"error":{"message":"unrelated outage"}}', baseline, baseline, b"trace"),
+                (503, raw, (0, 0, 0, 0), (0, 0, 0, 0), b"trace"),
+                (503, raw, baseline, (2, 1, 0, 1), b"trace"),
+                (503, raw, baseline, (1, 2, 0, 1), b"trace"),
+                (503, raw, baseline, (1, 1, 1, 1), b"trace"),
+                (503, raw, baseline, (1, 1, 0, 2), b"trace"),
+                (503, raw, baseline, baseline, b"trace\nmore")):
+            with self.assertRaises(AssertionError):
+                g.verify_tool_decline(status, body, before, after, b"trace", trace_after, self.fixture)
+        line = ('request http.method=POST http.path=/v1/chat/completions http.status=503 '
+                'agw.ai.original_model=llmrouter-auto error="model router: virtual model llmrouter-auto '
+                'callout failed: execution: Invalid argument count: expected 1, got 0" reason=ModelRouting duration=0ms')
+        g.verify_tool_decline_log("unrelated startup\n" + line + "\n")
+        for bad in ("", line.replace("http.status=503", "http.status=400"),
+                    line.replace("http.status=503", "http.status=5030"),
+                    line.replace("http.path=/v1/chat/completions", "http.path=/v1/chat/completions-other"),
+                    line.replace("http.method=POST", "http.method=POSTER"),
+                    line.replace("agw.ai.original_model=llmrouter-auto", "agw.ai.original_model=llmrouter-auto-other"),
+                    line.replace("reason=ModelRouting", "reason=ModelRoutingOther"),
+                    line.replace("ModelRouting", "Authorization"),
+                    line.replace("Invalid argument count: expected 1, got 0", "upstream timeout"),
+                    line.replace("llmrouter-auto", "other-alias"),
+                    line + "\n" + line.replace("Invalid argument count: expected 1, got 0", "network error"),
+                    line + "\n" + line):
+            with self.assertRaises(AssertionError):
+                g.verify_tool_decline_log(bad)
+
     def test_decoded_and_escaped_fixture_leaks_and_trace_correlation(self):
         first_user = next(m["content"] for m in self.request["messages"] if m["role"] == "user")
         digest = hashlib.sha256(first_user.encode("utf-8")).hexdigest()[:16]

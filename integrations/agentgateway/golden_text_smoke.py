@@ -253,6 +253,9 @@ class Capture(smoke.Mock):
 @contextlib.contextmanager
 def capture(kind, actual=None):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Capture) as srv:
+        # Close waits for the bounded accepted handlers, so the post-shutdown
+        # counter check cannot race a worker from a delayed native POST.
+        srv.daemon_threads = False
         srv.kind = kind
         srv.post_arrivals, srv.captured, srv.forwarded, srv.post_statuses = 0, [], [], []
         srv.forward_endpoint = None if actual is None else smoke.url(actual) + "/decide"
@@ -293,6 +296,34 @@ def verify_trace(raw, fixture, tap):
                  "actual decision trace correlation mismatch")
 
 
+def verify_tool_decline(status, raw, before_counts, after_counts, before_trace, after_trace, fixture):
+    # Existing pinned callout exclusion evaluates the false CEL `fail()` branch
+    # before networking. The arity error maps to CalloutFailed/503, not a 4xx.
+    smoke.ensure(status == 503, f"unexpected pinned native tool decline status={status}")
+    response = strict_json(raw)
+    smoke.ensure(response == {"error": {"message": "Virtual model llmrouter-auto callout failed",
+                                       "type": "invalid_request_error", "code": "virtual_model_callout_failed"}},
+                 "wrong pinned native tool decline response")
+    assert_absent(response, (*credential_markers(), *prompt_markers(fixture["request"])))
+    smoke.ensure(before_counts == (1, 1, 0, 1) and after_counts == before_counts
+                 and after_trace == before_trace,
+                 "pinned native tool decline reached decision/inference or changed trace")
+
+
+def verify_tool_decline_log(logs):
+    # Fresh disposable host, after shutdown: require the specific error on
+    # this virtual alias/path, not an unrelated outage or any arbitrary 503.
+    def field(line, item):
+        return re.search(r"(?:^|\s)" + re.escape(item) + r"(?=$|\s)", line) is not None
+
+    posts = [line for line in logs.splitlines() if all(field(line, term) for term in (
+        "http.method=POST", "http.path=/v1/chat/completions", "http.status=503",
+        "agw.ai.original_model=llmrouter-auto"))]
+    smoke.ensure(len(posts) == 1 and field(posts[0], "reason=ModelRouting")
+                 and field(posts[0], 'error="model router: virtual model llmrouter-auto callout failed: execution: Invalid argument count: expected 1, got 0"'),
+                 "missing or ambiguous pinned native CEL tool decline diagnostic")
+
+
 def golden(binary):
     fixture = load()
     smoke.ensure(fixture["allowed_pairs"] == smoke.EXPECTED_PAIRS
@@ -309,7 +340,8 @@ def golden(binary):
         try:
             with smoke.running(create_server(router, host="127.0.0.1", port=0, token=smoke.KEYS["LLMROUTER_TOKEN"])) as actual, \
                     capture("tap", actual) as tap, capture("a") as a, capture("b") as b, \
-                    smoke.gateway(binary, tap, a, b, extra_log_markers=log_markers) as port:
+                    smoke.gateway(binary, tap, a, b, extra_log_markers=log_markers,
+                                  extra_log_check=verify_tool_decline_log) as port:
                 def counts():
                     return tap.post_arrivals, a.post_arrivals, b.post_arrivals, len(tap.forwarded)
 
@@ -333,12 +365,19 @@ def golden(binary):
                     before = bounded_read(stream)
                 verify_trace(before, fixture, projection)
                 print(f"portable text golden: actual same-response exact pair, one A POST, native {cap_field}=37, ordered messages and opaque trace/privacy: PASS")
-                status, _ = native_request(port, {**ingress, "tools": [fixture["unsupported_tool"]]})
+                before_counts = counts()
+                status, denial = native_request(port, {**ingress, "tools": [fixture["unsupported_tool"]]})
                 with trace.open("rb") as stream:
                     after = bounded_read(stream)
-                smoke.ensure(400 <= status < 500 and counts() == (1, 1, 0, 1) and before == after,
-                             f"unsupported tool did not yield native 4xx with zero decision/inference (status={status})")
-                print(f"portable unsupported function-tool: native HTTP {status}, zero new decision/inference POSTs or trace: PASS")
+                verify_tool_decline(status, denial, before_counts, counts(), before, after, fixture)
+            # Host is terminated, bounded accepted capture handlers have joined,
+            # and the actual sidecar has stopped. Recheck the negative counters
+            # and trace so a delayed POST before shutdown cannot slip through.
+            with trace.open("rb") as stream:
+                final_trace = bounded_read(stream)
+            verify_tool_decline(status, denial, before_counts, counts(), before, final_trace, fixture)
+            # The bounded fresh host log check ran on context exit too.
+            print("portable unsupported function-tool: pinned native HTTP 503 CEL fail-closed, zero new decision/inference POSTs or trace: PASS")
         finally:
             router.close_trace()
 

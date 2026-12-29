@@ -96,16 +96,23 @@ response, and exactly one correlated decision trace with the expected first-user
 redaction digest. It checks known synthetic prompt/credential markers against
 raw and decoded values, permits prompts only in the original message field and
 the proper credential only in its singleton authorization header, and retains
-every normalized header occurrence. A valid function-tool request must receive a
-native 4xx with zero new decision/inference POSTs or trace rows. A mismatch
-fails the check; no capability inference is made from a mock response or an
-unrelated probe.
+every normalized header occurrence. The valid function-tool control must receive
+the exact pinned native `503 virtual_model_callout_failed` response, the
+specific bounded fresh host log diagnostic (ModelRouting, the false CEL branch's
+`fail()` arity error), and zero new decision/inference POSTs or trace rows. A
+mismatch fails the check; arbitrary 5xx responses are not accepted as a refusal.
+The existing whitelist intentionally excludes tools. At the pinned revision
+[CEL `fail` expects an argument](https://github.com/agentgateway/agentgateway/blob/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/celx/src/general.rs#L359-L361),
+and the [callout request evaluates CEL before networking](https://github.com/agentgateway/agentgateway/blob/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/llm/router_callout.rs#L86-L112).
+The native [fail-closed error maps to HTTP 503](https://github.com/agentgateway/agentgateway/blob/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/llm/model_router.rs#L306-L346).
+This is not ideal client 4xx validation, and this test does not normalize status
+or change production CEL, authorization or native handling. No capability
+inference is made from a mock response or an unrelated probe.
 
-**Evidence status:** native execution of this shared fixture has not yet been
-verified. Pure witness controls and source compatibility do not establish the
-actual native converter field spelling, denial status, or authorization result.
-The existing pinned hosted workflow must execute the new phase successfully
-before treating these as observed behaviors. The fixture does not prove
+**Evidence status:** the initial hosted run observed the positive text path
+(`max_tokens=37`) and native 503/error diagnostic for the unsupported tool.
+The corrected exact refusal/zero-dispatch check still requires a fresh
+successful hosted run; do not claim that negative proof before it passes. The fixture does not prove
 Node golden parity, real provider costs, cache warmth, latency, final client
 delivery, or broader gateway compatibility. No new binary download, credentials,
 or artifact publication is required beyond the existing verified pinned workflow.

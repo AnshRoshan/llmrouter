@@ -209,7 +209,7 @@ def ensure(condition, label):
 
 
 @contextlib.contextmanager
-def gateway(binary, sidecar, a, b, *, target_b_denied=False, extra_log_markers=()):
+def gateway(binary, sidecar, a, b, *, target_b_denied=False, extra_log_markers=(), extra_log_check=None):
     with tempfile.TemporaryDirectory(prefix="llmrouter-agentgateway-smoke-") as tmp:
         root = pathlib.Path(tmp)
         config = json.loads((HERE / "config.example.json").read_text())
@@ -238,7 +238,7 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False, extra_log_markers=(
         logpath = root / "gateway.log"
 
         def read_gateway_log():
-            if not extra_log_markers:
+            if not extra_log_markers and extra_log_check is None:
                 return logpath.read_text(errors="replace")  # existing smoke
             with logpath.open("rb") as stream:
                 raw = stream.read((1 << 20) + 1)
@@ -277,6 +277,8 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False, extra_log_markers=(
         logs = read_gateway_log()
         ensure(all(value not in logs for value in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER, *extra_log_markers)),
                "gateway logs contained synthetic credentials or private prompt marker")
+        if extra_log_check is not None:
+            extra_log_check(logs)
 
 
 def call_sidecar(port, path, payload=None, key=None, timeout=5):
