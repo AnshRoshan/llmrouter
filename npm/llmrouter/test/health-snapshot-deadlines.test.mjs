@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   parseFleet, PolicyEngine, WorkloadResolver, RoutingRequest, identityConfig,
-  takeSnapshot, restoreSnapshot,
+  takeSnapshot, restoreSnapshot, BackendRegistry, BackendSpec,
 } from "../dist/index.js";
 const fixture = JSON.parse(readFileSync(new URL("../../../llmrouter/tests/fixtures/health-snapshot-deadlines.json", import.meta.url), "utf8"));
 const schemes = [identityConfig(), identityConfig("canonical-v2", "synthetic-health-test")];
@@ -135,6 +135,58 @@ for (const identity of schemes) {
       const h = target.backends.health("a");
       assert.equal(h.openUntil, 0); assert.equal(h.rateLimitedUntil, 0);
     });
+  });
+}
+
+// A direct SDK BackendSpec supports these symbolic IDs even though strict
+// fleet-file IDs have a narrower grammar. A reserved JS property name must
+// be an own serialized health row, never an object prototype setter.
+const programmaticCases = fixture.cases.filter(c =>
+  ["closed-zero", "open", "rate-limited", "both-active", "exact-deadline"].includes(c.id));
+for (const identity of schemes) for (const backendId of ["a", "__proto__", "constructor"]) {
+  for (const c of programmaticCases) test(`${identity.scheme}: programmatic ${backendId} ${c.id} health snapshot`, () => {
+    function makeEngine() {
+      const { prices } = parseFleet(fixture.fleet);
+      return new PolicyEngine(prices, new BackendRegistry([
+        new BackendSpec(backendId, {models: ["synthetic-model"], priority: 0, costFactor: 1}),
+        new BackendSpec("b", {models: ["synthetic-model"], priority: 1, costFactor: 10}),
+      ]), new WorkloadResolver(), undefined, undefined, undefined, identity);
+    }
+    const req = RoutingRequest.fromPayload({messages: [{role: "user", content: "synthetic"}], workload: "chat",
+      session_id: "aff2:" + "a".repeat(64),
+      constraints: {allowed_pairs: [backendId, "b"].map(backend_id => ({model_id: "synthetic-model", backend_id}))}}, identity);
+    const selected = (e, now) => (identity.namespace ? e.decideDetached(req, null, now)
+      : e.decide(req, now, null, false)).backendId;
+    const expected = c.route === "a" ? backendId : "b";
+    const source = makeEngine(), health = source.backends.health(backendId);
+    for (let j = 0; j < c.failures; j++) health.recordFailure("synthetic", c.retry, 1000);
+    const snap = clock(c.saved, () => {
+      assert.equal(selected(source, c.saved), expected);
+      health.inFlight = 12; health.halfOpenProbes = 1;
+      return takeSnapshot(source);
+    });
+    assert.equal(Object.getPrototypeOf(snap.backend_health), Object.prototype);
+    assert.deepEqual(Object.keys(snap.backend_health), [backendId, "b"]);
+    const desc = Object.getOwnPropertyDescriptor(snap.backend_health, backendId);
+    assert(desc && desc.enumerable && desc.writable && desc.configurable && Object.hasOwn(desc, "value"));
+    assert.deepEqual([desc.value.failures, desc.value.open_until_age, desc.value.rate_limited_until_age],
+      [c.failures, c.open_age, c.rate_age]);
+    assert.equal(Object.hasOwn(desc.value, "open_until_set"), c.marker);
+    for (const transfer of [snap, JSON.parse(JSON.stringify(snap))]) {
+      const target = makeEngine();
+      clock(c.restored, () => {
+        restoreSnapshot(target, transfer);
+        const h = target.backends.health(backendId);
+        assert.deepEqual([h.failures, h.openUntil, h.rateLimitedUntil], [c.failures, c.open, c.rate]);
+        assert.deepEqual([h.inFlight, h.halfOpenProbes], [0, 0]);
+        assert.equal(h.isHalfOpen(c.restored), c.half_open);
+        assert.equal(selected(target, c.restored), expected);
+        if (c.half_open) {
+          h.halfOpenProbes = 1;
+          assert.equal(selected(target, c.restored), "b");
+        }
+      });
+    }
   });
 }
 

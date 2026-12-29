@@ -6,7 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from llmrouter import IdentityConfig, Router, RoutingRequest, restore_snapshot, take_snapshot
+from llmrouter import (BackendRegistry, BackendSpec, IdentityConfig, Router, RoutingRequest,
+                       restore_snapshot, take_snapshot)
 from llmrouter.fleet_config import parse_fleet
 
 
@@ -85,6 +86,65 @@ def test_signed_deadline_restore(identity, case):
         if case["rate_age"] < 0:
             assert not restored.is_available(case["rate"] - 0.25)
             assert restored.is_available(case["rate"])
+
+
+# The programmatic SDK accepts exact symbolic IDs that the stricter fleet-file
+# parser does not. In particular JavaScript object property names must not
+# silently lose a recorded health gate during JSON serialization.
+PROGRAMMATIC_CASES = [c for c in FIXTURE["cases"] if c["id"] in
+                      ("closed-zero", "open", "rate-limited", "both-active", "exact-deadline")]
+
+
+@pytest.mark.parametrize("identity", SCHEMES)
+@pytest.mark.parametrize("backend_id", ("a", "__proto__", "constructor"))
+@pytest.mark.parametrize("case", PROGRAMMATIC_CASES, ids=[c["id"] for c in PROGRAMMATIC_CASES])
+def test_programmatic_backend_id_snapshot_is_an_own_health_row(identity, backend_id, case):
+    def make_router():
+        prices, _ = parse_fleet(FIXTURE["fleet"])
+        return Router(prices, BackendRegistry([
+            BackendSpec(backend_id, models=("synthetic-model",), priority=0, cost_factor=1),
+            BackendSpec("b", models=("synthetic-model",), priority=1, cost_factor=10),
+        ]), identity=identity)
+
+    req = RoutingRequest.from_payload({
+        "messages": [{"role": "user", "content": "synthetic"}], "workload": "chat",
+        "session_id": "aff2:" + "a" * 64,
+        "constraints": {"allowed_pairs": [
+            {"model_id": "synthetic-model", "backend_id": bid} for bid in (backend_id, "b")]},
+    }, identity=identity)
+
+    def selected(r, now):
+        plan = (r.engine.decide_detached(req, None, now=now) if identity.namespace
+                else r.engine.decide(req, now=now, stateless=True))
+        return plan.backend_id
+
+    expected = backend_id if case["route"] == "a" else "b"
+    source = make_router()
+    health = source.backends.health(backend_id)
+    for _ in range(case["failures"]):
+        health.record_failure("synthetic", retry_after_s=case["retry"], now=1000.0)
+    with clock(case["saved"]):
+        assert selected(source, case["saved"]) == expected
+        health.in_flight, health.half_open_probes = 12, 1
+        snapshot = take_snapshot(source)
+    assert set(snapshot["backend_health"]) == {backend_id, "b"}
+    row = snapshot["backend_health"][backend_id]
+    assert (row["failures"], row["open_until_age"], row["rate_limited_until_age"]) == (
+        case["failures"], case["open_age"], case["rate_age"])
+    assert ("open_until_set" in row) is case["marker"]
+    for transfer in (snapshot, json.loads(json.dumps(snapshot))):
+        target = make_router()
+        with clock(case["restored"]):
+            restore_snapshot(target, transfer)
+            restored = target.backends.health(backend_id)
+            assert restored.failures == case["failures"]
+            assert (restored.open_until, restored.rate_limited_until) == (case["open"], case["rate"])
+            assert restored.in_flight == restored.half_open_probes == 0
+            assert restored.is_half_open(case["restored"]) is case["half_open"]
+            assert selected(target, case["restored"]) == expected
+            if case["half_open"]:
+                restored.half_open_probes = 1
+                assert selected(target, case["restored"]) == "b"
 
 
 @pytest.mark.parametrize("identity", SCHEMES)
