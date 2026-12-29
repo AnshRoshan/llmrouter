@@ -163,3 +163,119 @@ def test_legacy_missing_and_null_deadlines_are_zero(identity):
         restore_snapshot(r, snap)
         h = r.backends.health("a")
         assert h.open_until == h.rate_limited_until == 0
+
+def outage_snapshot(identity, failures):
+    """Generate actual failures only when their circuit permits a new probe."""
+    source = router(identity)
+    h = source.backends.health("a")
+    tick = 1000.0
+    for _ in range(failures):
+        assert h.is_available(tick)
+        h.record_failure("synthetic outage", now=tick)
+        tick = max(tick + 1, h.open_until)
+    with clock(tick):
+        return json.loads(json.dumps(take_snapshot(source)))
+
+
+@pytest.mark.parametrize("identity", SCHEMES)
+@pytest.mark.parametrize("case", FIXTURE["backoff_cases"],
+                         ids=[str(c.get("restored_failures", c["failures"]))
+                              for c in FIXTURE["backoff_cases"]])
+def test_capped_backoff_continues_after_snapshot_restore(identity, case):
+    snapshot = outage_snapshot(identity, case["failures"])
+    failures = case.get("restored_failures", case["failures"])
+    if "restored_failures" in case:
+        # Synthetic valid persisted counters, not a million actual probes.
+        snapshot["backend_health"]["a"].update(
+            failures=failures, consecutive_failures=failures)
+    backoff = case["next_backoff"]
+    target = router(identity)
+    with clock(20):
+        restore_snapshot(target, snapshot)
+        h = target.backends.health("a")
+        assert h.consecutive_failures == failures
+        assert h.is_available(20)
+        assert decision(target, 20).backend_id == "a"
+        h.record_failure("failed recovery", now=20)
+        assert h.failures == h.consecutive_failures == failures + 1
+        assert h.last_error == "failed recovery"
+        assert h.open_until == 20 + backoff
+        assert not h.is_available(20)
+        assert decision(target, 20).backend_id == "b"
+        active = take_snapshot(target)
+    assert active["backend_health"]["a"]["open_until_age"] == -backoff
+
+    # A further restart during the gate preserves the cap and recovery phase.
+    target = router(identity)
+    with clock(50):
+        restore_snapshot(target, active)
+        h = target.backends.health("a")
+        due = 50 + backoff
+        assert h.open_until == due
+        assert decision(target, due - .25).backend_id == "b"
+        assert h.is_half_open(due)
+        assert decision(target, due).backend_id == "a"
+        h.record_failure("failed again", retry_after_s=90, now=due)
+        assert h.failures == h.consecutive_failures == failures + 2
+        assert h.open_until == due + min(backoff * 2, 60)
+        assert h.rate_limited_until == due + 90
+        assert decision(target, due + 89.75).backend_id == "b"
+        assert decision(target, due + 90).backend_id == "a"
+        h.record_success(5, now=due + 90)
+        assert h.consecutive_failures == h.open_until == 0
+        assert h.failures == failures + 2 and h.successes == 1
+        assert not h.is_half_open(due + 90)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", SCHEMES)
+@pytest.mark.parametrize("failures", [1027, 1028])
+@pytest.mark.parametrize("stream", [False, True], ids=["buffered", "streaming"])
+async def test_prolonged_outage_failed_canary_still_fails_over(identity, failures, stream):
+    # Real router execution and adapter path, canned transports with no sockets.
+    from dataclasses import replace
+    from llmrouter import BackendRegistry, Message, OpenAIAdapter, RetryPolicy
+    from tests.test_router import FakeTransport
+    from tests.test_streaming import FakeStreamingClient, OPENAI_LINES, _collect
+
+    def respond(url, body):
+        if "a.invalid" in url:
+            raise ConnectionError("synthetic upstream outage")
+        return FakeTransport._default(url, body)
+
+    client = (FakeStreamingClient(OPENAI_LINES, fail=("a.invalid",)) if stream
+              else FakeTransport(respond))
+    prices, backends = parse_fleet(FIXTURE["fleet"])
+    backends = BackendRegistry([
+        replace(backends.spec(bid), base_url=f"https://{bid}.invalid")
+        for bid in ("a", "b")
+    ])
+    target = Router(prices, backends, transport=client,
+                    adapters={bid: OpenAIAdapter() for bid in ("a", "b")},
+                    retry=RetryPolicy(base_backoff_s=0), identity=identity)
+    snapshot = outage_snapshot(identity, failures)
+    with clock(20):
+        restore_snapshot(target, snapshot)
+        h = target.backends.health("a")
+        assert h.is_half_open()
+        req = request(identity)
+        messages = [Message("user", "synthetic")]
+        kwargs = dict(workload="chat", session_id=req.session_id,
+                      constraints=req.constraints)
+        if stream:
+            _, completion = await _collect(target.astream(messages, **kwargs))
+            calls = client.urls
+            assert completion.text == "Hi there"
+        else:
+            completion = await target.acomplete(messages, **kwargs)
+            calls = [call["url"] for call in client.calls]
+            assert completion.text == "hi from gpt"
+        assert calls == [
+            "https://a.invalid/v1/chat/completions",
+            "https://b.invalid/v1/chat/completions",
+        ]
+        assert target.last_decision.backend_id == "b"
+        assert h.consecutive_failures == failures + 1
+        assert h.open_until == 80
+        assert h.in_flight == h.half_open_probes == 0
+        assert decision(target, 20).backend_id == "b"

@@ -12,6 +12,7 @@ Two operational facts that shape this module:
 """
 from __future__ import annotations
 
+import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -124,9 +125,12 @@ class BackendHealth:
         if retry_after_s:
             self.rate_limited_until = now + retry_after_s
         if self.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD:
+            # Cap the exponent before arithmetic: a long outage (including
+            # restored failure history) must not overflow before min() runs.
+            exponent = min(self.consecutive_failures - CIRCUIT_FAILURE_THRESHOLD,
+                           _CIRCUIT_BACKOFF_EXPONENT_CAP)
             backoff = min(
-                CIRCUIT_BASE_BACKOFF_S * (2 ** (self.consecutive_failures
-                                                - CIRCUIT_FAILURE_THRESHOLD)),
+                CIRCUIT_BASE_BACKOFF_S * (2 ** exponent),
                 CIRCUIT_MAX_BACKOFF_S,
             )
             self.open_until = now + backoff
@@ -146,6 +150,8 @@ class BackendHealth:
 CIRCUIT_FAILURE_THRESHOLD = 5
 CIRCUIT_BASE_BACKOFF_S = 1.0
 CIRCUIT_MAX_BACKOFF_S = 60.0
+_CIRCUIT_BACKOFF_EXPONENT_CAP = math.ceil(
+    math.log2(CIRCUIT_MAX_BACKOFF_S / CIRCUIT_BASE_BACKOFF_S))
 
 #: How many probe requests may be in flight against a HALF_OPEN backend. Full
 #: recovery is gated behind a cheap canary: one probe, and only after it

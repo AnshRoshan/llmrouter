@@ -137,3 +137,70 @@ for (const identity of schemes) {
     });
   });
 }
+
+function outageSnapshot(identity, failures) {
+  // Generate actual failures only when their circuit permits a new probe.
+  const source = engine(identity), h = source.backends.health("a");
+  let tick = 1000;
+  for (let i = 0; i < failures; i++) {
+    assert(h.isAvailable(tick));
+    h.recordFailure("synthetic outage", null, tick);
+    tick = Math.max(tick + 1, h.openUntil);
+  }
+  return clock(tick, () => JSON.parse(JSON.stringify(takeSnapshot(source))));
+}
+
+for (const identity of schemes) {
+  for (const c of fixture.backoff_cases) test(
+    `${identity.scheme}: capped backoff after ${c.restored_failures ?? c.failures} failures`, () => {
+      const snapshot = outageSnapshot(identity, c.failures);
+      const failures = c.restored_failures ?? c.failures, backoff = c.next_backoff;
+      if (Object.hasOwn(c, "restored_failures")) {
+        // Synthetic valid persisted counters, not a million actual probes.
+        Object.assign(snapshot.backend_health.a, {
+          failures, consecutive_failures: failures,
+        });
+      }
+      let target = engine(identity);
+      const active = clock(20, () => {
+        restoreSnapshot(target, snapshot);
+        const h = target.backends.health("a");
+        assert.equal(h.consecutiveFailures, failures);
+        assert(h.isAvailable(20));
+        assert.equal(decision(target, 20).backendId, "a");
+        h.recordFailure("failed recovery", null, 20);
+        assert.equal(h.failures, failures + 1);
+        assert.equal(h.consecutiveFailures, failures + 1);
+        assert.equal(h.lastError, "failed recovery");
+        assert.equal(h.openUntil, 20 + backoff);
+        assert(!h.isAvailable(20));
+        assert.equal(decision(target, 20).backendId, "b");
+        return takeSnapshot(target);
+      });
+      assert.equal(active.backend_health.a.open_until_age, -backoff);
+
+      // A further restart during the gate preserves the cap and recovery phase.
+      target = engine(identity);
+      clock(50, () => {
+        restoreSnapshot(target, active);
+        const h = target.backends.health("a"), due = 50 + backoff;
+        assert.equal(h.openUntil, due);
+        assert.equal(decision(target, due - .25).backendId, "b");
+        assert(h.isHalfOpen(due));
+        assert.equal(decision(target, due).backendId, "a");
+        h.recordFailure("failed again", 90, due);
+        assert.equal(h.failures, failures + 2);
+        assert.equal(h.consecutiveFailures, failures + 2);
+        assert.equal(h.openUntil, due + Math.min(backoff * 2, 60));
+        assert.equal(h.rateLimitedUntil, due + 90);
+        assert.equal(decision(target, due + 89.75).backendId, "b");
+        assert.equal(decision(target, due + 90).backendId, "a");
+        h.recordSuccess(5, due + 90);
+        assert.equal(h.consecutiveFailures, 0);
+        assert.equal(h.openUntil, 0);
+        assert.equal(h.failures, failures + 2);
+        assert.equal(h.successes, 1);
+        assert(!h.isHalfOpen(due + 90));
+      });
+    });
+}

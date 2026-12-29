@@ -35,7 +35,8 @@ is rebased, **not** reduced for wall-clock downtime. This is not evidence
 of provider cache lifetime, actual provider availability, or a distributed
 gateway signal. In-flight attempts and occupied canary slots still reset on
 restore because the old execution ended. Only a real subsequent success
-closes an elapsed circuit.
+closes an elapsed circuit. The existing exponential circuit backoff remains
+capped at 60 seconds, including after a restart with prolonged failure history.
 
 ## Offline verification
 
@@ -44,7 +45,9 @@ Both SDK suites share the fixed-clock
 They exercise real snapshot writer/restore and exact-pair decisions, including
 active circuit and cooldown, expired/due gates, younger clocks, exact equality,
 zero sentinel, one-canary admission, malformed-field nonmutation and clock
-overflow. Test without a provider:
+overflow, and repeated failed recovery probes after more than a thousand
+consecutive failures. The Python execution regression also verifies buffered
+and streaming fallback through canned transports. Test without a provider:
 
 ```sh
 (cd llmrouter && python -m pytest -q tests/test_health_snapshot_deadlines.py)
