@@ -201,3 +201,50 @@ Existing task multipliers and scoring/break-even logic are untouched; the lab's
 explicit call counts and output assumptions are not a new runtime estimate.
 This is a bounded **Python source lab** for [#163](https://github.com/AnshRoshan/llmrouter/issues/163)
 with shared price-method checks, not a Node diagnostic or a scoring migration.
+
+## Exact-pair TTL counterfactual (offline)
+
+```sh
+python -ISB llmrouter/eval/trials/ttl_counterfactual.py
+```
+
+This small [#125](https://github.com/AnshRoshan/llmrouter/issues/125)
+source-checkout diagnostic compiles the byte-pinned invented January example
+from the [tariff compiler](../../../docs/fleet-catalog-compiler.md), hashes
+its actual artifact and reuses the disjoint bucket arithmetic above. The
+report is deterministic JSON, not a new fleet, evaluation-arm authorization,
+or production TTL recommendation. It compares the same *exact pair*, rate
+snapshot, initially cold **unchanged** prefix, 100 ordinary suffix tokens,
+500 output tokens and virtual request times in independent 5m and 1h arms.
+Each arm uses one tier only, with no mixed-tier prefix, routing migration,
+retries, background keepalive or model call. Cacheable writes use that tier;
+cache hits read the prefix; below the minimum all input is ordinary.
+
+For two virtual calls at 0 and 600 seconds under explicitly hypothetical
+sliding 300/3600-second retention, the independent whole-call totals are:
+
+| Same pair (invented rates) | Both short writes | Long write + read | Long minus short |
+| --- | ---: | ---: | ---: |
+| cloud-region-a | $0.092 | $0.085 | −$0.007 |
+| cloud-region-b | $0.0324 | $0.0444 | +$0.012 |
+
+On both pairs the separate actual Python SDK decision-only probe recommends
+`system=1h` for the 600-second gap; its existing heuristic does not establish
+a least-cost tier. The *simulated* matched arms above have opposite cost
+rankings, without varying the pair, input or price between its arms. The
+other cases test equality at both expiry boundaries, sliding versus fixed
+retention, and just below/at the existing cache minimum. Unsupported named
+TTL tiers are refused with null costs, not silently priced as free. Each
+virtual call's five disjoint buckets and expiry state are included.
+
+If an invented eviction at second 590 clears the entry in both arms before
+the second call, long minus short becomes +$0.072 on A and +$0.016 on B. The
+report shows a conditional range for **these two worlds only**, not a
+population estimate, calibrated probability or an exhaustive uncertainty
+bound. A's apparent improvement reverses. No world weights, physical cache
+residency or provider lifecycle are inferred. Fixed (no-refresh) retention
+is a synthetic sensitivity case, not a claim about a real API. The
+[cache contract shape audit](../../../docs/cache-contract-audit.md) remains
+separate from cache observations and actual billing. Do not apply the
+counterfactual automatically; no runtime/default/scoring policy changes,
+new dependencies, provider requests, or live savings claims are made.
