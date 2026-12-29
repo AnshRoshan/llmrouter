@@ -90,6 +90,11 @@ Legacy `observed_usage` has these precise semantics:
 - Counters must be non-negative JSON safe integers. Omitted/null legacy
   counters default to zero; absent/null/empty `observed_usage` means no
   observation. The 1h write subset cannot exceed total writes.
+- The prior session must still be live when feedback is accepted. Missing or
+  expired prior state contributes unpriced diagnostic coverage only, does not
+  renew the expired pin or train its cache affinity, and the next successful
+  decision starts a new session. The existing legacy lookup expires after (not at)
+  the deadline; a zero deadline remains the older no-deadline sentinel.
 - Each accepted observation is folded into the prior session's EWMA once
   before the next decision. This is **not exactly-once delivery across HTTP
   retries**: the v1 observation has no unique outcome ID. Do not retransmit it

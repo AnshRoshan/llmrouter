@@ -22,6 +22,7 @@ import { NoEligibleRouteError, PolicyEngine, DEFAULT_CONFIG, type RouterConfig }
 import { BackendRegistry, BackendSpec } from "./backends.js";
 import { AffinityOutcomeCoordinator, affinityFinalReceiptPayload, type AffinityCoordinatorOptions } from "./affinity_outcomes.js";
 import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig, type IdentityConfig } from "./canonical_identity.js";
+import { nowMonotonic } from "./clock.js";
 import { QualityModel } from "./learning.js";
 import { OutcomeLedger, OutcomeLedgerError, feedbackReceiptPayload, finalReceiptPayload } from "./outcomes.js";
 import { PriceRegistry } from "./pricing.js";
@@ -376,7 +377,12 @@ function decideOne(
   // Learn precisely once before scoring. Unknown sessions contribute only
   // unpriced coverage, never cache learning or price attribution.
   if (usage) {
-    const sess = engine.sessions.peek(request.stickyKey());
+    const previous = engine.sessions.peek(request.stickyKey());
+    const now = nowMonotonic();
+    // Match the legacy lookup's deadline boundary without touching LRU.
+    // Missing/expired prior feedback is unpriced, not a way to revive a pin.
+    const sess = previous && Number.isFinite(now) && Number.isFinite(previous.expiresAt)
+      && (previous.expiresAt === 0 || now <= previous.expiresAt) ? previous : null;
     const tracker = usageCostEstimate(engine);
     const spec = sess ? engine.backends.spec(sess.pinnedBackend) : undefined;
     const card = sess ? engine.prices.get(sess.pinnedModel) : undefined;
@@ -385,7 +391,7 @@ function decideOne(
     if (sess && spec && card && spec.supports(sess.pinnedModel)
         && request.allowsPair(sess.pinnedModel, sess.pinnedBackend) && modelAllowed) {
       sess.recordUsage(usage.cacheReadTokens, usage.cacheMissTokens ?? usage.cacheWriteTokens);
-      engine.sessions.put(sess);
+      engine.sessions.put(sess, now);
       // Same disjoint token/card calculation whether or not tracing is enabled.
       // Missing billing buckets cannot be inferred from optional miss metadata.
       const writes1h = usage.cacheWrite1hTokens ?? 0;

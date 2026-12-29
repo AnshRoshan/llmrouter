@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
 import tempfile
+from unittest.mock import patch
 import urllib.request
 from pathlib import Path
 
-from sidecar_http_parity import TOKEN, call, launch, row
+from sidecar_http_parity import ROOT, TOKEN, call, launch, row
 
 
 def _text(base: str, path: str) -> str:
@@ -184,12 +186,87 @@ def pair_tariff_scenario(runtime: str, folder: Path) -> None:
     assert len(usage) == 2 and all(e["cost_usd"] is None for e in usage)
 
 
+# Generate genuinely expired snapshots using both actual SDK writers, not
+# an arbitrary edited state header or a wall-clock sleep.
+NODE_EXPIRED_HISTORY = r"""
+import {readFileSync} from 'node:fs';
+import {buildEngine, RoutingRequest, takeSnapshot} from './dist/index.js';
+let mono = 1000;
+Object.defineProperty(globalThis, 'performance', {value:{now:()=>mono*1000}, configurable:true});
+Date.now = () => 1000000*1000;
+const engine = buildEngine(), req = RoutingRequest.fromPayload(JSON.parse(readFileSync(0,'utf8')));
+for (let i=0; i<2; i++) engine.recordDecision(req, engine.decide(req,mono),
+  {cacheReadTokens:20,cacheWriteTokens:80},mono);
+mono = 4605;
+Date.now = () => 1003605*1000;
+console.log(JSON.stringify(takeSnapshot(engine)));
+"""
+
+
+def expired_feedback_scenario(runtime: str, folder: Path) -> None:
+    from llmrouter import Router, RoutingRequest, Usage, take_snapshot
+
+    sid = "synthetic-expired"
+    key = "sid:" + sid
+    source_payload = row(sid)
+    if runtime == "python":
+        with patch("time.monotonic", return_value=1000), patch("time.time", return_value=1_000_000):
+            r = Router.pure()
+            req = RoutingRequest.from_payload(source_payload)
+            for _ in range(2):
+                r.note_decision(req, r.decide(req))
+                r.note_usage(req, Usage(cache_read_tokens=20, cache_write_tokens=80))
+        with patch("time.monotonic", return_value=4605), patch("time.time", return_value=1_003_605):
+            snap = take_snapshot(r)
+    else:
+        result = subprocess.run(["node", "--input-type=module", "-e", NODE_EXPIRED_HISTORY],
+                                cwd=ROOT / "npm/llmrouter", input=json.dumps(source_payload),
+                                text=True, capture_output=True, check=True, timeout=25)
+        snap = json.loads(result.stdout)
+    prior = snap["sessions"][key]
+    assert prior["expires_in"] == 5 and prior["turns_seen"] == 2
+    assert math.isclose(prior["observed_cache_hit_rate"], .2, abs_tol=1e-12)
+    for feedback in (False, True):
+        state = folder / f"{runtime}-expired-{feedback}.json"
+        trace = folder / f"{runtime}-expired-{feedback}.jsonl"
+        state.write_text(json.dumps(snap), encoding="utf-8")
+        with launch(runtime, state, trace) as base:
+            assert_view(base, 0, 0, None)
+            usage = {"input_tokens": 100, "output_tokens": 5,
+                     "cache_read_tokens": 900, "cache_write_tokens": 100} if feedback else None
+            status, decision, _ = call(base, "/decide", row(sid, turn=3, usage=usage))
+            assert status == 200 and decision["reused_session"] is False
+            current = json.loads(state.read_text())["sessions"][key]
+            assert current["turns_seen"] == 1 and current["observed_cache_hit_rate"] is None
+            assert current["ewma_hits"] == current["ewma_total"] == 0
+            assert_view(base, int(feedback), 0, None)
+            if feedback:
+                # The new, actually live pin can learn only the subsequent
+                # prior turn; old cached reads and old horizon stay discarded.
+                status, result, _ = call(base, "/decide", row(sid, turn=4, usage={
+                    "input_tokens": 80, "output_tokens": 12,
+                    "cache_read_tokens": 20, "cache_miss_tokens": 80,
+                }))
+                assert status == 200 and result["reused_session"] is True
+                current = json.loads(state.read_text())["sessions"][key]
+                assert current["turns_seen"] == 2
+                assert math.isclose(current["observed_cache_hit_rate"], .2, abs_tol=1e-12)
+                cost = (80 * .75 + 20 * .075 + 12 * 3) / 1e6
+                assert_view(base, 2, 1, cost)
+        events = [event for line in trace.read_text().splitlines()
+                  if (event := json.loads(line))["event"] == "usage"]
+        assert len(events) == int(feedback)  # only the newly live prior turn is attributed
+        if feedback:
+            assert math.isclose(events[0]["cost_usd"], cost, abs_tol=1e-12)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="llmrouter-cost-coverage-") as temp:
         for runtime in ("python", "node"):
             scenario(runtime, Path(temp))
             pair_tariff_scenario(runtime, Path(temp))
-            print(f"{runtime}: LIVE COST COVERAGE OK (CLI, state restore, trace on/off, explicit pair tariffs)")
+            expired_feedback_scenario(runtime, Path(temp))
+            print(f"{runtime}: LIVE COST COVERAGE OK (CLI, state restore, trace on/off, explicit pair tariffs, expired feedback)")
 
 
 if __name__ == "__main__":
