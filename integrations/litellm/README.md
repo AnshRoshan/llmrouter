@@ -471,6 +471,61 @@ finalization, or cancellation. The fixture counts are synthetic, not measured
 provider caching, external quality, or spend. The server's own cross-runtime
 CLI suite covers the corresponding private HTTP contract in Python and Node.
 
+## Controlled completed-attempt timing proof
+
+The test-only [timing seam verifier](tests/test_latency_timing.py) exercises the
+pinned LiteLLM SDK's existing non-stream, one-attempt `OutcomeCall` path with
+the actual sidecar CLI and delayed local HTTP responses. It demonstrates a
+possible host-owned source for trusted exact-pair p50 observations ([#122](https://github.com/AnshRoshan/llmrouter/issues/122)),
+without changing the bridge, exposing a timestamp on the wire, or collecting
+production metrics.
+
+Run in the same isolated environment as the pinned SDK integration tests:
+
+```sh
+python -B -m unittest discover -s integrations/litellm/tests -p test_latency_timing.py -v
+```
+
+- A fixture wrapper measures monotonic time immediately before the real SDK
+  invocation and at buffered native result return, and retains it **only
+  after** the existing actual-deployment, plan/authorization, zero-retry,
+  zero-fallback and no-response-cache checks pass. Independent loopback
+  arrival and release gates must lie inside that span. This includes routing
+  and SDK work plus the response, not only provider processing; it excludes
+  sidecar receipt retries and client delivery. A completed attempt that the
+  host subsequently fails to deliver remains an attempt, not a delivered
+  success.
+- Two explicitly allowed routes are exercised twice with the same synthetic
+  buffered-chat request envelope. A small test ledger binds each verified
+  attempt ID to the trusted host's opaque scope, source epoch and cohort.
+  Receipt replay cannot add a sample. Another authorized tenant's completed
+  attempt, denied routes, provider errors, cancellation, invalid attribution,
+  retries/fallback markers and cache markers cannot enter that cohort.
+- All rows use one explicit common completion window `[start,end)` in the host
+  monotonic clock domain. The fixture computes nearest-rank p50 per pair
+  (duration converted to integer milliseconds by flooring), requiring at
+  least two comparable samples per currently authorized pair. Incomplete or
+  cold coverage, out-of-scope pairs, wrong source epoch/cohort and expired
+  windows yield no snapshot, not a made-up zero. The window age follows its
+  end, not acceptance or receipt replay.
+
+This is a local verification harness only, with no production collector,
+cross-process clock mapping, live gateway adapter, cache-locality signal, or
+statistical confidence guarantee. It does not plug metrics into the router
+or claim a measured production latency improvement. In particular LiteLLM's
+native latency-based routing's normalized latency/streaming time-to-first-token
+are different quantities from this host-completed-attempt duration. A future
+integration must establish the actual trusted collector, fresh request-frame
+binding, source and scope identity, comparable cohort definition, clock
+mapping and bounded retention before consuming an observation in scoring.
+The ordinary CI test uses literal loopback HTTP endpoints, offline SDK settings,
+and in-process guards on Python's socket `getaddrinfo`, `connect` and
+`connect_ex` calls. These guards are not an OS-level network sandbox and
+cannot constrain arbitrary native networking. For local verification, run in
+a loopback-only network namespace or equivalent isolation. The local proof
+was rerun with only the loopback interface and no external route; the standard
+CI workflow does not provision that namespace.
+
 ## Integration boundaries and follow-ups
 
 * The general SDK `Router(plugins=[...])` hook is supported. LiteLLM Proxy YAML
