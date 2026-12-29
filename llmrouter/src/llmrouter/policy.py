@@ -27,6 +27,7 @@ from .affinity import SessionPolicy, affinity_prior, pick_backend, rendezvous_pi
 from .backends import BackendRegistry, BackendSpec
 from .canonical_identity import CANONICAL_V2, DEFAULT_IDENTITY, IdentityConfig
 from .learning import QualityModel, extract_features
+from .latency_snapshot import LatencyContext, PairLatencySnapshot, resolve_pair_latencies
 from .pricing import PriceCard, PriceRegistry
 from .signals import GAP_PRIOR, TURNS_PRIOR, WorkloadResolver
 
@@ -353,6 +354,31 @@ class PolicyEngine:
         fingerprint/classifier work, and never creates/claims backend health.
         """
         now = now if now is not None else time.monotonic()
+        session = self._prepare_detached(req, snapshot, now)
+        return self._decide(req, session, now, at_utc,
+                            remember=False, detached=True)
+
+    def decide_detached_with_latency(
+        self, req: RoutingRequest, snapshot: SessionPolicy | None,
+        context: LatencyContext, signals: PairLatencySnapshot | None = None,
+        *, now: float, at_utc: datetime | None = None,
+    ) -> Decision:
+        """Opt-in trusted SDK preview with complete fresh exact-pair latency.
+
+        The authenticated host independently supplies context, explicit pairs
+        and the existing monotonic seconds clock. No snapshot field can grant
+        authorization. Absent/incomplete/stale signals use the same ordinary
+        detached plan. Neither path records an outcome or enforces an SLO.
+        """
+        session = self._prepare_detached(req, snapshot, now)
+        self.validate_allowed_pairs(req)
+        assert req.constraints.allowed_pairs is not None
+        latencies = resolve_pair_latencies(context, signals, req.constraints.allowed_pairs, req.sticky_key(), now)
+        return self._decide(req, session, now, at_utc, remember=False,
+                            detached=True, pair_latencies=latencies)
+
+    def _prepare_detached(self, req: RoutingRequest, snapshot: SessionPolicy | None,
+                          now: float) -> SessionPolicy | None:
         if (req.identity != self.identity or self.identity.scheme != CANONICAL_V2
                 or type(now) not in (int, float) or not -(1 << 53) + 1 <= now <= (1 << 53) - 1
                 or type(req.session_id) is not str
@@ -365,8 +391,7 @@ class PolicyEngine:
                 raise ValueError("invalid authoritative detached session")
             session = replace(snapshot)
             self._validate_detached_session(req, session, now)
-        return self._decide(req, session, now, at_utc,
-                            remember=False, detached=True)
+        return session
 
     @staticmethod
     def _validate_detached_session(req: RoutingRequest, s: SessionPolicy, now: float) -> None:
@@ -403,6 +428,7 @@ class PolicyEngine:
         self, req: RoutingRequest, session: SessionPolicy | None,
         now: float | None, at_utc: datetime | None,
         *, remember: bool, detached: bool,
+        pair_latencies: Mapping[tuple[str, str], int] | None = None,
     ) -> Decision:
         if req.identity != self.identity:
             raise ValueError("request identity does not match configured engine")
@@ -534,6 +560,14 @@ class PolicyEngine:
 
                 latency = (self._latency(card, backend, read_only=True) if detached
                            else self._latency(card, backend))
+                # Health/half-open/saturation gates still apply. A complete
+                # host-attested E2E p50 replaces the ENTIRE legacy estimate;
+                # do not add queue or cold-start priors again.
+                if pair_latencies is not None:
+                    observed_latency = pair_latencies.get((card.model_id, backend.backend_id))
+                    if observed_latency is None:
+                        raise RuntimeError("latency snapshot no longer matches eligible pair")
+                    latency = observed_latency
 
                 # Affinity bonus only for the pair we are already warm on.
                 is_warm = (
@@ -575,6 +609,8 @@ class PolicyEngine:
                         budget_penalty = projected - remaining
 
                 cand_reasons = [f"hit_rate={hit_rate:.2f}", f"warm={is_warm}"]
+                if pair_latencies is not None:
+                    cand_reasons.append("latency_source=trusted_attempt_p50")
                 if cost_card.pair_tariff is not None:
                     cand_reasons.append("price_source=pair_tariff")
                 if budget_penalty > 0:

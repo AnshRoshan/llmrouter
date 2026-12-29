@@ -15,6 +15,7 @@ import { affinityPrior, pickBackend, SessionPolicy, SessionStore, } from "./affi
 import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig } from "./canonical_identity.js";
 import { chooseTtlBySegment, evaluateSwitch, prefixCost, } from "./economics.js";
 import { extractFeatures } from "./learning.js";
+import { resolvePairLatencies } from "./latency_snapshot.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
 import { Decision, SegmentKind, WorkloadClass, WorkloadSource, } from "./types.js";
 import { RequestValidationError, validateAllowedPairShape } from "./types.js";
@@ -261,6 +262,23 @@ export class PolicyEngine {
      * classifier/fingerprint work, or lazy health/canary allocation. The
      * ordinary scoring logic may mutate only a privately copied session. */
     decideDetached(req, snapshot, now = nowMonotonic(), atUtc = null) {
+        const copy = this.prepareDetached(req, snapshot, now);
+        return this.decideInternal(req, now, atUtc, false, true, copy);
+    }
+    /** Trusted in-process opt-in preview. Host independently supplies the
+     * bound context, eligible pairs and existing monotonic seconds clock.
+     * Complete fresh measured E2E p50 replaces latency, not authorization.
+     * Missing/stale/partial signals preserve the ordinary detached decision. */
+    decideDetachedWithLatency(req, snapshot, context, signals, now, atUtc = null) {
+        const copy = this.prepareDetached(req, snapshot, now);
+        this.validateAllowedPairs(req);
+        const pairs = req.constraints.allowedPairs;
+        if (!pairs?.length)
+            throw new Error("invalid authoritative detached request");
+        const latencies = resolvePairLatencies(context, signals, pairs, req.stickyKey(), now);
+        return this.decideInternal(req, now, atUtc, false, true, copy, latencies);
+    }
+    prepareDetached(req, snapshot, now) {
         this.validateIdentity(req);
         const key = req.stickyKey();
         if (this.identity.scheme !== CANONICAL_V2
@@ -286,7 +304,7 @@ export class PolicyEngine {
             copy.invalidatorsHash = snapshot.invalidatorsHash;
             this.validateDetachedSession(req, copy, now);
         }
-        return this.decideInternal(req, now, atUtc, false, true, copy);
+        return copy;
     }
     validateDetachedSession(req, s, now) {
         const finite = (n) => typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
@@ -310,7 +328,7 @@ export class PolicyEngine {
             throw new Error("invalid authoritative detached session");
         }
     }
-    decideInternal(req, now, atUtc, useSession, detached, snapshot) {
+    decideInternal(req, now, atUtc, useSession, detached, snapshot, pairLatencies = null) {
         this.validateIdentity(req);
         this.validateAllowedPairs(req);
         if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
@@ -402,9 +420,17 @@ export class PolicyEngine {
                 const health = detached ? this.backends.peekHealth(backend.backendId) : this.backends.health(backend.backendId);
                 if (!health)
                     throw new Error("backend health changed during detached scoring");
-                const latency = (health.ewmaLatencyMs || card.p50LatencyMs) +
+                let latency = (health.ewmaLatencyMs || card.p50LatencyMs) +
                     health.inFlight * 5.0 +
                     backend.coldStartRisk * 2000.0;
+                // Whole measured E2E p50, not an additive queue/cold penalty.
+                // Backend health and half-open/saturation checks still apply.
+                if (pairLatencies !== null) {
+                    const observed = pairLatencies(card.modelId, backend.backendId);
+                    if (observed === undefined)
+                        throw new Error("latency snapshot no longer matches eligible pair");
+                    latency = observed;
+                }
                 const isWarm = cacheEligible && !!session &&
                     card.modelId === pinnedModel &&
                     backend.backendId === pinnedBackend;
@@ -427,6 +453,8 @@ export class PolicyEngine {
                         budgetPenalty = projected - remaining;
                 }
                 const candReasons = [`hit_rate=${hitRate.toFixed(2)}`, `warm=${isWarm}`];
+                if (pairLatencies !== null)
+                    candReasons.push("latency_source=trusted_attempt_p50");
                 if (effectiveCard.pairTariff !== null)
                     candReasons.push("price_source=pair_tariff");
                 if (budgetPenalty > 0) {

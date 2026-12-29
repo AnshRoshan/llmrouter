@@ -14,6 +14,7 @@ export * from "./affinity.js";
 export * from "./backends.js";
 export * from "./signals.js";
 export * from "./policy.js";
+export type { LatencyContext, PairLatencyRow, PairLatencySnapshot } from "./latency_snapshot.js";
 export * from "./learning.js";
 export * from "./store.js";
 export * from "./trace.js";

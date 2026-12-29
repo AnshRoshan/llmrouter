@@ -1,0 +1,163 @@
+# Opt-in trusted SDK latency snapshot
+
+The current sidecar's backend health is local. Two models at one backend can
+inherit the same EWMA latency, even when their real execution times differ;
+`p99_latency_ms` is a decayed observed maximum, not a measured quantile. The
+decision-only router cannot observe an external gateway's load by itself.
+
+This first partial [#122](https://github.com/AnshRoshan/llmrouter/issues/122)
+slice adds a **trusted in-process detached preview** with bounded,
+request-bound, exact-pair **successful completed-attempt end-to-end p50**
+observations. It does not add an HTTP endpoint, wire field, gateway adapter,
+health ingestion API, cache-locality credit, queue scheduler, retry or SLO
+enforcement. The current CLI, HTTP and SDK paths, session behavior, defaults
+and public package dependencies are unchanged.
+
+## Trusted caller contract
+
+Use the existing canonical-v2 detached request and validated session copy from
+the [private coordinator](detached-affinity-scoring.md), including a nonempty
+explicit exact-pair allowlist and compatible engine identity. The authenticated
+host independently obtains the observations, verifies trust/source/epoch and
+scope, ensures the measurements belong to a comparable request cohort, creates
+a new opaque request-frame reference per logical request, and binds the expected
+context below to the actual private coordinator session key. These fields are
+not authentication. Do not derive the expected context from the observation,
+accept it from untrusted request JSON, or expose this method to clients.
+
+Python (inside a trusted coordinator's selector, with `scoped_req` and
+`session` already prepared):
+
+```python
+context = {
+    "session_key": scoped_req.sticky_key(),  # private sid:aff2:... key
+    "scope_ref": "a" * 64,  # fixture only: host-owned opaque scope reference
+    "frame_ref": "b" * 64,  # fixture only: unique host-owned request nonce
+    "source_ref": "fixture-host",
+    "source_epoch": "epoch-1",
+    "cohort_ref": "fixture-buffered-chat",
+    "max_age_ms": 1000,
+    "max_window_ms": 10000,
+    "min_samples": 3,
+}
+signals = {
+    "version": 1,
+    "metric": "successful_completed_exact_pair_attempt_p50_ms",
+    "scope_ref": "a" * 64,
+    "frame_ref": "b" * 64,
+    "source_ref": "fixture-host",
+    "source_epoch": "epoch-1",
+    "cohort_ref": "fixture-buffered-chat",
+    "window_start_ms": 99000,
+    "window_end_ms": 99500,
+    "accepted_at_ms": 99900,
+    "rows": [
+        {"model_id": "a-model", "backend_id": "shared",
+         "sample_count": 10, "p50_ms": 1500},
+        {"model_id": "b-model", "backend_id": "shared",
+         "sample_count": 10, "p50_ms": 100},
+    ],
+}
+choice = engine.decide_detached_with_latency(
+    scoped_req, session, context, signals, now=100.0
+)
+```
+
+Node uses the identical snake_case context/observation shape:
+
+```ts
+const choice = engine.decideDetachedWithLatency(scopedReq, session, context, signals, 100.0);
+```
+
+Here the host independently authorized only `a-model@shared` and
+`b-model@shared`. The fabricated source/frame values are examples, not a real
+trust protocol. Callers use a separate private scope per tenant, do not send raw
+tenant/session IDs, prompt text or provider/cache keys in observations, and
+keep the request/fleet/health state stable during synchronous scoring (the same
+contract as ordinary detached preview). The new method binds the expected
+context's private session key to the request, then matches the separate
+scope/frame/source/epoch/cohort references in the observation. The trusted host
+must ensure frame uniqueness, source authenticity and clock-domain mapping.
+There is no persisted replay detector or new network authorization. Repeating a
+pure preview neither records state nor refreshes measurement age.
+
+## Eligibility, time and coverage
+
+- Validate the independently supplied request's exact configured pairs first.
+  Snapshot rows can only refer to those exact pairs, never authorize a route or
+  construct a cross-product. The usual model/capability constraints, local
+  circuit, saturation and half-open gates, budget behavior and final sticky or
+  migration selection remain in force.
+- All rows represent one comparable window of successful completed **single
+  exact-pair attempts**. Use the same latency boundary/units and host-attested
+  comparable workload, output/streaming shape and measurement window. Do not
+  attribute a multi-route retry task's aggregate latency to one pair. A success
+  sample has selection bias, sample count is not statistical confidence, and
+  neither a p50 nor a freshness check establishes p95/p99 or a hard SLO.
+- Pass `now` independently using the **same monotonic seconds domain as the
+  detached session and backend-health clock**. Only the observation check
+  converts `floor(now * 1000)` to integer milliseconds. The actual session /
+  health decision receives the original seconds value. Trusted host-mapped
+  window and acceptance times are bounded safe integers with
+  start < end <= accepted <= nowMs. Age is nowMs minus **window end**, not
+  acceptance or fetch time; age >= maxAge is expired. Do not treat unknown
+  remote clock mapping as a fresh sample.
+- Version 1 caps rows at 16 independently of the request's pool size; a larger
+  authorized pool remains intact and uses the unchanged detached baseline.
+  Require plain records with exact fields, unique exact pairs (symbolic model/
+  backend IDs 1–256 Unicode scalar values, no lone surrogates), bounded scope
+  and frame references (64 lower-hex), source/epoch/cohort labels (1–64 safe
+  ASCII), and safe nonnegative integer milliseconds/counts. Window/age policy
+  is operator-bounded 1–60,000 ms; p50 0–3,600,000 ms, sample count 0–1,000,000
+  and minSamples >= 1. Known zero p50 with adequate positive samples is not
+  missing. Null p50 is unknown, zero samples cannot assert a numeric p50.
+- Supplied malformed, conflicting/duplicate, wrong-context, future, unsupported
+  or out-of-pool rows reject the enrichment before scoring. Never silently
+  accept a malformed row because another was usable or the snapshot is stale.
+  With no signal (`None` / `null` / `undefined` in Node), valid expired or missing/unknown/undersampled
+  rows, or a larger authorized cohort, the **whole decision equals the original
+  detached preview** at the same clock. Do not mix measured p50 for one pair with
+  static estimates for its competitors, even if some allowed pairs later fail
+  hard constraints. No state is imported from observations.
+
+## What changes when complete fresh evidence is supplied?
+
+The existing score uses the supplied per-pair measured p50 **instead of** its
+entire old latency estimate (EWMA/model prior + queue + cold-start risk).
+Adding queue or cold-start again to observed end-to-end latency would count
+it twice. Candidate reasons identify applied enrichment only as
+`latency_source=trusted_attempt_p50`; scope/source/frame values are not
+returned. The result is the normal private SDK `Decision`, with the usual
+private session-key provenance; do not expose it directly to untrusted clients.
+No session turns, pin, provider cache, EWMA, health, capacity, decisions, usage,
+or trace/cost counters are changed. Health admission is still checked before
+ranking; a faster measurement cannot admit a saturated or unavailable route.
+
+The common [hand fixture](../llmrouter/tests/fixtures/pair-latency-v1.json)
+models equal prices and quality, with static A=100 ms/B=800 ms. Both actual
+SDKs select A initially, select B for invented fresh A=1500/B=100 ms, and
+return to the exact baseline at the freshness boundary (or on missing
+coverage). Both models share a backend in this example, so a backend-only
+EWMA cannot discriminate the measured pairs. Same-model backend stickiness
+can still select A even if measured B ranks first; the cross-model migration
+lock and budget fallback also remain unchanged. Report actual selected pair,
+not merely ranking. These examples prove decision behavior, not real latency,
+production savings, guaranteed SLO or billing. Positive cache-locality input
+requires a separately verified rendered-prefix serving seam (#122/#164);
+explicit SLO/capability policies belong to #120.
+
+## Verify locally
+
+```sh
+# from checkout root, Python dev install and Node build as in CONTRIBUTING.md
+python -m pytest -q llmrouter/tests/test_pair_latency.py
+cd npm/llmrouter && npm run build && node --test test/pair-latency.test.mjs
+cd ../.. && python llmrouter/scripts/pair_latency_parity.py
+```
+
+This checks actual Python and compiled Node SDK selection/candidate fields
+against common independently specified numeric anchors and fixed-clock parity,
+including invalid metadata, expiry, absent coverage, known zero, authorized
+pair limits, health gates, stickiness and no live learning. Browser engine
+assets are regenerated solely to keep the existing build freshness contract;
+the playground itself does not supply trusted snapshots.

@@ -112,6 +112,7 @@ from .local import (
     ollama_price_cards,
 )
 from .policy import PolicyEngine, RouterConfig, Weights
+from .latency_snapshot import LatencyContext, PairLatencyRow, PairLatencySnapshot
 from .pricing import (
     ANTHROPIC_CACHE,
     DEEPSEEK_CACHE,
@@ -220,6 +221,9 @@ __all__ = [
     "PolicyEngine",
     "RouterConfig",
     "Weights",
+    "LatencyContext",
+    "PairLatencyRow",
+    "PairLatencySnapshot",
     # signals
     "WorkloadResolver",
     "WorkloadSignal",
