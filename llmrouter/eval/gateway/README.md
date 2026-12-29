@@ -180,7 +180,14 @@ This exporter is for v2-attributed requests only. Obtain ordinary native
 baseline observations independently from trusted gateway execution telemetry,
 then combine the compatible normalized JSONL files before running the
 scorecard. This exporter expects the current stateless v2 trace flags (`session_learning:false`,
-`learning_applied:false`). Current v2 is session-stateless, not proof of sticky v1 affinity
+`learning_applied:false`) and omitted `mode`. Any explicit mode on a relevant plan,
+attempt or final receipt is refused, even if rotation lost the plan or the
+receipt's learning flag is false. Authoritative-affinity and unknown modes
+must not be mixed into this stateless report; the separate tier-calibration
+and receipt-coverage tools inherit this boundary. Unrelated requests and
+non-receipt events are still ignored. The absence of a marker is not proof of
+authenticity, scope or complete evidence; use only the trusted host's
+appropriate trace namespace. Stateless v2 is not proof of sticky v1 affinity
 or learning; a native-vs-sticky comparison must capture actual served
 gateway outcomes for the actual sticky execution path separately.
 

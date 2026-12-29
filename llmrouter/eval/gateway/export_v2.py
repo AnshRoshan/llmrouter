@@ -210,6 +210,11 @@ def _index_trace(lines: Iterable[str], hosts: dict[str, Record], routes: dict[Pa
             rid = _opaque(raw.get("request_id"), "request_id")
             if rid not in hosts:
                 continue
+            # The supported stateless writer omits mode. A retained tail can
+            # lose the plan yet keep authoritative-affinity no-learning
+            # attempt/final rows; false learning flags alone do not prove mode.
+            if "mode" in raw:
+                raise ValueError("unsupported receipt mode")
             if raw.get("schema") != TRACE_SCHEMA:
                 raise ValueError("invalid v2 trace schema")
             did = _opaque(raw.get("decision_id"), "decision_id")
