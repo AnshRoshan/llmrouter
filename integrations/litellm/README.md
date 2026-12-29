@@ -84,6 +84,65 @@ same path-filtered SDK CI also runs this test. This does not test LiteLLM Proxy
 YAML, a full deployed gateway, external providers, production load or actual
 quality/cost gains.
 
+
+### Shared text-chat golden fixture (#111)
+
+The [shared synthetic fixture](../fixtures/text-chat-golden-v1.json) used by
+the pinned Bifrost host is also exercised by this pinned SDK bridge:
+
+```sh
+python -B -m unittest discover -s integrations/litellm/tests -p test_golden_text.py -v
+```
+
+This is a new test-only adoption, not a production gateway integration. It
+loads the same invented fleet and exact symbolic pairs and the same four
+ordered plain-text messages (including Unicode, newline, spacing and quotes),
+temperature .25, output-token limit 37, and nonstreaming control. The actual
+Python CLI and pinned LiteLLM 1.115.1 SDK run in a disposable synthetic child,
+with two independent local OpenAI-compatible provider endpoints and explicit
+one-to-one SDK deployment IDs. Symbolic `openai` and `anthropic` backends both
+map to those local mocks, not to real provider accounts. The test verifies:
+
+* The full host-declared pair set selects the expected `gpt-frontier-class/openai`
+  pair. A separate B-only host scope excludes that cheaper pair and selects
+  `claude-sonnet-class/anthropic`. Each invocation has one actual /decide POST;
+  a bounded forwarding HTTP transport retains the same actual CLI response
+  including its capability proof, and its request ID/pair matches the redacted
+  decision trace. The successful SDK deployment ID, exact mock model/endpoint
+  and response agree independently; each invocation makes exactly one provider
+  POST to the selected endpoint and zero to the other.
+* All role/content strings and order reach the actual local provider, with
+  `temperature:0.25`, `max_tokens:37`, and no streaming execution. The honest
+  pinned-native difference from [Bifrost](../bifrost/README.md) is its OpenAI-base
+  output-limit field `max_completion_tokens`. Neither gateway's ordinary
+  text-only decision input carries those generation controls.
+* The sidecar receives opaque scope IDs, not raw host tenant/session or provider
+  credentials; the provider receives no router token or raw/opaque routing
+  scope IDs. Stable synthetic ASCII marker, full decoded text/escaped variants
+  and fake credentials are absent from the captured redacted trace. This is
+  a bounded fixture observation, not a general redaction or security proof.
+* A non-text image message is denied by the bridge before decision/dispatch.
+  The common function-tool option is **not expressible** through this typed
+  `acompletion` signature; a call with that keyword is refused before any
+  traffic, not tested as native provider tool authorization. Both controls
+  leave all arrival counters and the trace unchanged.
+
+The provider wire capture is explicit, bounded and in-memory only; it is not
+added to the normal fixture's usage/counter records. The disposable child
+uses offline SDK settings, fake credentials, and in-process literal-loopback
+DNS/connect guards. Local verification ran inside an additional isolated
+loopback-only network namespace; the ordinary SDK CI test is not an OS
+sandbox. The same existing CI workflow runs this shared fixture when either
+its contents or SDK tests change. No new SDK dependency or core runtime
+behavior is introduced.
+
+Only the pinned Bifrost native host and this pinned LiteLLM SDK host have
+adopted the shared fixture; Agentgateway adoption remains open under #111.
+Native Bifrost grants, the SDK's trusted host-supplied scope, and Agentgateway's
+static pool are not equivalent authorization mechanisms. This is not LiteLLM
+Proxy HTTP authentication, client final-delivery acknowledgement, streaming
+conformance, cache savings or real latency/quality/cost evidence.
+
 Run the llmrouter sidecar separately (loopback is the default). Keep the
 sidecar private, turn **off** prompt-bearing traces, and use an authenticated
 TLS endpoint if deployed on another host. See the main package's documentation

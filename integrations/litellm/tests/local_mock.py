@@ -25,6 +25,8 @@ SIDECAR_TOKEN = "llmrouter-loopback-test-token"
 FLEET_PATH = Path(__file__).resolve().parent / "fixtures" / "local-fleet.json"
 MAX_BODY = 1024 * 1024
 MAX_CALLS = 256
+MAX_CAPTURE_BYTES = 16 * 1024
+MAX_CAPTURE_CALLS = 8
 # What a usage hook counts for a call that succeeds: disjoint input buckets, and
 # the 1h writes, a part of the writes.
 HOOK_COUNTERS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens")
@@ -72,9 +74,26 @@ class _ProviderHandler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= MAX_BODY:
+            if not 0 < size <= (MAX_CAPTURE_BYTES if fixture._capture_requests else MAX_BODY):
                 raise ValueError
-            data = json.loads(self.rfile.read(size))
+            captured_headers = None
+            if fixture._capture_requests:
+                # The optional golden witness records only bounded synthetic
+                # requests, separately from the normal counters/usage rows.
+                captured_headers = {}
+                header_bytes = 0
+                for key, value in self.headers.items():
+                    name = key.lower()
+                    header_bytes += len(name) + len(value)
+                    if name in captured_headers or header_bytes > MAX_CAPTURE_BYTES:
+                        # Do not hide an earlier duplicate value when checking
+                        # forbidden markers. Only capture mode imposes this.
+                        raise ValueError
+                    captured_headers[name] = value
+            raw = self.rfile.read(size)
+            if fixture._capture_requests and len(raw) != size:
+                raise ValueError
+            data = json.loads(raw)
             model = data["model"]
             messages = data["messages"]
             stream = data.get("stream", False)
@@ -97,7 +116,8 @@ class _ProviderHandler(BaseHTTPRequestHandler):
         content = f"fixture response from {fixture.backend_id}"
         output_tokens = len(content.split())
         with fixture._lock:
-            if len(fixture._calls) >= MAX_CALLS:
+            if (len(fixture._calls) >= MAX_CALLS
+                    or fixture._capture_requests and len(fixture._requests) >= MAX_CAPTURE_CALLS):
                 self._json(429, {"error": {"message": "fixture call limit"}})
                 return
             redirect = fixture._redirects.popleft() if fixture._redirects else None
@@ -120,6 +140,8 @@ class _ProviderHandler(BaseHTTPRequestHandler):
                 "output_tokens": output_tokens if status == 200 else 0,
             }
             fixture._calls.append(record)
+            if captured_headers is not None:
+                fixture._requests.append((raw, captured_headers))
             ordinal = len(fixture._calls)
             hold = fixture._holds.popleft() if fixture._holds else None
             pause = (fixture._stream_holds.popleft()
@@ -195,11 +217,17 @@ class LocalProvider:
 
     `usage_hook(prefix_id, prefix_tokens, total_input)` replaces the toy cache
     and returns HOOK_COUNTERS. It is called for successful calls only.
+    capture_requests is an opt-in in-memory synthetic wire witness (bounded
+    separately); the default mock retains no request bodies or headers.
     """
 
-    def __init__(self, backend_id: str, usage_hook: UsageHook | None = None):
+    def __init__(self, backend_id: str, usage_hook: UsageHook | None = None, *, capture_requests: bool = False):
         self.backend_id = backend_id
         self._usage_hook = usage_hook
+        if type(capture_requests) is not bool:
+            raise ValueError("capture_requests must be a boolean")
+        self._capture_requests = capture_requests
+        self._requests: list[tuple[bytes, dict[str, str]]] = []
         self._lock = threading.Lock()
         self._calls: list[dict[str, Any]] = []
         self._arrivals = 0
@@ -219,6 +247,12 @@ class LocalProvider:
         """Snapshots containing model, backend, status and fixture-only counts."""
         with self._lock:
             return [dict(c) for c in self._calls]
+
+    @property
+    def request_observations(self) -> list[tuple[bytes, dict[str, str]]]:
+        """Only explicit synthetic wire captures; never added to calls/exported counters."""
+        with self._lock:
+            return [(raw, dict(headers)) for raw, headers in self._requests]
 
     @property
     def arrivals(self) -> int:
