@@ -76,6 +76,48 @@ The smoke harness was exercised against the **real pinned v1.8.1 binary** and cu
 
 This verifies the native runtime path without live model credentials. It is **not** a production multi-tenant deployment, proof of warm cache hits, provider region/key pinning, budget reservation semantics, or an integration with Kubernetes/Envoy Agent Router/other gateway releases.
 
+### Shared text-chat golden fixture (#111; pinned native proof verified)
+
+The optional [golden harness](golden_text_smoke.py) reuses the [shared synthetic
+fixture](../fixtures/text-chat-golden-v1.json) and the existing pinned Linux
+v1.8.1 binary. The static dedicated pool already uses the same two symbolic
+pairs. The harness retains the existing configuration and its separate native
+target authorization; it does not imply equivalence to Bifrost's A-only grant
+or dynamic per-request authorization. The original default Python/Node smoke
+command and limits tests remain unchanged.
+
+The additional required CI phase checks the actual native gateway,
+configured Python decision service and two loopback mocks in a separate
+loopback-only network namespace. It verifies one actual callout and same-response
+proof/selected exact pair, one mapped A inference POST (zero B), the four
+ordered text messages, `.25` temperature, the one unambiguous 37-token cap
+(regardless of the actual OpenAI-compatible cap spelling), a nonstreaming
+response, and exactly one correlated decision trace with the expected first-user
+redaction digest. It checks known synthetic prompt/credential markers against
+raw and decoded values, permits prompts only in the original message field and
+the proper credential only in its singleton authorization header, and retains
+every normalized header occurrence. The valid function-tool control must receive
+the exact pinned native `503 virtual_model_callout_failed` response, the
+specific bounded fresh host log diagnostic (ModelRouting, the false CEL branch's
+`fail()` arity error), and zero new decision/inference POSTs or trace rows. A
+mismatch fails the check; arbitrary 5xx responses are not accepted as a refusal.
+The existing whitelist intentionally excludes tools. At the pinned revision
+[CEL `fail` expects an argument](https://github.com/agentgateway/agentgateway/blob/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/celx/src/general.rs#L359-L361),
+and the [callout request evaluates CEL before networking](https://github.com/agentgateway/agentgateway/blob/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/llm/router_callout.rs#L86-L112).
+The native [fail-closed error maps to HTTP 503](https://github.com/agentgateway/agentgateway/blob/b22a72a024a29699b559ea8df2deb32c7bcb4ccf/crates/agentgateway/src/llm/model_router.rs#L306-L346).
+This is not ideal client 4xx validation, and this test does not normalize status
+or change production CEL, authorization or native handling. No capability
+inference is made from a mock response or an unrelated probe.
+
+**Evidence status:** the [successful hosted pinned v1.8.1 CI run](https://github.com/AnshRoshan/llmrouter/actions/runs/52619303947)
+verified the positive text path: native `max_tokens=37`, exactly one mapped A
+inference POST and zero B. The corrected unsupported-tool control passed the
+exact native 503 response and diagnostic, with zero new decision/inference POSTs
+and unchanged trace bytes, rechecked after host and mock shutdown. This fixture
+does not prove Node golden parity, real provider costs, cache warmth, latency, final client
+delivery, or broader gateway compatibility. No new binary download, credentials,
+or artifact publication is required beyond the existing verified pinned workflow.
+
 ### Why this seam first
 
 The direct HTTP callout is substantially lighter than separate Envoy ExtProc or API-gateway custom plugin servers. Agentgateway's [native virtual models](https://agentgateway.dev/docs/standalone/latest/documentation/llm/virtual-models/) give a supported pre-provider routing hook with fail-closed behavior. Generic Envoy ExtProc can be a later integration, but route cache mutation needs deliberate authorization ordering; Kong and APISIX need additional version-specific plugin/lifecycle proofs. No provider proxy is implemented in this directory.

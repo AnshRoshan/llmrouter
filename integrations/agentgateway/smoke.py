@@ -52,8 +52,8 @@ def loopback_open(req, timeout):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect).open(req, timeout=timeout)
 
 
-def redacted(text):
-    for marker in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER):
+def redacted(text, extra_markers=()):
+    for marker in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER, *extra_markers):
         text = text.replace(marker, "[redacted synthetic marker]")
     return text
 
@@ -209,7 +209,7 @@ def ensure(condition, label):
 
 
 @contextlib.contextmanager
-def gateway(binary, sidecar, a, b, *, target_b_denied=False):
+def gateway(binary, sidecar, a, b, *, target_b_denied=False, extra_log_markers=(), extra_log_check=None):
     with tempfile.TemporaryDirectory(prefix="llmrouter-agentgateway-smoke-") as tmp:
         root = pathlib.Path(tmp)
         config = json.loads((HERE / "config.example.json").read_text())
@@ -236,6 +236,15 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False):
         subprocess.run([str(binary), "--validate-only", "-f", str(cfgpath)], env=env,
                        cwd=tmp, capture_output=True, timeout=10, check=True)
         logpath = root / "gateway.log"
+
+        def read_gateway_log():
+            if not extra_log_markers and extra_log_check is None:
+                return logpath.read_text(errors="replace")  # existing smoke
+            with logpath.open("rb") as stream:
+                raw = stream.read((1 << 20) + 1)
+            ensure(len(raw) <= 1 << 20, "oversized synthetic golden gateway log")
+            return raw.decode("utf-8", errors="replace")
+
         with logpath.open("w") as log:
             proc = subprocess.Popen([str(binary), "-f", str(cfgpath)], env=env, cwd=tmp,
                                     stdout=log, stderr=subprocess.STDOUT)
@@ -255,7 +264,7 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False):
                 yield port
             except BaseException:
                 log.flush()
-                diagnostic = redacted(logpath.read_text(errors="replace"))[-6000:]
+                diagnostic = redacted(read_gateway_log(), extra_log_markers)[-6000:]
                 print("Gateway diagnostics (synthetic markers redacted):", diagnostic, file=sys.stderr)
                 raise
             finally:
@@ -265,9 +274,11 @@ def gateway(binary, sidecar, a, b, *, target_b_denied=False):
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-        logs = logpath.read_text(errors="replace")
-        ensure(all(value not in logs for value in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER)),
+        logs = read_gateway_log()
+        ensure(all(value not in logs for value in (*KEYS.values(), PROMPT_MARKER, HEADER_MARKER, *extra_log_markers)),
                "gateway logs contained synthetic credentials or private prompt marker")
+        if extra_log_check is not None:
+            extra_log_check(logs)
 
 
 def call_sidecar(port, path, payload=None, key=None, timeout=5):
@@ -447,6 +458,19 @@ def smoke(binary):
         print("native target authorization remains authoritative; no synthetic prompt/secret log leakage: PASS")
 
 
+def verify_pinned_binary(binary):
+    """Verify the same immutable official artifact before either smoke mode."""
+    digest = hashlib.sha256()
+    with binary.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    ensure(digest.hexdigest() == "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+           "use the official pinned Agentgateway v1.8.1 Linux amd64 binary")
+    version = json.loads(subprocess.check_output([str(binary), "--version"], text=True, timeout=5))
+    ensure(version["version"] == "1.8.1" and version["git_revision"] == "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
+           "Agentgateway version/commit does not match the pinned release")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agentgateway", type=lambda p: pathlib.Path(p).resolve(), required=True)
@@ -455,15 +479,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     ensure(args.node_sidecar is None or args.node_sidecar.is_file(),
            "no built Node CLI there: run npm ci and npm run build in npm/llmrouter first")
-    digest = hashlib.sha256()
-    with args.agentgateway.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    ensure(digest.hexdigest() == "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
-           "use the official pinned Agentgateway v1.8.1 Linux amd64 binary")
-    version = json.loads(subprocess.check_output([str(args.agentgateway), "--version"], text=True, timeout=5))
-    ensure(version["version"] == "1.8.1" and version["git_revision"] == "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
-           "Agentgateway version/commit does not match the pinned release")
+    verify_pinned_binary(args.agentgateway)
     smoke(args.agentgateway)
     if args.node_sidecar is not None:
         smoke_node(args.agentgateway, args.node_sidecar)
