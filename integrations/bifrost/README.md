@@ -48,6 +48,66 @@ The `smoke_bifrost.py` harness creates disposable local gateway state, a strict 
 
 The same full-host workflow also starts the repository's actual Python CLI (`python -m llmrouter serve`), using the explicit [synthetic fleet](fixtures/local-fleet.json), a private loopback bearer token and `--trace-redact`. It reuses the already-built pinned host/plugin, starting a fresh disposable Bifrost instance for the CLI phase. With one symbolic model shared by two backends and a virtual key permitting only the more expensive B, it requires successful actual CLI capability negotiation plus two real B provider HTTP requests, zero denied A dispatch, and opaque same-session/distinct-request decision trace IDs. An explicit authorized B request must bypass the CLI. With a fresh full grant the real CLI plans A; the mock A returns 503, and the real Bifrost gateway's configured native fallback must serve B. The sidecar trace is compared independently against observed mock provider dispatch and native gateway attribution headers, not treated as execution or final-delivery proof. Trace data is synthetic and redacted. No package installation beyond the Python interpreter, real model credentials, paid traffic, outcome v2 or actual cache/economic/quality claim. All adversarial mock-decision groups remain in the same workflow and host build. Combined phase verification is recorded separately from the earlier mock-decision full-host run.
 
+
+### First shared text-chat golden fixture (#111)
+
+The [versioned synthetic fixture](../fixtures/text-chat-golden-v1.json) freezes
+one portable, nonstreaming text-chat request: four ordered system/user/assistant/user
+messages with literal Unicode, newline, quotes and spacing; temperature .25;
+maximum output 37 tokens; two exact symbolic pairs and an explicit, invented
+fleet. The symbolic pair IDs match Agentgateway's static example pool, but both
+Bifrost native deployments here point only to local OpenAI-compatible mocks.
+The [bounded loader](../fixtures/text_chat_golden.py) checks the fixture envelope,
+strict JSON, text controls, exact pair bindings and the real core fleet parser.
+
+After building the same pinned native host/plugin as above, run the separate
+golden phase (the default smoke command continues to run the existing groups):
+
+```sh
+python -B integrations/bifrost/smoke_bifrost.py \
+  --bifrost /absolute/path/bifrost-http --plugin /absolute/path/llmrouter.so \
+  --golden-text-only
+```
+
+In a fresh fixed synthetic native configuration, with one fake key and endpoint
+per route, retries/fallback/cache disabled, the test verifies:
+
+* Full Bifrost grant: exactly one tapped actual CLI `/decide` POST with the
+  complete text messages and exact allowed pair set, and the proof and selected
+  `gpt-frontier-class/openai` pair from **that same** response. Its request ID
+  agrees with the redacted decision trace; the full synthetic text and stable
+  ASCII marker are checked after decoding trace values as well as on raw bytes.
+  The independently observed mapped A provider makes exactly one inference POST,
+  B zero; the synthetic response and native routing attribution agree with the
+  selected pair. The native VK, raw session and fake provider keys stay out of
+  the tapped decision request/headers, and the provider receives no router token.
+* Full ordered role/content strings at the actual local provider, temperature
+  .25 and `max_completion_tokens:37` (the pinned OpenAI-base converter maps the
+  ingress `max_tokens` name); no streaming execution. The analogous native A-only
+  virtual-key grant excludes B and produces the same one-attempt result.
+* One ordinary function-tool request is refused by the existing text-only alias
+  with the intended native 400 diagnostic and zero new decision/inference POSTs
+  or decision-trace rows. No unsupported capability is added.
+
+The new phase ran locally against the checksum-verified existing Go 1.27.4
+host/plugin built at Bifrost commit `8dd4e5ce78e8571546a0020561ae66b141cc4ceb`
+in a private loopback-only network namespace. The existing pinned full-host
+workflow also invokes this phase explicitly, with no new build dependencies,
+after the older smoke groups; hosted verification is separate and its normal
+runner is not an OS network sandbox. Pure fixture/schema checks run in the
+pinned hook workflow. All observations and credentials are synthetic.
+
+**Adoption status:** only Bifrost's pinned native host has been verified on
+this shared fixture. Agentgateway and LiteLLM have other integration tests,
+but have not yet adopted this fixture; that remains open under #111. The A-only
+grant is a Bifrost-specific control (not equivalent to Agentgateway's static
+pool or SDK-supplied scope). LiteLLM's scoped bridge does not expose arbitrary
+tool-generation kwargs, and future adopters must record declines versus
+not-expressible inputs rather than pretending identical capability. Streaming
+and other request shapes need their own evidence. This is not a final client
+delivery acknowledgement, cache/quality/latency proof, equivalent production
+authorization, or new runtime routing support.
+
 ## Configuration
 
 1. Start the existing Python or Node sidecar on a trusted network, with a randomly generated high-entropy bearer token from your secret manager. For a local development instance, for example, run `python -m llmrouter serve --host 127.0.0.1 --port 8787 --token "$LLMROUTER_TOKEN"`. Consult the sidecar's deployment security (including the visibility of process arguments). Supply the same secret via the **Bifrost process environment**, not JSON. Also provision a **different** private identity key in `LLMROUTER_ID_KEY`: 32 cryptographically random bytes encoded as standard Base64 (for example, generate separately using `openssl rand -base64 32` and keep it in your secret manager). All plugin replicas should use the same identity key for stable opaque namespaces; rotating it resets those namespaces. This key is never sent to the sidecar or used as the sidecar bearer token.
