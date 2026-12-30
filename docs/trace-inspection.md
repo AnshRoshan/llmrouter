@@ -19,7 +19,7 @@ session identifier or tenant ID into a trace you share. Save this as
 ```
 
 A real trace comes from `Router(trace=...)` in Python or
-`llmrouter serve --trace trace.jsonl`; both write the same format, including
+`python -m llmrouter serve --trace trace.jsonl`; both write the same format, including
 rotated `trace.N.jsonl.gz` segments, which the inspector reads oldest-first.
 
 ## 2. Summarize offline
@@ -40,9 +40,11 @@ Use the opaque, non-sensitive request ID you passed per routing invocation
 
 ```bash
 python -m llmrouter trace show trace.jsonl --request-id req-demo-1
-# or by physical event number across segments:
+# or by retained parseable event number across segments:
 python -m llmrouter trace show trace.jsonl --line 1
 ```
+
+`--request-id` returns the first matching retained event, not every event for a request. `--line` is the retained parseable event number across segments, rather than a physical line number (blank or malformed lines are skipped).
 
 ## 4. Export decisions to CSV
 
@@ -69,8 +71,10 @@ in your browser.
 - **Selected route vs actual outcome.** A `decision` row is the router's
   recommendation before execution. What actually served the request —
   retries, fallbacks, final status, billed cost — is known only to the
-  gateway/executor. A decision with no matching usage row may have failed,
-  been sampled out, or never executed; it is not a success and not zero cost.
+  gateway/executor. A retained decision with no matching usage row may not have executed,
+  may have failed, or may lack a correlated usage report. Conversely, a
+  usage row may have no retained decision because decisions were sampled or
+  rotated out. Neither absence proves success or zero cost.
 - **Priced zero vs unknown.** In the fixture above, the first usage row has
   `"cost_usd": 0.0`: an observed, priced zero. The second has
   `"cost_usd": null`: unknown/unpriced. The summary keeps them distinct —
