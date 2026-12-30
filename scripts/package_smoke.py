@@ -123,17 +123,41 @@ def exercise(command: list[str], name: str, root: Path, env: dict[str, str],
 
 
 def single_artifact(folder: Path, pattern: str) -> Path:
-    files = [p for p in folder.glob(pattern) if p.is_file()]
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"expected a real artifact directory: {folder}")
+    files = list(folder.glob(pattern))
     if len(files) != 1:
         raise ValueError(f"expected exactly one {pattern} artifact in {folder}; found {len(files)}")
-    return files[0].resolve(strict=True)
+    artifact = files[0]
+    if artifact.is_symlink() or not artifact.is_file() or artifact.stat().st_size <= 0:
+        raise ValueError(f"expected a nonempty regular {pattern} artifact in {folder}")
+    return artifact.resolve(strict=True)
 
 
 def artifacts_from_root(root: Path) -> tuple[Path, Path]:
-    # The workflow's default `python -m build` builds the wheel from its
-    # newly generated sdist. Require both artifacts, not a stale glob match.
-    single_artifact(root / "python", "*.tar.gz")
-    return single_artifact(root / "python", "*.whl"), single_artifact(root / "node", "*.tgz")
+    # Both workflows build the wheel from their newly generated sdist. Reject
+    # extra entries too: the publisher will receive the entire Python artifact,
+    # not just the wheel selected by the smoke test.
+    python, node = root / "python", root / "node"
+    sdist = single_artifact(python, "*.tar.gz")
+    wheel = single_artifact(python, "*.whl")
+    npm_pkg = single_artifact(node, "*.tgz")
+    if ({entry.name for entry in python.iterdir()} != {sdist.name, wheel.name}
+            or {entry.name for entry in node.iterdir()} != {npm_pkg.name}):
+        raise ValueError("unexpected extra artifact entries")
+    return wheel, npm_pkg
+
+
+def check_artifact_labels(wheel: Path, npm_pkg: Path, python_version: str, npm_version: str) -> None:
+    # Exact inventory already checked; keep each independently versioned
+    # package's filename consistent with its parsed distribution metadata.
+    # The source archive was built and used to build the wheel by the build
+    # job; this name check is not a separate source-install test.
+    sdist = single_artifact(wheel.parent, "*.tar.gz")
+    if (not wheel.name.startswith(f"llmprism-{python_version}-")
+            or sdist.name != f"llmprism-{python_version}.tar.gz"
+            or npm_pkg.name != f"llmprism-{npm_version}.tgz"):
+        raise ValueError("artifact filenames do not match distribution versions")
 
 
 def npm_install_command(npm: str, node: str, *, windows: bool) -> list[str]:
@@ -195,6 +219,8 @@ def main() -> None:
     assert not any(js_meta.get(field) for field in ("dependencies", "optionalDependencies", "peerDependencies")), "unexpected npm runtime dependencies"
     assert py_meta["Name"] == "llmprism" and py_meta["Version"]
     assert js_meta["name"] == "llmprism" and js_meta["version"]
+    if args.artifact_root is not None:
+        check_artifact_labels(wheel, npm_pkg, py_meta["Version"], js_meta["version"])
     print(f"Built wheel: {py_meta['Name']} {py_meta['Version']} ({wheel.name})")
     print(f"Built npm tarball: {js_meta['name']} {js_meta['version']} ({npm_pkg.name})")
     print("Source commit:", os.environ.get("GITHUB_SHA") or

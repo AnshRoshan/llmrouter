@@ -9,7 +9,8 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from package_smoke import TOKEN, artifacts_from_root, installed_node_command, npm_install_command, request
+from package_smoke import (TOKEN, artifacts_from_root, check_artifact_labels,
+                           installed_node_command, npm_install_command, request)
 
 
 class PackageSmokeHelpers(unittest.TestCase):
@@ -21,15 +22,84 @@ class PackageSmokeHelpers(unittest.TestCase):
             wheel = root / "python" / "one.whl"
             sdist = root / "python" / "one.tar.gz"
             npm = root / "node" / "one.tgz"
-            wheel.touch()
-            npm.touch()
+            wheel.write_bytes(b"wheel fixture")
+            npm.write_bytes(b"npm fixture")
             with self.assertRaisesRegex(ValueError, "expected exactly one"):
                 artifacts_from_root(root)
-            sdist.touch()
+            sdist.write_bytes(b"sdist fixture")
             self.assertEqual(artifacts_from_root(root), (wheel.resolve(), npm.resolve()))
             (root / "python" / "second.whl").touch()
             with self.assertRaisesRegex(ValueError, "found 2"):
                 artifacts_from_root(root)
+
+    def make_artifacts(self, root):
+        python, node = root / "python", root / "node"
+        python.mkdir(); node.mkdir()
+        wheel, sdist, npm_pkg = (python / "llmprism-1.2.3rc1-py3-none-any.whl",
+                                python / "llmprism-1.2.3rc1.tar.gz", node / "llmprism-4.5.6-rc.1.tgz")
+        for artifact in (wheel, sdist, npm_pkg):
+            artifact.write_bytes(b"inventory fixture")
+        return wheel, sdist, npm_pkg
+
+    def test_artifact_root_refuses_unconsumed_entries_and_nonregular_matches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wheel, sdist, npm_pkg = self.make_artifacts(root)
+            self.assertEqual(artifacts_from_root(root), (wheel.resolve(), npm_pkg.resolve()))
+            for entry in (wheel.parent / "extra.txt", npm_pkg.parent / "extra.txt"):
+                with self.subTest(entry=entry.name, directory=entry.parent.name):
+                    entry.write_bytes(b"extra file")
+                    with self.assertRaisesRegex(ValueError, "unexpected extra"):
+                        artifacts_from_root(root)
+                    entry.unlink()
+            for path in (wheel, sdist, npm_pkg):
+                with self.subTest(artifact=path.name):
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, "expected exactly one"):
+                        artifacts_from_root(root)
+                    path.mkdir()
+                    with self.assertRaisesRegex(ValueError, "nonempty regular"):
+                        artifacts_from_root(root)
+                    path.rmdir(); path.touch()
+                    with self.assertRaisesRegex(ValueError, "nonempty regular"):
+                        artifacts_from_root(root)
+                    path.write_bytes(b"restored fixture")
+                    extra = path.with_name("extra" + (".tar.gz" if path == sdist else path.suffix))
+                    extra.write_bytes(b"ambiguous fixture")
+                    with self.assertRaisesRegex(ValueError, "found 2"):
+                        artifacts_from_root(root)
+                    extra.unlink()
+            extra_dir = wheel.parent / "subdir"
+            extra_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "unexpected extra"):
+                artifacts_from_root(root)
+
+    @unittest.skipIf(os.name == "nt", "Windows symlink creation requires special privileges")
+    def test_artifact_root_refuses_symlink_files_and_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            wheel, sdist, npm_pkg = self.make_artifacts(root)
+            for artifact in (wheel, sdist, npm_pkg):
+                target = root / "target"
+                artifact.rename(target); artifact.symlink_to(target)
+                with self.assertRaisesRegex(ValueError, "nonempty regular"):
+                    artifacts_from_root(root)
+                artifact.unlink(); target.rename(artifact)
+            target_dir = root / "moved"
+            npm_pkg.parent.rename(target_dir); npm_pkg.parent.symlink_to(target_dir, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "real artifact directory"):
+                artifacts_from_root(root)
+
+    def test_artifact_root_labels_match_independent_versions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wheel, sdist, npm_pkg = self.make_artifacts(Path(folder))
+            check_artifact_labels(wheel, npm_pkg, "1.2.3rc1", "4.5.6-rc.1")
+            for python_version, npm_version in (("1.2.4", "4.5.6-rc.1"), ("1.2.3rc1", "4.5.7")):
+                with self.assertRaisesRegex(ValueError, "distribution versions"):
+                    check_artifact_labels(wheel, npm_pkg, python_version, npm_version)
+            sdist.rename(sdist.with_name("llmprism-1.2.2.tar.gz"))
+            with self.assertRaisesRegex(ValueError, "distribution versions"):
+                check_artifact_labels(wheel, npm_pkg, "1.2.3rc1", "4.5.6-rc.1")
 
     def test_windows_installed_entry_requires_bin_shim_and_js(self):
         with tempfile.TemporaryDirectory(prefix="installed path with spaces ") as folder:
