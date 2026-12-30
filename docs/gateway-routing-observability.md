@@ -150,7 +150,7 @@ should use the availability and coverage metrics rather than treating an
 absent cost sample as zero. For real billed spend and upstream execution
 outcomes, use the gateway's authoritative billing and observability data.
 
-The local JSONL trace and `llmrouter trace` inspector remain available for
+The local JSONL trace and `llmrouter trace` inspector ([trace-inspection.md](trace-inspection.md)) remain available for
 router debugging/training. That legacy trace can contain prompt text and
 free-form reasons; `--trace-redact` hashes its text field but is not a blanket
 PII/secret redactor. Store it only with suitable permissions/retention and do
