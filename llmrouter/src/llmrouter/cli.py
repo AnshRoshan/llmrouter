@@ -891,16 +891,10 @@ def cmd_trace(args: argparse.Namespace) -> int:
             for row in recent:
                 print(json.dumps(row, sort_keys=True))
             return 0
-        # follow: print the existing tail first, then stream live
-        for row in iter_events(path):
-            recent.append(row)
-            if len(recent) > n:
-                recent.pop(0)
-        for row in recent:
-            print(json.dumps(row, sort_keys=True), flush=True)
-        from .traceview import follow_events
+        # Follow from the same cursor used to read the initial retained tail.
+        from .traceview import tail_follow_events
         try:
-            for row in follow_events(path):
+            for row in tail_follow_events(path, n):
                 print(json.dumps(row, sort_keys=True), flush=True)
         except KeyboardInterrupt:
             print("\nstopped")
