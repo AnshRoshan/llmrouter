@@ -17,9 +17,9 @@ import json
 import math
 import os
 import statistics
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, BinaryIO, Iterator, Mapping, Sequence
 
 from .trace import _segment
 
@@ -66,9 +66,7 @@ def _mono(x: float) -> str:
     return f"{x:,.4f}".rstrip("0").rstrip(".")
 
 
-def iter_events(path: str) -> Iterator[dict[str, Any]]:
-    """Yield events oldest-first across contiguous gzipped history segments
-    (highest index = oldest), then the active file."""
+def _history_segments(path: str) -> list[str]:
     segments = []
     i = 1
     # Follow the writer's exact naming contract, including paths without
@@ -77,9 +75,16 @@ def iter_events(path: str) -> Iterator[dict[str, Any]]:
         segments.append(segment)
         i += 1
     segments.reverse()  # highest index (oldest) first
-    sources: Sequence[tuple[str, bool]] = (
-        [(s, True) for s in segments] + [(path, False)]
-    )
+    return segments
+
+
+def iter_events(path: str) -> Iterator[dict[str, Any]]:
+    """Yield events oldest-first across contiguous gzipped history segments
+    (highest index = oldest), then the active file."""
+    yield from _read_segments([(s, True) for s in _history_segments(path)] + [(path, False)])
+
+
+def _read_segments(sources: Sequence[tuple[str, bool]]) -> Iterator[dict[str, Any]]:
     for src, is_gz in sources:
         opener = gzip.open if is_gz else open
         try:
@@ -283,37 +288,81 @@ def find_event(path: str, *, line_no: int | None = None,
     return None
 
 
-def follow_events(path: str, poll_s: float = 0.5) -> Iterator[dict[str, Any]]:
-    """Yield events as they are appended (tail -f). Poll-based and
-    Windows-safe; reopens from the start if the file shrinks or vanishes,
-    which is what rotation looks like to a follower."""
+def _complete_rows(fh: BinaryIO) -> Iterator[dict[str, Any]]:
+    """Read only newline-terminated records, leaving a partial row unread."""
+    while True:
+        pos = fh.tell()
+        line = fh.readline()
+        if not line.endswith(b"\n"):
+            fh.seek(pos)
+            return
+        try:
+            yield json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+
+
+def _follow_active(path: str, poll_s: float, fh: BinaryIO | None = None
+                   ) -> Iterator[dict[str, Any]]:
     import time
 
-    pos = 0
-    fh = None
     try:
         while True:
             try:
                 if fh is None:
-                    fh = open(path, "r", encoding="utf-8")
-                    fh.seek(pos)
-                line = fh.readline()
-                if line:
-                    pos = fh.tell()
-                    line = line.strip()
-                    if line:
-                        try:
-                            yield json.loads(line)
-                        except json.JSONDecodeError:
-                            pass  # torn write; the next line re-syncs
-                    continue
+                    fh = open(path, "rb")
+                yield from _complete_rows(fh)
+                # Drain the old descriptor first. At EOF, check the name,
+                # not just its size: rotation can replace it with a larger file.
+                try:
+                    active = os.stat(path)
+                except FileNotFoundError:
+                    # Keep the old descriptor until its replacement appears.
+                    pass
+                else:
+                    if (not os.path.samestat(active, os.fstat(fh.fileno()))
+                            or active.st_size < fh.tell()):
+                        fh.close()
+                        fh = None
+                        continue
             except OSError:
-                # rotation removed the active file: reopen and re-read from 0
                 if fh is not None:
                     fh.close()
                     fh = None
-                pos = 0
             time.sleep(poll_s)
+    finally:
+        if fh is not None:
+            fh.close()
+
+
+def follow_events(path: str, poll_s: float = 0.5) -> Iterator[dict[str, Any]]:
+    """Follow the active file from byte zero, reopening on observed rotation.
+
+    This is best effort: multiple rotations between polls or a truncate and
+    regrow past the old offset can lose records.
+    """
+    yield from _follow_active(path, poll_s)
+
+
+def tail_follow_events(path: str, n: int, poll_s: float = 0.5
+                       ) -> Iterator[dict[str, Any]]:
+    """Yield the retained tail once, then follow from the same active cursor.
+
+    Archive enumeration is best effort during concurrent rotation.
+    """
+    recent = deque(_read_segments([(s, True) for s in _history_segments(path)]),
+                   maxlen=max(1, n))
+    fh = None
+    try:
+        try:
+            fh = open(path, "rb")
+            recent.extend(_complete_rows(fh))
+        except OSError:
+            if fh is not None:
+                fh.close()
+                fh = None
+        yield from recent
+        yield from _follow_active(path, poll_s, fh)
     finally:
         if fh is not None:
             fh.close()
