@@ -62,6 +62,10 @@ jobs:
           go vet -mod=readonly ./...
           python -c 'import ast; ast.parse(open("smoke_bifrost.py").read())'
           python -B -m unittest discover -s ../fixtures -p 'test_text_chat_golden.py' -v
+      - name: Verify offline telemetry and causal latency controls
+        run: |
+          python -B telemetry_smoke.py --self-test
+          python -B telemetry_smoke.py --self-test --latency-attribution
       - name: Compile shared object (schema compatibility, not runtime deployment)
         env:
           CGO_ENABLED: '1'
