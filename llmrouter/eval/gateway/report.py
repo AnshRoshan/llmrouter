@@ -214,7 +214,10 @@ def read_jsonl(lines: Iterable[str]) -> Iterable[Record]:
 
 
 def _ratio(numerator: float, denominator: float) -> float | None:
-    return numerator / denominator if denominator else None
+    if not denominator:
+        return None
+    value = numerator / denominator
+    return value if math.isfinite(value) else None
 
 
 def _distribution(numbers: list[float], total: int) -> Record:
