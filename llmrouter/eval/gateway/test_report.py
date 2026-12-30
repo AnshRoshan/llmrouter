@@ -5,6 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 from itertools import product
 import json
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -46,6 +47,49 @@ class GatewayReportTest(unittest.TestCase):
         self.assertTrue(cost["full_cohort_comparable"])
         self.assertEqual(comparison["quality_by_same_metric"]["rubric-v1"]["mean_delta"], -.25)
         self.assertEqual(comparison["timing_ms_delta"]["latency_ms"]["p95"], -20)
+
+    def test_paired_savings_overflow_does_not_lose_priced_coverage(self):
+        cases = (
+            (5e-324, 1.0, None),
+            (1.0, 5e-324, 100.0),
+            (5e-324, 5e-324, 0.0),
+            (5e-324, 0.0, 100.0),
+            (0.0, 1.0, None),
+            (1e-300, 1.0, -100.0 / 1e-300),
+            (.02, .01, 50.0),
+        )
+        rows = []
+        for index, (native, sidecar, expected) in enumerate(cases):
+            # Separate experiments avoid aggregation masking the extreme pair.
+            experiment = f"extreme-{index}"
+            pair = (
+                raw(experiment_id=experiment, cost={"source": "fixture", "usd": native}),
+                raw("sidecar", experiment_id=experiment, cost={"source": "fixture", "usd": sidecar}),
+            )
+            rows.extend(pair)
+            with self.subTest(native=native, sidecar=sidecar):
+                [group] = run(*pair)
+                comparison = group["paired_comparison"]
+                cost = comparison["cost_by_same_source"]["fixture"]
+                self.assertTrue(comparison["complete_pair_coverage"])
+                self.assertEqual(comparison["matched_cases"], 1)
+                self.assertEqual(cost["paired_costs"], 1)
+                self.assertEqual(cost["missing_or_different_source"], 0)
+                self.assertTrue(cost["full_cohort_comparable"])
+                self.assertEqual(cost["native_observed_total_usd"], native)
+                self.assertEqual(cost["sidecar_observed_total_usd"], sidecar)
+                self.assertEqual(cost["sidecar_minus_native_usd"], sidecar - native)
+                self.assertEqual(cost["paired_subset_savings_pct"], expected)
+
+        # Real offline CLI, using precisely those validated observations.
+        result = subprocess.run(
+            [sys.executable, "-B", subject.__file__, "-"],
+            input="\n".join(json.dumps(row) for row in rows),
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(json.loads(result.stdout), subject.report(subject.validate(row) for row in rows))
 
     def test_unknown_is_not_zero_or_success(self):
         [group] = run(

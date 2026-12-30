@@ -276,7 +276,10 @@ same group. Report shows unmatched cases, metric coverage, nulls for unavailable
 metrics, and separate observed cost/usage by source. It does not manufacture
 a full-cohort result from missing prices: `usd_per_successful_request` appears
 only when every request has cost from one source, and paired cost deltas/savings
-refer to the subset with prices of the same source in both arms. Consider
+refer to the subset with prices of the same source in both arms. A paired
+savings percentage can be null even with complete priced coverage if the
+baseline is zero or the percentage is too large to represent as a finite
+number. The observed totals, dollar delta and coverage remain available. Consider
 `full_cohort_comparable`, success counts, label coverage, and missing prices
 before drawing conclusions. Quality comparisons only pair scores with the same
 metric ID; the exporter must guarantee equal rubrics. There is no automatic
