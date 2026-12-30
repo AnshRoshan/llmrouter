@@ -41,7 +41,7 @@ jobs:
         with:
           python-version: '3.13'
       - run: python -m pip install build twine
-      - run: python -m build --wheel --sdist
+      - run: python -m build
         working-directory: llmrouter
       - run: python -m twine check llmrouter/dist/*
       - name: Install and test the built distribution
@@ -84,9 +84,38 @@ jobs:
           path: npm/llmrouter/llmprism-*.tgz
           if-no-files-found: error
 
+  verify-artifacts:
+    needs: [build-python, build-npm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmprism-python
+          path: ${{ runner.temp }}/release-smoke/python
+      - uses: actions/download-artifact@v4
+        with:
+          name: llmprism-npm
+          path: ${{ runner.temp }}/release-smoke/node
+      - name: Smoke-test the exact downloaded packages without publishing
+        env:
+          ARTIFACT_ROOT: ${{ runner.temp }}/release-smoke
+        run: python scripts/package_smoke.py --artifact-root "$ARTIFACT_ROOT" --fleet docs/fleet-config.example.json
+
   publish-pypi:
     if: github.ref == 'refs/heads/main' && (inputs.target == 'pypi' || inputs.target == 'both')
-    needs: [build-python, build-npm]
+    needs: [build-python, build-npm, verify-artifacts]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -103,7 +132,7 @@ jobs:
 
   publish-npm:
     if: github.ref == 'refs/heads/main' && (inputs.target == 'npm' || inputs.target == 'both')
-    needs: [build-python, build-npm]
+    needs: [build-python, build-npm, verify-artifacts]
     runs-on: ubuntu-latest
     environment: release
     permissions:
