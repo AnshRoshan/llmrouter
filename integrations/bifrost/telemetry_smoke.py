@@ -7,6 +7,7 @@ import argparse
 import base64
 import contextlib
 from decimal import Decimal, InvalidOperation
+from email.message import Message
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -162,6 +164,180 @@ def parser_checks():
     return len(bad)
 
 
+
+# The optional causal counterexample is not a timing benchmark. Hold A's
+# failure before any bytes are written, then bound the entire remaining request
+# (including B) by the same local monotonic clock. Header precision is 1 us.
+HOLD_A_SECONDS = 1.0
+HEADER_NAMES = ("x-bifrost-upstream-latency-ms", "x-bifrost-routing-info-provider",
+                "x-bifrost-routing-info-model", "x-bifrost-routing-info-is-fallback",
+                "x-bifrost-fallback-index")
+
+
+class LatencyAttributionInconclusive(ValueError):
+    """The measured interval separated neither possible interpretation."""
+
+
+def unique_response_headers(headers):
+    result = {}
+    for name in HEADER_NAMES:
+        values = headers.get_all(name, [])
+        require(len(values) == 1)
+        result[name] = values[0]
+    return result
+
+
+def causal_latency_evidence(headers, start, entered, released, b_arrival, end):
+    require(headers["x-bifrost-routing-info-provider"] == "mock-b"
+            and headers["x-bifrost-routing-info-model"] == smoke.MODEL
+            and headers["x-bifrost-routing-info-is-fallback"].lower() == "true"
+            and headers["x-bifrost-fallback-index"] == "1")
+    value = headers["x-bifrost-upstream-latency-ms"]
+    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,7})\.[0-9]{3}", value) is not None)
+    whole, fraction = value.split(".")
+    reported_ns = int(whole) * 1_000_000 + int(fraction) * 1000
+    require(all(type(point) is int for point in (start, entered, released, b_arrival, end))
+            and 0 <= start <= entered < released <= b_arrival <= end)
+    held_ns, tail_ns = released - entered, end - released
+    require(held_ns >= int(HOLD_A_SECONDS * 1_000_000_000))
+    require(reported_ns + 1000 >= held_ns and reported_ns <= end - start + 1000)
+    # B cannot have begun before A's failed response was sent in this pinned
+    # sequential fallback. Even the full post-release client-side interval is
+    # shorter than the header. No B elapsed-time estimate is inferred.
+    if reported_ns - 1000 <= tail_ns:
+        raise LatencyAttributionInconclusive()
+    return {"failed_a_gate_us_lower_bound": held_ns // 1000,
+            "post_release_interval_us_upper_bound": (tail_ns + 999) // 1000,
+            "request_wide_upstream_header_us": reported_ns // 1000}
+
+
+def latency_boundary_checks():
+    headers = Message()
+    for name, value in zip(HEADER_NAMES, ("1005.000", "mock-b", smoke.MODEL, "true", "1")):
+        headers[name] = value
+    h = unique_response_headers(headers)
+    times = (0, 10_000_000, 1_010_000_000, 1_012_000_000, 1_020_000_000)
+    require(causal_latency_evidence(h, *times) == {
+        "failed_a_gate_us_lower_bound": 1_000_000,
+        "post_release_interval_us_upper_bound": 10_000,
+        "request_wide_upstream_header_us": 1_005_000})
+    bad = [(dict(h, **{HEADER_NAMES[0]: value}), times) for value in
+           ("NaN", "inf", "-1.000", "1e3", "1000.0", "0001.000", "999999999.000", "0.001", "1020.002")]
+    bad += [(dict(h, **{HEADER_NAMES[1]: "mock-a"}), times),
+            (dict(h, **{HEADER_NAMES[4]: "0"}), times),
+            (h, (0, 10_000_000, 1_010_000_000, 1_009_000_000, 1_020_000_000)),
+            (h, (0, 10_000_000, 1_009_000_000, 1_012_000_000, 1_020_000_000))]
+    for candidate, moments in bad:
+        try:
+            causal_latency_evidence(candidate, *moments)
+        except ValueError as error:
+            require(not isinstance(error, LatencyAttributionInconclusive))
+        else:
+            raise ValueError("invalid synthetic latency control accepted")
+    try:
+        causal_latency_evidence(h, *times[:-1], 2_100_000_000)
+    except LatencyAttributionInconclusive:
+        pass
+    else:
+        raise ValueError("ambiguous timing evidence accepted")
+    headers[HEADER_NAMES[0].upper()] = "1005.000"
+    missing = Message()
+    for name in HEADER_NAMES[1:]:
+        missing[name] = h[name]
+    for invalid in (headers, missing):
+        try:
+            unique_response_headers(invalid)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("invalid synthetic latency header set accepted")
+    return len(bad) + 3
+
+
+class FailureGate:
+    """Only in opt-in synthetic run; no modification of the shared mock handler."""
+    def __init__(self, a, b):
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.a_arrivals = self.a_count = self.b_count = 0
+        self.entered_ns = self.released_ns = self.b_arrival_ns = None
+        self.response = None
+        gate = self
+
+        class DelayedA(smoke.Handler):
+            def do_POST(self):
+                with gate.lock:
+                    gate.a_arrivals += 1
+                return super().do_POST()
+
+            def send_raw(self, data, code=200, headers=None):
+                if self.command == "POST" and code == 503:
+                    with gate.lock:
+                        gate.a_count += 1
+                        first = gate.a_count == 1
+                    if first:
+                        gate.entered_ns = time.monotonic_ns()
+                        gate.entered.set()
+                        if not gate.release.wait(4):
+                            return  # bounded abort; the witness cannot pass
+                        gate.released_ns = time.monotonic_ns()
+                return super().send_raw(data, code, headers)
+
+        class ObservedB(smoke.Handler):
+            def do_POST(self):
+                with gate.lock:
+                    gate.b_count += 1
+                    if gate.b_count == 1:
+                        gate.b_arrival_ns = time.monotonic_ns()
+                return super().do_POST()
+
+        # These are new, private mock servers, before the host starts.
+        a.RequestHandlerClass, b.RequestHandlerClass = DelayedA, ObservedB
+        self.a, self.b = a, b
+
+    def require_counts(self, expected_b):
+        with self.lock:
+            require((self.a_arrivals, self.a_count, self.b_count) == (1, 1, expected_b))
+        require((self.a.post_arrivals, self.b.post_arrivals) == (1, expected_b))
+
+    def request(self, port, messages):
+        def work():
+            try:
+                body = json.dumps({"model": "llmrouter-auto", "messages": messages, "stream": False}).encode()
+                request = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body,
+                    headers={"Content-Type": "application/json", "x-bf-vk": smoke.VK_FULL, "x-bf-session-id": SESSION})
+                start = time.monotonic_ns()
+                with smoke.OPEN_LOCAL.open(request, timeout=12) as response:
+                    raw = response.read(MAX_BYTES + 1)
+                    require(len(raw) <= MAX_BYTES)
+                    headers = unique_response_headers(response.headers)
+                    self.response = (response.status, raw.decode("utf-8", errors="strict"), headers,
+                                     start, time.monotonic_ns())
+            except urllib.error.HTTPError as error:
+                error.close()
+            except Exception:
+                pass  # no raw response or exception text traverses thread boundary
+            finally:
+                self.done.set()
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        try:
+            require(self.entered.wait(4) and not self.done.is_set())
+            self.require_counts(0)
+            require(not self.done.wait(HOLD_A_SECONDS))
+            self.require_counts(0)
+        finally:
+            self.release.set()
+            worker.join(timeout=13)
+        require(not worker.is_alive() and self.response is not None)
+        self.require_counts(1)
+        status, body, headers, start, end = self.response
+        proof = causal_latency_evidence(headers, start, self.entered_ns, self.released_ns, self.b_arrival_ns, end)
+        return status, body, headers, proof
+
+
 def scrape(port, headers):
     # Existing opener refuses redirects and ambient proxies; endpoint is literal loopback.
     request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics", headers={
@@ -218,7 +394,7 @@ def config_for(root, endpoint, plugin, a, b):
                                 "provider": "mock-" + suffix, "model": smoke.MODEL} for suffix in ("a", "b")]}}]}
 
 
-def native_checks(port, trace, side, a, b):
+def native_checks(port, trace, side, a, b, gate=None):
     # A legitimate synthetic operator setup-lock credential, separate from inference VKs.
     for headers, status in (({}, 401), ({"X-Bifrost-Setup-Token": "wrong-synthetic-token"}, 403),
                             ({"x-bf-vk": smoke.VK_FULL}, 401)):
@@ -226,7 +402,10 @@ def native_checks(port, trace, side, a, b):
     baseline, _ = authorized_scrape(port)
     require(not baseline and (side.post_arrivals, a.post_arrivals, b.post_arrivals) == (0, 0, 0))
     messages = [{"role": "system", "content": MARKER}, {"role": "user", "content": "fallback"}]
-    status, body, headers = smoke.req(port, messages, session=SESSION, metadata=True)
+    if gate is None:
+        status, body, headers = smoke.req(port, messages, session=SESSION, metadata=True)
+    else:
+        status, body, headers, timing = gate.request(port, messages)
     result = smoke.fixture_json(body)
     require(status == 200 and result["choices"][0]["message"]["content"] == "mock-b")
     require(headers.get("x-bifrost-routing-info-provider") == "mock-b"
@@ -270,9 +449,12 @@ def native_checks(port, trace, side, a, b):
     require(authorized_scrape(port) == (actual, privacy))
     require((side.post_arrivals, a.post_arrivals, b.post_arrivals) == (1, 1, 1)
             and bounded_bytes(trace) == trace_before)
-    return {"authorized_scrape": 200, "management_denials": [401, 403, 401], "raw_mock_posts": [1, 1],
-            "upstream_statuses": [503, 200], "planned_decisions": 1, "mock_usage": usage,
-            "aggregates": actual, "synthetic_identifier_categories": privacy, "synthetic_markers_absent": True}, trace_before
+    report = {"authorized_scrape": 200, "management_denials": [401, 403, 401], "raw_mock_posts": [1, 1],
+              "upstream_statuses": [503, 200], "planned_decisions": 1, "mock_usage": usage,
+              "aggregates": actual, "synthetic_identifier_categories": privacy, "synthetic_markers_absent": True}
+    if gate is not None:
+        report["latency_attribution"] = timing
+    return report, trace_before
 
 
 def require_loopback_only():
@@ -285,10 +467,11 @@ def require_loopback_only():
         require(all(line.split()[-1] == "lo" for line in ipv6_routes.read_text().splitlines() if line.strip()))
 
 
-def run_native(binary, plugin):
+def run_native(binary, plugin, *, latency_attribution=False):
     with contextlib.ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="bifrost-telemetry-smoke-")))
         a, b = (stack.enter_context(smoke.mock(kind)) for kind in ("mock-a", "mock-b"))
+        gate = FailureGate(a, b) if latency_attribution else None
         endpoint, trace = stack.enter_context(smoke.actual_cli(root))
         side = stack.enter_context(smoke.mock("sidecar", forward_endpoint=endpoint, capture_forwarded=True))
         config = config_for(root, smoke.url(side) + "/decide", plugin, a, b)
@@ -311,7 +494,7 @@ def run_native(binary, plugin):
                     time.sleep(.2)
             else:
                 raise TimeoutError("synthetic native host startup timed out")
-            report, trace_before = native_checks(port, trace, side, a, b)
+            report, trace_before = native_checks(port, trace, side, a, b, gate)
         finally:
             child.terminate()
             try:
@@ -320,6 +503,8 @@ def run_native(binary, plugin):
                 child.kill(); child.wait(timeout=5)
         require((side.post_arrivals, a.post_arrivals, b.post_arrivals) == (1, 1, 1)
                 and bounded_bytes(trace) == trace_before)
+        if gate is not None:
+            gate.require_counts(1)
     return report
 
 
@@ -328,15 +513,20 @@ def main():
         raise SystemExit("Run verification without Python optimization")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--latency-attribution", action="store_true",
+                        help="also verify the causal failed-A delay in the winning-B response header (#122)")
     for component in ("bifrost", "plugin"):
         parser.add_argument("--" + component, type=Path)
         parser.add_argument("--" + component + "-sha256")
     args = parser.parse_args()
     controls = parser_checks()
+    latency_controls = latency_boundary_checks() if args.latency_attribution else 0
     if args.self_test:
         if any((args.bifrost, args.plugin, args.bifrost_sha256, args.plugin_sha256)):
             parser.error("use only --self-test for offline verifier controls")
         print(f"bounded synthetic metric verifier: {controls} invalid controls refused: PASS")
+        if latency_controls:
+            print(f"causal latency attribution verifier: {latency_controls} invalid/ambiguous controls refused: PASS")
         return
     if not all((args.bifrost, args.plugin, args.bifrost_sha256, args.plugin_sha256)):
         parser.error("supply both ABI-matched pinned binaries and their independently recorded SHA-256 digests")
@@ -359,7 +549,9 @@ def main():
         # Existing local mock helpers may print native diagnostics on error.
         # Suppress them for this management-plane fixture, even though synthetic.
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-            report = run_native(binary, plugin)
+            report = run_native(binary, plugin, latency_attribution=args.latency_attribution)
+    except LatencyAttributionInconclusive:
+        raise SystemExit("synthetic latency attribution inconclusive: post-release interval too long to distinguish the header") from None
     except Exception as error:
         # Report only fixture line number, never exception text, values or raw logs.
         tb, line = error.__traceback__, 0

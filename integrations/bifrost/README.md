@@ -180,6 +180,42 @@ complete per-attempt attribution or final delivery. This fixture proves neither
 real provider performance nor safe raw OpenTelemetry/logging export or a general
 native-to-sidecar correlation contract. See the separate #73 final-delivery gate.
 
+### Optional causal latency-attribution witness (#122)
+
+Add `--latency-attribution` to the same pinned, hash-checked, isolated native
+command above. This retains the exact A503/B200 fallback and scrape/trace
+proof, but gates A's synthetic failure before sending any response bytes.
+The gate holds for one second, with B's incoming POST count still zero. The
+one successful B response names B and fallback index 1, yet its
+`x-bifrost-upstream-latency-ms` header includes the held A interval. A single
+local monotonic clock bounds the gate and the **whole interval from releasing
+A to reading the buffered response**. The header must cover the A hold and
+exceed that entire latter interval, allowing for its 1 µs rounding precision.
+This is a causal exclusion, not a target for B's speed; if the latter interval
+is too long to distinguish the possibilities, the witness is inconclusive
+(exit nonzero, no success report). No exact wall-clock latency, throughput or
+inter-run speedup is asserted. The script adds only synthetic timing bounds to
+the normal summary, never raw response metadata.
+
+The [pinned transport](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/transports/bifrost-http/lib/responseheaders.go#L378-L389)
+reads the [whole-request upstream accumulator](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/schemas/upstreamlatency.go#L10-L28),
+so attaching that header to the winning exact pair would charge earlier
+failed-route time to it. The separately exposed
+[`GetAttemptWindow`](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/schemas/upstreamlatency.go#L69-L133)
+marks logical attempts using wall-clock start nanoseconds; its queue-wait zero
+can also mean no dequeue. Neither establishes the trusted comparable monotonic
+completed-single-pair timing contract in [#122's SDK](../../docs/trusted-latency-snapshot.md).
+A separate trusted, generation-bound host seam is still needed. This synthetic
+negative control is not a latency collector, cache/queue proof, provider retry
+measurement, or final-delivery acknowledgement. It changes neither the default
+smoke nor the original optional telemetry witness.
+
+The arithmetic and strict response-header controls also run without binaries:
+
+```sh
+python3 -B integrations/bifrost/telemetry_smoke.py --self-test --latency-attribution
+```
+
 ## Configuration
 
 1. Start the existing Python or Node sidecar on a trusted network, with a randomly generated high-entropy bearer token from your secret manager. For a local development instance, for example, run `python -m llmrouter serve --host 127.0.0.1 --port 8787 --token "$LLMROUTER_TOKEN"`. Consult the sidecar's deployment security (including the visibility of process arguments). Supply the same secret via the **Bifrost process environment**, not JSON. Also provision a **different** private identity key in `LLMROUTER_ID_KEY`: 32 cryptographically random bytes encoded as standard Base64 (for example, generate separately using `openssl rand -base64 32` and keep it in your secret manager). All plugin replicas should use the same identity key for stable opaque namespaces; rotating it resets those namespaces. This key is never sent to the sidecar or used as the sidecar bearer token.
