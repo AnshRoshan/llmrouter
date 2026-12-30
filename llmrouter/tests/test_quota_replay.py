@@ -30,19 +30,51 @@ class TestQuotaReplay(unittest.TestCase):
         path.write_text(json.dumps(data), encoding="utf-8")
         return path
 
-    def test_three_matched_tariffs_include_neutral_and_adverse_results(self):
-        report = self.cli()
-        self.assertEqual(report["evidence"], "simulated")
-        self.assertEqual(report["units"], "fixture units only")
-        self.assertEqual(report["oracle"], {"scenario": "reference", "matched": True, "mismatches": []})
-        self.assertEqual({k: [p["totalCost"] for p in v] for k, v in report["scenarios"].items()},
-                         {"reference": [4, 6], "equal-price": [10, 10], "expensive-primary": [13, 12]})
-        for cases in report["scenarios"].values():
-            for case in cases:
-                self.assertEqual((case["successfulTurns"], case["totalTurns"], case["taskSucceeded"]), (5, 5, True))
-                self.assertEqual(case["costPerSuccessfulTask"], case["totalCost"])
-                self.assertEqual([(a["route"], a["outcome"]) for a in case["turns"][2]["attempts"]],
-                                 [("A", "quota_rejection"), ("B", "served")])
+    def test_five_turn_reset_timing_and_tariff_matrix(self):
+        # The same five-turn cohort: a reset before turn 6 is outside the
+        # observation horizon, so the custom workload has no in-window reset.
+        matrix = {
+            4: ("AABAA", {"reference": [2, 6], "equal-price": [10, 10], "expensive-primary": [14, 12]}),
+            5: ("AABBA", {"reference": [4, 6], "equal-price": [10, 10], "expensive-primary": [13, 12]}),
+            6: ("AABBB", {"reference": [6, 6], "equal-price": [10, 10], "expensive-primary": [12, 12]}),
+        }
+        for reset, (switch_path, totals) in matrix.items():
+            with self.subTest(reset_before=reset):
+                work = json.loads(WORK.read_text(encoding="utf-8"))
+                if reset == 4:
+                    work["events"][1]["turn"] = 4
+                elif reset == 6:
+                    work["events"] = [e for e in work["events"] if e["event"] != "quota_reset"]
+                report = self.cli() if reset == 5 else self.cli("--workload", self.temporary_json(work))
+                self.assertEqual(report["evidence"], "simulated")
+                self.assertEqual(report["units"], "fixture units only")
+                self.assertEqual(report["workloadDeclaration"], work)
+                if reset == 5:
+                    self.assertEqual(report["oracle"], {"scenario": "reference", "matched": True, "mismatches": []})
+                else:
+                    self.assertIsNone(report["oracle"])
+                self.assertEqual({k: [p["totalCost"] for p in v] for k, v in report["scenarios"].items()}, totals)
+                for tariff, cases in report["scenarios"].items():
+                    self.assertEqual([c["policy"] for c in cases], ["switch_back", "sticky"])
+                    for case, path in zip(cases, (switch_path, "AABBB")):
+                        with self.subTest(tariff=tariff, policy=case["policy"]):
+                            rows = case["turns"]
+                            self.assertEqual((case["successfulTurns"], case["totalTurns"], case["taskSucceeded"]), (5, 5, True))
+                            self.assertEqual(case["costPerSuccessfulTask"], case["totalCost"])
+                            self.assertEqual([r["turn"] for r in rows], list(range(1, 6)))
+                            self.assertEqual([r["served"] for r in rows], list(path))
+                            self.assertEqual(sum(len(r["attempts"]) for r in rows), 6)
+                            for turn, (row, served) in enumerate(zip(rows, path), 1):
+                                eligible = ["A", "B"] if turn <= 3 or turn >= reset else ["B"]
+                                self.assertEqual(row["eligible"], eligible)
+                                self.assertTrue(row["success"])
+                                self.assertEqual(row["selected"], "A" if turn == 3 else served)
+                                attempts = [{"route": served, "outcome": "served",
+                                             "cost": work["tariffs"][tariff][served]}]
+                                if turn == 3:
+                                    attempts.insert(0, {"route": "A", "outcome": "quota_rejection", "cost": 0})
+                                self.assertEqual(row["attempts"], attempts)
+                                self.assertEqual(row["cost"], sum(a["cost"] for a in attempts))
 
     def test_report_embeds_exact_validated_workload(self):
         built_in = self.cli()
@@ -100,6 +132,7 @@ class TestQuotaReplay(unittest.TestCase):
                        lambda w: w["tariffs"]["reference"].update(B=False),
                        lambda w: w["events"].append(w["events"][0]),
                        lambda w: w["events"][0].update(when="before_selection"),
+                       lambda w: w["events"][1].update(turn=6),
                        lambda w: w.update(cases=[])):
             with self.subTest(change=change):
                 work = json.loads(WORK.read_text(encoding="utf-8"))
