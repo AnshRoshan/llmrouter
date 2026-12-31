@@ -148,6 +148,7 @@ jobs:
           python llmrouter/scripts/session_snapshot_deadline_parity.py
           python llmrouter/scripts/pair_tariff_parity.py
           python llmrouter/scripts/pair_latency_parity.py
+          python llmrouter/scripts/structured_capability_preflight_parity.py
           python llmrouter/scripts/trace_rotation_parity.py
       - name: deployed playground engine freshness
         id: playground

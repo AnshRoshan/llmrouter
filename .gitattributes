@@ -18,3 +18,7 @@ docs/cache-contract.example.json text eol=lf
 
 # Fixed declared tariff usage walkthrough pins exact bytes.
 docs/tariff-usage.example.json text eol=lf
+
+# Structured capability preflight walkthrough pins exact declaration bytes.
+integrations/fixtures/structured-capabilities.synthetic.json text eol=lf
+integrations/fixtures/structured-pairs.synthetic.json text eol=lf
