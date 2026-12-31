@@ -214,6 +214,48 @@ decoded JSON keys are checked. Keep reports local: they contain symbolic pair
 IDs and opaque binding references; do not embed raw credentials, prompts,
 provider keys or session identifiers in those labels.
 
+### Optional declared-attempt deadline diagnostic
+
+A successful-attempt p50 is conditional on known-duration successes: it does
+not describe how often attempts succeed promptly, and the minimum sample
+floor is not a reliability measure. To inspect this gap, append
+`--deadline-ms 250` to the preceding command. The optional
+`deadline_diagnostics` is separate from the snapshot and does not change
+eligibility, coverage, freshness, p50, scoring, status or exit code.
+
+For each independently declared exact pair, the denominator is **all unique
+physical attempts declared in this validated batch**, after deduplication,
+not just known-duration successes:
+
+- Known timely success: succeeded with known elapsed milliseconds at or
+  below the threshold (inclusive, using the declared floored integer
+  duration).
+- Known not timely success: failed at any duration, or any outcome with a
+  known duration greater than the threshold. An unknown outcome that is
+  already late cannot be a timely success.
+- Unknown timely success: neither of the preceding cases, such as success
+  with missing duration, or unknown outcome at an otherwise timely duration
+  or no duration.
+
+The lower possible timely-success count is the known timely-success count;
+the upper adds all unknowns. Each fraction is an exact
+`{"numerator": count, "denominator": declared_unique_attempt_count}` object,
+not a rounded percentage. An empty/missing pair has zero declared attempts
+and null fractions, not 0% timely success. The threshold is an integer
+0–3,600,000 ms. Counts and fractions describe the reported finite cohort,
+including historical expired/undersampled batches with no valid snapshot;
+they neither refresh data nor make unknown or unrecorded attempts observed.
+
+For example, in an invented ten-attempt cohort for each pair, A has three
+100 ms successes, six failures and one unknown outcome with duration 200 ms;
+B has nine 240 ms successes and one failure. A's p50 is faster (100 vs
+240 ms), yet its possible timely-success fraction at 250 ms is only
+3/10–4/10, versus B's 9/10–9/10. This arithmetic is not a confidence
+interval, population estimate, production reliability claim, task completion
+rate or customer SLO. The input may omit attempts, and the host must establish
+its own evidence completeness and comparability; no route recommendation can
+be inferred or automatically enforced by the diagnostic.
+
 A trusted host would still have to independently verify the original trust
 and current request/session context, bind its actual eligible grant, and pass
 only the snapshot to the already existing detached SDK method with its own

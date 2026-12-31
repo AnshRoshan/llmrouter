@@ -78,7 +78,36 @@ def bounded_list(value):
     return value
 
 
-def reduce(expected_raw, timings_raw, now_ms):
+def deadline_bucket(outcome, elapsed, deadline):
+    """Classify declared integer duration and outcome, not a customer SLO."""
+    if outcome == "failed" or (elapsed is not None and elapsed > deadline):
+        return "known_not_timely_success"
+    if outcome == "succeeded" and elapsed is not None:
+        return "known_timely_success"
+    return "unknown_timely_success"
+
+
+def deadline_row(key, counts):
+    timely = counts["known_timely_success"]
+    not_timely = counts["known_not_timely_success"]
+    unknown = counts["unknown_timely_success"]
+    denominator = timely + not_timely + unknown
+    return {
+        "model_id": key[0], "backend_id": key[1], **counts,
+        "declared_unique_attempt_count": denominator,
+        "possible_timely_success_count_lower": timely,
+        "possible_timely_success_count_upper": timely + unknown,
+        # Exact rational fractions; a missing pair has no observed denominator.
+        "possible_timely_success_fraction_lower": (
+            {"numerator": timely, "denominator": denominator} if denominator else None),
+        "possible_timely_success_fraction_upper": (
+            {"numerator": timely + unknown, "denominator": denominator} if denominator else None),
+    }
+
+
+def reduce(expected_raw, timings_raw, now_ms, *, deadline_ms=None):
+    if deadline_ms is not None:
+        integer(deadline_ms, 0, MAX_DURATION)
     now = integer(now_ms, 0, MAX_MS)
     expected = exact_obj(strict_json(expected_raw), (
         "schema", *BINDINGS, *WINDOW, "measurement_boundary", "max_age_ms",
@@ -123,6 +152,9 @@ def reduce(expected_raw, timings_raw, now_ms):
     replay_count = 0
     counts = {key: {"failed": 0, "unknown_outcome": 0, "unknown_success_duration": 0}
               for key in allowed}
+    deadline_counts = None if deadline_ms is None else {
+        key: {"known_timely_success": 0, "known_not_timely_success": 0,
+              "unknown_timely_success": 0} for key in allowed}
     for raw in bounded_list(timings["attempts"]):
         row = exact_obj(raw, (*PAIR, "attempt_ref", "completion_ms", "elapsed_ms", "outcome"))
         key = pair(row)
@@ -143,6 +175,8 @@ def reduce(expected_raw, timings_raw, now_ms):
             replay_count += 1
             continue
         seen[ref] = attempt
+        if deadline_counts is not None:
+            deadline_counts[key][deadline_bucket(outcome, elapsed, deadline_ms)] += 1
         if outcome == "failed":
             counts[key]["failed"] += 1
         elif outcome == "unknown":
@@ -175,7 +209,7 @@ def reduce(expected_raw, timings_raw, now_ms):
                     **{k: expected[k] for k in BINDINGS[:5]},
                     "window_start_ms": start, "window_end_ms": end,
                     "accepted_at_ms": accepted, "rows": rows}
-    return {
+    report = {
         "schema": REPORT, "scope": "offline_declared_timings_not_authentication_or_routing",
         "evidence": timings["evidence"], "expected_sha256": sha(expected_raw),
         "timings_sha256": sha(timings_raw), "checked_at_ms": now, "window_age_ms": age,
@@ -184,6 +218,13 @@ def reduce(expected_raw, timings_raw, now_ms):
         "status": "complete" if snapshot is not None else "baseline",
         "baseline_reasons": reasons, "snapshot": snapshot,
     }
+    if deadline_counts is not None:
+        report["deadline_diagnostics"] = {
+            "scope": "declared_unique_physical_attempts_only_not_slo",
+            "deadline_ms": deadline_ms,
+            "pairs": [deadline_row(key, counts) for key, counts in sorted(deadline_counts.items())],
+        }
+    return report
 
 
 def main(argv=None):
@@ -192,11 +233,13 @@ def main(argv=None):
         parser.add_argument("--" + name, type=Path, required=True)
         parser.add_argument("--" + name + "-sha256", required=True)
     parser.add_argument("--now-ms", type=int, required=True)
+    parser.add_argument("--deadline-ms", type=int,
+                        help="optional historical declared-attempt timely-success bounds (0–3600000 ms)")
     args = parser.parse_args(argv)
     try:
         expected = read_pinned(args.expected, args.expected_sha256, "expected")
         timings = read_pinned(args.timings, args.timings_sha256, "timings")
-        report = reduce(expected, timings, args.now_ms)
+        report = reduce(expected, timings, args.now_ms, deadline_ms=args.deadline_ms)
     except PreflightError as exc:
         print(f"attempt latency reduction: {exc}", file=sys.stderr)
         return 2

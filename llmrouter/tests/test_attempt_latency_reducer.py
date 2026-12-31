@@ -24,19 +24,21 @@ def encode(obj):
     return json.dumps(obj).encode()
 
 
-def make(expected=None, timings=None, now=100000):
+def make(expected=None, timings=None, now=100000, deadline=None):
     a = EXPECTED.read_bytes() if expected is None else encode(expected)
     b = json.loads(TIMINGS.read_bytes()) if timings is None else deepcopy(timings)
     b["expected_sha256"] = hashlib.sha256(a).hexdigest()
-    return reduce(a, encode(b), now)
+    return reduce(a, encode(b), now, deadline_ms=deadline)
 
 
 def run_cli(expected=EXPECTED, timings=TIMINGS, expected_sha=EXPECTED_SHA,
-            timings_sha=TIMINGS_SHA, now=100000):
+            timings_sha=TIMINGS_SHA, now=100000, deadline=None):
     return subprocess.run([sys.executable, str(SCRIPTS / "reduce_attempt_latency.py"),
                            "--expected", str(expected), "--expected-sha256", expected_sha,
                            "--timings", str(timings), "--timings-sha256", timings_sha,
-                           "--now-ms", str(now)], capture_output=True, text=True, timeout=15)
+                           "--now-ms", str(now),
+                           *([] if deadline is None else ["--deadline-ms", str(deadline)])],
+                          capture_output=True, text=True, timeout=15)
 
 
 class TestAttemptLatencyReducer(unittest.TestCase):
@@ -151,3 +153,98 @@ class TestAttemptLatencyReducer(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(result.stdout, "")
             self.assertIn("duplicate decoded JSON field", result.stderr)
+
+
+    def test_default_cli_outputs_match_pre_diagnostic_bytes(self):
+        # Previous source version, pinned fixture; universal newline text
+        # decoding permits the same assertion on Windows checkout/runner.
+        for now, status, digest in (
+            (100000, 0, "d5620e81482da2b9f037f359b959759347ec0ee5866a496fbb18e12caee30370"),
+            (100500, 3, "ebd74c84c27591a4978b9708e69bae7ea0ceb1b4df115af8e3636f8b1edd7040"),
+        ):
+            with self.subTest(now=now):
+                plain, opted = run_cli(now=now), run_cli(now=now, deadline=250)
+                self.assertEqual((plain.returncode, opted.returncode), (status, status))
+                self.assertEqual(hashlib.sha256(plain.stdout.encode()).hexdigest(), digest)
+                with_deadline = json.loads(opted.stdout)
+                with_deadline.pop("deadline_diagnostics")
+                self.assertEqual(with_deadline, json.loads(plain.stdout))
+
+    def test_actual_cli_deadline_bounds_expose_conditional_p50_tradeoff(self):
+        # Faster successful attempts do not imply a greater timely-success fraction.
+        records = []
+        for model, samples in (
+            ("a-model", [("succeeded", 100)] * 3 + [("failed", None)] * 6 + [("unknown", 200)]),
+            ("b-model", [("succeeded", 240)] * 9 + [("failed", 100)]),
+        ):
+            for i, (outcome, elapsed) in enumerate(samples):
+                records.append({"model_id": model, "backend_id": "shared",
+                                "attempt_ref": f"{model}-{i}", "completion_ms": 99000,
+                                "elapsed_ms": elapsed, "outcome": outcome})
+        self.timings["attempts"] = records + [records[0], records[-1]]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "timings.json"
+            raw = encode(self.timings)
+            path.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            plain = run_cli(timings=path, timings_sha=digest)
+            opted = run_cli(timings=path, timings_sha=digest, deadline=250)
+            self.assertEqual((plain.returncode, opted.returncode), (0, 0))
+            report = json.loads(opted.stdout)
+            diagnostic = report.pop("deadline_diagnostics")
+            self.assertEqual(report, json.loads(plain.stdout))
+        self.assertEqual([r["p50_ms"] for r in report["snapshot"]["rows"]], [100, 240])
+        self.assertEqual(report["identical_replay_count"], 2)
+        self.assertEqual(diagnostic["scope"], "declared_unique_physical_attempts_only_not_slo")
+        self.assertEqual(diagnostic["deadline_ms"], 250)
+        for row, low, high, failed, unknown in zip(diagnostic["pairs"], (3, 9), (4, 9), (6, 1), (1, 0)):
+            self.assertEqual(row["declared_unique_attempt_count"], 10)
+            self.assertEqual(row["known_timely_success"], low)
+            self.assertEqual(row["known_not_timely_success"], failed)
+            self.assertEqual(row["unknown_timely_success"], unknown)
+            self.assertEqual(row["possible_timely_success_count_lower"], low)
+            self.assertEqual(row["possible_timely_success_count_upper"], high)
+            self.assertEqual(row["possible_timely_success_fraction_lower"], {"numerator": low, "denominator": 10})
+            self.assertEqual(row["possible_timely_success_fraction_upper"], {"numerator": high, "denominator": 10})
+
+    def test_deadline_classification_boundaries_missing_and_historical_only(self):
+        # All outcome × duration classes, including zero, equality, late, and null.
+        matrix = [(outcome, elapsed) for outcome in ("succeeded", "failed", "unknown")
+                  for elapsed in (None, 0, 250, 251)]
+        records = [{"model_id":"a-model", "backend_id":"shared",
+                    "attempt_ref":f"matrix-{i}", "completion_ms": 99000,
+                    "elapsed_ms":elapsed, "outcome":outcome}
+                   for i, (outcome, elapsed) in enumerate(matrix)]
+        self.timings["attempts"] = records
+        for threshold, low, failed, unknown in ((250, 2, 6, 4), (0, 1, 8, 3), (3600000, 3, 4, 5)):
+            with self.subTest(threshold=threshold):
+                report = make(timings=self.timings, deadline=threshold, now=100500)
+                self.assertIsNone(report["snapshot"])
+                self.assertEqual(report["baseline_reasons"], ["expired", "insufficient_known_successes"])
+                a, b = report["deadline_diagnostics"]["pairs"]
+                self.assertEqual([a["known_timely_success"], a["known_not_timely_success"],
+                                  a["unknown_timely_success"]], [low, failed, unknown])
+                self.assertEqual(a["possible_timely_success_fraction_lower"], {"numerator":low,"denominator":12})
+                self.assertEqual(a["possible_timely_success_fraction_upper"], {"numerator":low+unknown,"denominator":12})
+                self.assertEqual(b["declared_unique_attempt_count"], 0)
+                self.assertIsNone(b["possible_timely_success_fraction_lower"])
+                self.assertIsNone(b["possible_timely_success_fraction_upper"])
+        self.timings["attempts"] = []
+        all_empty = make(timings=self.timings, deadline=250)
+        self.assertEqual(all_empty["unique_attempt_count"], 0)
+        self.assertTrue(all(r["possible_timely_success_fraction_lower"] is None
+                            for r in all_empty["deadline_diagnostics"]["pairs"]))
+
+    def test_deadline_optional_diagnostic_does_not_weaken_strict_validation(self):
+        for threshold in (-1, 3600001, "1.5"):
+            result = run_cli(deadline=threshold)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+        for threshold in (False, 1.0, -1, 3600001):
+            with self.subTest(threshold=threshold), self.assertRaises(PreflightError):
+                make(deadline=threshold)
+        original = self.timings["attempts"][0]
+        for raw in ({**original, "completion_ms":99500}, {**original, "model_id":"outside"},
+                    {**original, "elapsed_ms":0}):
+            with self.subTest(raw=raw), self.assertRaises(PreflightError):
+                make(timings={**self.timings,"attempts":[original,raw]},deadline=250,now=100500)
