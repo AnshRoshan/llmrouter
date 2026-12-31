@@ -16,6 +16,20 @@ function prefixRates(card, prefixTokens, atUtc = null, ttl = "5m", write1hTokens
             !card.cache.ttlOptions.includes("1h")))) {
         throw new Error("invalid 1h write token count for this prefix/card");
     }
+    if (card.pairTariff !== null) {
+        if (costFactor !== 1)
+            throw new Error("absolute pair tariff requires a unit cost factor");
+        const tariff = card.pairTariff;
+        if (prefixTokens !== null && !card.cache.canCache(prefixTokens)) {
+            return [tariff.inputPerMtok, tariff.inputPerMtok];
+        }
+        let write = ttl === "1h" ? tariff.cacheWrite1hPerMtok : tariff.cacheWrite5mPerMtok;
+        if (write1hTokens !== 0 && prefixTokens !== null) {
+            const fraction = write1hTokens / prefixTokens;
+            write = (1 - fraction) * tariff.cacheWrite5mPerMtok + fraction * tariff.cacheWrite1hPerMtok;
+        }
+        return [tariff.cacheReadPerMtok, write];
+    }
     const price = card.effectiveInputPerMtok(atUtc) * costFactor;
     if (prefixTokens !== null && !card.cache.canCache(prefixTokens))
         return [price, price];

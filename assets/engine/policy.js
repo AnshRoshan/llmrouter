@@ -15,12 +15,38 @@ import { affinityPrior, pickBackend, SessionPolicy, SessionStore, } from "./affi
 import { CANONICAL_V2, DEFAULT_IDENTITY, identityConfig } from "./canonical_identity.js";
 import { chooseTtlBySegment, evaluateSwitch, prefixCost, } from "./economics.js";
 import { extractFeatures } from "./learning.js";
+import { resolvePairLatencies } from "./latency_snapshot.js";
 import { GAP_PRIOR, TURNS_PRIOR, WorkloadResolver, } from "./signals.js";
 import { Decision, SegmentKind, WorkloadClass, WorkloadSource, } from "./types.js";
-import { validateAllowedPairShape } from "./types.js";
-/** Count code points like Python's len, not UTF-16 units. */
+import { RequestValidationError, validateAllowedPairShape } from "./types.js";
+/** A normal, expected constraint outcome, not an internal engine failure. */
+export class NoEligibleRouteError extends Error {
+    emptyPairs;
+    constructor(emptyPairs, detail) {
+        super(detail);
+        this.emptyPairs = emptyPairs;
+    }
+}
+/** Count code points like Python's len, not UTF-16 units, without a
+ * per-character array allocation. Strings without high surrogates have
+ * exactly one code point per UTF-16 unit; otherwise count surrogate pairs.
+ * Lone surrogates count once, as they did with string iteration. */
 function textChars(value) {
-    return [...value].length;
+    const n = value.length;
+    if (!/[\uD800-\uDBFF]/.test(value))
+        return n;
+    let count = n;
+    for (let i = 0; i + 1 < n; i++) {
+        const high = value.charCodeAt(i);
+        if (high >= 0xD800 && high <= 0xDBFF) {
+            const low = value.charCodeAt(i + 1);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                count--;
+                i++;
+            }
+        }
+    }
+    return count;
 }
 const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text"]);
 const TOOL_CALL_TYPES = new Set(["tool_use", "tool_call", "function_call", "function"]);
@@ -54,6 +80,94 @@ function isContentArray(values) {
                 pending.push(item);
     }
     return false;
+}
+// Match the existing HTTP/request projection bound in scale, including for
+// direct legacy SDK graphs. Keep this separate from identity/quality features.
+const MAX_NESTED_RESULT_SLOTS = 10 * 1024 * 1024;
+/** Eligibility only: known image blocks inside typed result-content arrays.
+ * Do not descend arbitrary JSON result objects, tool arguments or new aliases. */
+function nestedResultHasImages(req) {
+    if (req.messages.every(message => typeof message.content === "string"))
+        return false;
+    let remaining = MAX_NESTED_RESULT_SLOTS;
+    const active = new Set();
+    let needsVision = false;
+    const stack = [];
+    function reserve(values) {
+        const length = values.length;
+        if (!Number.isSafeInteger(length) || length < 0 || length > remaining) {
+            throw new Error("nested result capability scan exceeds bounds");
+        }
+        remaining -= length;
+        // The normal array iterator and indexed reads have the same semantics.
+        // Allow other (e.g. cross-realm) direct SDK iterators only while their
+        // bounded observed elements agree with the indexed content.
+        const iterate = values[Symbol.iterator];
+        if (typeof iterate !== "function")
+            throw new Error("nested result capability scan inconsistent iteration");
+        return { values, length, index: 0, iterator: iterate === Array.prototype[Symbol.iterator] ? null : iterate.call(values) };
+    }
+    function read(frame) {
+        const value = frame.values[frame.index++];
+        if (frame.iterator) {
+            const item = frame.iterator.next();
+            if (item.done || !Object.is(item.value, value))
+                throw new Error("nested result capability scan inconsistent iteration");
+        }
+        return value;
+    }
+    function finish(frame) {
+        if (frame.values.length !== frame.length || (frame.iterator && !frame.iterator.next().done)) {
+            throw new Error("nested result capability scan inconsistent iteration");
+        }
+    }
+    function enter(value) {
+        if (!Array.isArray(value))
+            return;
+        if (active.has(value))
+            throw new Error("cyclic nested result capability input");
+        // A shared array consumes slots per occurrence, as the estimator expands
+        // each visit. Only a repeated identity on the active path is a cycle.
+        const frame = reserve(value);
+        active.add(value);
+        stack.push(frame);
+    }
+    const resultContent = (block) => Object.hasOwn(block, "content") ? block.content : block.output;
+    for (const message of req.messages) {
+        if (!Array.isArray(message.content))
+            continue;
+        const outer = reserve(message.content);
+        while (outer.index < outer.length) {
+            const block = asObject(read(outer));
+            if (!block || typeof block.type !== "string" || !TOOL_RESULT_TYPES.has(block.type))
+                continue;
+            enter(resultContent(block));
+            while (stack.length > 0) {
+                const frame = stack[stack.length - 1];
+                if (frame.index >= frame.length) {
+                    finish(frame);
+                    stack.pop();
+                    active.delete(frame.values);
+                    continue;
+                }
+                const value = read(frame);
+                if (Array.isArray(value)) {
+                    enter(value);
+                    continue;
+                }
+                const child = asObject(value);
+                if (!child || typeof child.type !== "string")
+                    continue;
+                if (child.type === "image" || child.type === "image_url")
+                    needsVision = true;
+                else if (TOOL_RESULT_TYPES.has(child.type))
+                    enter(resultContent(child));
+            }
+        }
+        finish(outer);
+    }
+    // The subsequent text estimator still visits the rest of the structure.
+    return needsVision;
 }
 /** Text-only heuristic: count known tool-call text and nested result text,
  * not raw modality representations. Plain structured tool output and call
@@ -236,6 +350,23 @@ export class PolicyEngine {
      * classifier/fingerprint work, or lazy health/canary allocation. The
      * ordinary scoring logic may mutate only a privately copied session. */
     decideDetached(req, snapshot, now = nowMonotonic(), atUtc = null) {
+        const copy = this.prepareDetached(req, snapshot, now);
+        return this.decideInternal(req, now, atUtc, false, true, copy);
+    }
+    /** Trusted in-process opt-in preview. Host independently supplies the
+     * bound context, eligible pairs and existing monotonic seconds clock.
+     * Complete fresh measured E2E p50 replaces latency, not authorization.
+     * Missing/stale/partial signals preserve the ordinary detached decision. */
+    decideDetachedWithLatency(req, snapshot, context, signals, now, atUtc = null) {
+        const copy = this.prepareDetached(req, snapshot, now);
+        this.validateAllowedPairs(req);
+        const pairs = req.constraints.allowedPairs;
+        if (!pairs?.length)
+            throw new Error("invalid authoritative detached request");
+        const latencies = resolvePairLatencies(context, signals, pairs, req.stickyKey(), now);
+        return this.decideInternal(req, now, atUtc, false, true, copy, latencies);
+    }
+    prepareDetached(req, snapshot, now) {
         this.validateIdentity(req);
         const key = req.stickyKey();
         if (this.identity.scheme !== CANONICAL_V2
@@ -261,7 +392,7 @@ export class PolicyEngine {
             copy.invalidatorsHash = snapshot.invalidatorsHash;
             this.validateDetachedSession(req, copy, now);
         }
-        return this.decideInternal(req, now, atUtc, false, true, copy);
+        return copy;
     }
     validateDetachedSession(req, s, now) {
         const finite = (n) => typeof n === "number" && Number.isFinite(n) && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
@@ -285,12 +416,13 @@ export class PolicyEngine {
             throw new Error("invalid authoritative detached session");
         }
     }
-    decideInternal(req, now, atUtc, useSession, detached, snapshot) {
+    decideInternal(req, now, atUtc, useSession, detached, snapshot, pairLatencies = null) {
         this.validateIdentity(req);
         this.validateAllowedPairs(req);
         if (req.constraints.allowedPairs !== undefined && req.constraints.allowedPairs.length === 0) {
-            throw new Error("allowed_pairs explicitly empty; no eligible routes");
+            throw new NoEligibleRouteError(true, "allowed_pairs explicitly empty; no eligible routes");
         }
+        nestedResultHasImages(req);
         if (useSession)
             this.decisionCount += 1;
         const reasons = [];
@@ -298,6 +430,10 @@ export class PolicyEngine {
         // ---- 1. workload class (Path A then Path B) -------------------------
         const signal = detached ? WorkloadResolver.prototype.resolve.call(this.resolver, req, false, false)
             : this.resolver.resolve(req, useSession);
+        // A supplied resolver/classifier can change SDK result content. Recheck
+        // once before features/estimation and scoring; later callbacks must keep
+        // request fields stable for the remainder of this decision.
+        const nestedVisionRequired = nestedResultHasImages(req);
         const available = (modelId) => detached
             ? this.backends.availableFor(modelId, now, true) : this.backends.availableFor(modelId, now);
         const workload = signal.workload;
@@ -339,6 +475,9 @@ export class PolicyEngine {
             else if (session.invalidatorsHash !== invFp) {
                 ruleFInvalidated = true;
                 session.invalidatorsHash = invFp;
+                // Observations belonged to the previous known cache identity.
+                // Use the ordinary prior until enough new compatible observations.
+                session.hydrateEwma(0, 0, null);
                 reasons.push("Rule F: cache-invalidating request fields changed (tool " +
                     "schema / image usage) — all candidates scored cold");
             }
@@ -352,6 +491,8 @@ export class PolicyEngine {
         const longTokens = new Map();
         for (const card of this.prices.all()) {
             if (!allowed.has(card.modelId))
+                continue;
+            if (nestedVisionRequired && !card.supportsVision)
                 continue;
             if (!this.passesHardConstraints(card, req, workload, totalTokens, features))
                 continue;
@@ -371,14 +512,23 @@ export class PolicyEngine {
                 }
                 if (ruleFInvalidated)
                     hitRate = 0.0;
-                const turnCost = this.estimateTurnCost(card, prefixTokens, hitRate, 500, atUtc, totalTokens);
-                const cost = turnCost * backend.costFactor;
+                const [effectiveCard, factor] = this.prices.pairPrice(card.modelId, backend.backendId, backend.costFactor);
+                const turnCost = this.estimateTurnCost(effectiveCard, prefixTokens, hitRate, 500, atUtc, totalTokens);
+                const cost = turnCost * factor;
                 const health = detached ? this.backends.peekHealth(backend.backendId) : this.backends.health(backend.backendId);
                 if (!health)
                     throw new Error("backend health changed during detached scoring");
-                const latency = (health.ewmaLatencyMs || card.p50LatencyMs) +
+                let latency = (health.ewmaLatencyMs || card.p50LatencyMs) +
                     health.inFlight * 5.0 +
                     backend.coldStartRisk * 2000.0;
+                // Whole measured E2E p50, not an additive queue/cold penalty.
+                // Backend health and half-open/saturation checks still apply.
+                if (pairLatencies !== null) {
+                    const observed = pairLatencies(card.modelId, backend.backendId);
+                    if (observed === undefined)
+                        throw new Error("latency snapshot no longer matches eligible pair");
+                    latency = observed;
+                }
                 const isWarm = cacheEligible && !!session &&
                     card.modelId === pinnedModel &&
                     backend.backendId === pinnedBackend;
@@ -386,7 +536,7 @@ export class PolicyEngine {
                 let switchCost = 0.0;
                 if (session && !isWarm && cacheEligible && !ruleFInvalidated) {
                     if (workload !== WorkloadClass.Batch) {
-                        switchCost = prefixCost(card, prefixTokens, 1, "5m", atUtc, longTokens.get(card.modelId), backend.costFactor);
+                        switchCost = prefixCost(effectiveCard, prefixTokens, 1, "5m", atUtc, longTokens.get(card.modelId), factor);
                     }
                 }
                 const quality = this.quality(card, workload, features);
@@ -401,6 +551,10 @@ export class PolicyEngine {
                         budgetPenalty = projected - remaining;
                 }
                 const candReasons = [`hit_rate=${hitRate.toFixed(2)}`, `warm=${isWarm}`];
+                if (pairLatencies !== null)
+                    candReasons.push("latency_source=trusted_attempt_p50");
+                if (effectiveCard.pairTariff !== null)
+                    candReasons.push("price_source=pair_tariff");
                 if (budgetPenalty > 0) {
                     candReasons.push(`budget pacing: projected $${projected.toFixed(4)} exceeds ` +
                         `$${remaining.toFixed(4)} remaining`);
@@ -423,8 +577,8 @@ export class PolicyEngine {
                     reasons: candReasons,
                 };
                 const entry = {
-                    candidate, card, backendId: backend.backendId,
-                    backendCostFactor: backend.costFactor,
+                    candidate, card: effectiveCard, backendId: backend.backendId,
+                    backendCostFactor: factor,
                 };
                 if (overCap)
                     overBudget.push(entry);
@@ -439,7 +593,7 @@ export class PolicyEngine {
             budgetFallback = true;
         }
         if (scored.length === 0) {
-            throw new Error(`every candidate was filtered out for workload=${workload}; ` +
+            throw new NoEligibleRouteError(false, `every candidate was filtered out for workload=${workload}; ` +
                 "check hard constraints (residency, context window, tool support) " +
                 "and backend health");
         }
@@ -514,8 +668,9 @@ export class PolicyEngine {
                     }
                 }
             }
-            else if (!wantsSwitch || forced) {
-                // Same model: keep the backend sticky, overflow accepts the miss.
+            else if (!wantsSwitch) {
+                // Same model only: keep the backend sticky, overflow accepts the miss.
+                // Forced cross-model failover retains the ranked eligible pair.
                 const healthyIds = available(chosenModel)
                     .filter((b) => req.allowsPair(chosenModel, b.backendId))
                     .map((b) => b.backendId);
@@ -606,7 +761,7 @@ export class PolicyEngine {
         for (const pair of pairs) {
             const spec = this.backends.spec(pair.backendId);
             if (!this.prices.get(pair.modelId) || !spec || !spec.supports(pair.modelId)) {
-                throw new Error(`allowed_pairs contains unknown model/backend pair ${pair.modelId}@${pair.backendId}`);
+                throw new RequestValidationError("allowed_pairs contains unknown model/backend pair", `allowed_pairs contains unknown model/backend pair ${pair.modelId}@${pair.backendId}`);
             }
         }
     }
