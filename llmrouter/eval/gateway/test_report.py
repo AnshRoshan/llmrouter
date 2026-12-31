@@ -48,6 +48,104 @@ class GatewayReportTest(unittest.TestCase):
         self.assertEqual(comparison["quality_by_same_metric"]["rubric-v1"]["mean_delta"], -.25)
         self.assertEqual(comparison["timing_ms_delta"]["latency_ms"]["p95"], -20)
 
+    def test_paired_outcomes_cli_reveals_offsetting_status_changes(self):
+        # Equal success counts and faster all-case mean hide a lost prior
+        # success and slower latency for the one comparable timed success.
+        rows = [
+            raw(case_id="both", latency_ms=100, ttft_ms=30, decision_latency_ms=0),
+            raw("sidecar", "both", latency_ms=120, ttft_ms=30, decision_latency_ms=0),
+            raw(case_id="regression", latency_ms=1000),
+            raw("sidecar", "regression", status="failure", latency_ms=10),
+            raw(case_id="recovery", status="failure", latency_ms=500),
+            raw("sidecar", "recovery", latency_ms=80),
+            raw(case_id="unmeasured", ttft_ms=0),
+            raw("sidecar", "unmeasured"),
+            raw(case_id="native-only", latency_ms=999),
+            raw("sidecar", "sidecar-only", latency_ms=1),
+        ]
+        payload = "\n".join(json.dumps(row) for row in rows)
+        command = [sys.executable, "-ISB", subject.__file__]
+        default = subprocess.run(command + ["-"], input=payload,
+                                 text=True, capture_output=True, timeout=10)
+        result = subprocess.run(command + ["--paired-outcomes", "-"], input=payload,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual((default.returncode, default.stderr), (0, ""))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        output = json.loads(result.stdout)
+        comparison = output["groups"][0]["paired_comparison"]
+        diagnostic = comparison.pop("paired_outcome_diagnostic")
+        self.assertEqual(output, json.loads(default.stdout))
+        self.assertEqual(comparison["matched_cases"], 4)
+        self.assertEqual(comparison["native_only_cases"], 1)
+        self.assertEqual(comparison["sidecar_only_cases"], 1)
+        self.assertFalse(comparison["complete_pair_coverage"])
+        self.assertEqual(comparison["request_success_rate_delta"], 0)
+        self.assertAlmostEqual(comparison["timing_ms_delta"]["latency_ms"]["mean"], -1390 / 3)
+        self.assertEqual(diagnostic, {
+            "status_transitions": {
+                "success": {"success": 2, "failure": 1, "cancelled": 0},
+                "failure": {"success": 1, "failure": 0, "cancelled": 0},
+                "cancelled": {"success": 0, "failure": 0, "cancelled": 0},
+            },
+            "both_successful_cases": 2,
+            "matched_cases_not_both_successful": 2,
+            "both_successful_timing_ms_delta": {
+                "latency_ms": {"observed": 1, "missing": 1, "mean": 20, "p50": 20, "p95": 20},
+                "ttft_ms": {"observed": 1, "missing": 1, "mean": 0, "p50": 0, "p95": 0},
+                "decision_latency_ms": {"observed": 1, "missing": 1, "mean": 0, "p50": 0, "p95": 0},
+            },
+        })
+
+    def test_paired_outcomes_all_nine_transitions_and_empty_joint_success(self):
+        rows = []
+        for index, (native, sidecar) in enumerate(product(subject.STATUSES, repeat=2)):
+            case = f"pair-{index}"
+            rows += [raw(case_id=case, status=native),
+                     raw("sidecar", case, status=sidecar)]
+
+        def diagnostic(rows):
+            [group] = subject.report((subject.validate(row) for row in rows),
+                                     paired_outcomes=True)["groups"]
+            return group["paired_comparison"]["paired_outcome_diagnostic"]
+
+        all_transitions = diagnostic(rows)
+        self.assertEqual(all_transitions["status_transitions"], {
+            status: {"success": 1, "failure": 1, "cancelled": 1}
+            for status in ("success", "failure", "cancelled")
+        })
+        self.assertEqual(all_transitions["both_successful_cases"], 1)
+        self.assertEqual(all_transitions["matched_cases_not_both_successful"], 8)
+        for timing in all_transitions["both_successful_timing_ms_delta"].values():
+            self.assertEqual(timing, {"observed": 0, "missing": 1,
+                                      "mean": None, "p50": None, "p95": None})
+
+        for case_rows in ([raw(), raw("sidecar", status="failure", latency_ms=5)],
+                          [raw(), raw("sidecar", "different")]):
+            with self.subTest(case_rows=case_rows):
+                empty = diagnostic(case_rows)
+                self.assertEqual(empty["both_successful_cases"], 0)
+                self.assertEqual(empty["matched_cases_not_both_successful"],
+                                 int(case_rows[0]["case_id"] == case_rows[1]["case_id"]))
+                for timing in empty["both_successful_timing_ms_delta"].values():
+                    self.assertEqual(timing, {"observed": 0, "missing": 0,
+                                              "mean": None, "p50": None, "p95": None})
+
+    def test_paired_outcomes_preserves_group_boundaries_and_duplicate_rejection(self):
+        rows = (
+            raw(),
+            raw("sidecar", evidence="actual_provider"),
+            raw("sidecar", gateway="other"),
+            raw("sidecar", experiment_id="second"),
+        )
+        result = subject.report((subject.validate(row) for row in rows), paired_outcomes=True)
+        self.assertEqual(len(result["groups"]), 4)
+        for group in result["groups"]:
+            comparison = group["paired_comparison"]
+            self.assertEqual(comparison["matched_cases"], 0)
+            self.assertEqual(comparison["paired_outcome_diagnostic"]["both_successful_cases"], 0)
+        with self.assertRaisesRegex(ValueError, "duplicate case or request"):
+            subject.report((subject.validate(row) for row in (raw(), raw())), paired_outcomes=True)
+
     def test_paired_savings_overflow_does_not_lose_priced_coverage(self):
         cases = (
             (5e-324, 1.0, None),
