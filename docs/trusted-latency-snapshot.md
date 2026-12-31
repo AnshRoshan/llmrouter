@@ -150,11 +150,84 @@ production savings, guaranteed SLO or billing. Positive cache-locality input
 requires a separately verified rendered-prefix serving seam (#122/#164);
 explicit SLO/capability policies belong to #120.
 
+
+## Offline declared timing reduction
+
+A source-checkout-only helper can produce the existing v1 snapshot shape from
+**separately pinned local declarations**. It is not a measurement collector
+or trust protocol. The host must independently own the authorized pair grant,
+configuration-generation digest, scope/frame/source/epoch/cohort, mapped
+monotonic clock identifier and exact window/policy. The timing declaration
+binds to those exact expected bytes, repeats the bindings and declares its
+evidence as `synthetic` or `operator_declared`. Neither SHA-256 pin proves
+authenticity or that the measurements really describe a comparable workload.
+The private coordinator session key never belongs in these files.
+
+Run this invented fixture from checkout root, using only the Python standard
+library (no install, API keys, network or providers):
+
+```sh
+python llmrouter/scripts/reduce_attempt_latency.py \
+  --expected llmrouter/tests/fixtures/attempt-latency-expected.synthetic.json \
+  --expected-sha256 edead054f177306d47f541e8d5baaf3b01ee92ef9d0a0ca2d257937d3f547009 \
+  --timings llmrouter/tests/fixtures/attempt-latency-timings.synthetic.json \
+  --timings-sha256 2c911a526657dc397f9f64c0f5d0f2ae47a640d8c8f52d6fb98608946cd6669c \
+  --now-ms 100000
+```
+
+The helper requires the `single_physical_exact_pair_attempt_end_to_end`
+measurement boundary. Each row is one physical attempt at the declared exact
+model/backend pair, with source/epoch-local opaque attempt reference, mapped
+integer completion milliseconds inside the half-open window [start,end),
+duration milliseconds or null, and outcome `succeeded`, `failed` or
+`unknown`. Map the completion clock independently and floor elapsed
+milliseconds **after** measuring the actual duration, not by subtracting
+separately rounded or unrelated wall clocks. An attempt may start before the
+window; its completion determines membership. Do not pass cumulative fallback,
+logical-request final delivery, TTFT or queue-only times. The helper rejects
+out-of-window, out-of-grant, wrong-context or contradictory records even if
+the window is already expired; an exact repeated normalized record in the
+same input counts once. This is batch-local deduplication, not durable replay
+protection across runs.
+
+Only successful attempts with known integer durations contribute to the
+sample count and p50. The nearest-rank p50 is sorted index
+`(sample_count - 1) // 2` (lower middle for even counts), matching the existing
+[actual LiteLLM timing witness](../integrations/litellm/tests/test_latency_timing.py).
+Failed attempts, unknown outcomes and successes with unknown duration are
+counted separately. Numeric zero is real evidence of an observed duration;
+no known successes gives null p50. The fixture's four known successes per
+pair yield A=1500/B=100 ms; failed/unknown records and one identical
+replay do not influence either p50.
+
+The report contains per-pair diagnostics, input digests, distinct attempt and
+replay counts, baseline reasons, and an existing v1 `snapshot` only when every
+authorized pair has sufficient known-success coverage, the pool has at most
+16 pairs, and window age is below the expected limit. Exit 0 means complete
+declared coverage, exit 3 means baseline (`snapshot: null`, not a reduced
+grant), exit 2 means invalid input with no JSON output. At `--now-ms 100500`
+the same fixture is expired; acceptance time cannot refresh window age.
+Incomplete and over-cap grants likewise retain the full original host
+authorization, with no measured/static mix. Input files are capped at 1 MiB
+each, grants and attempts at 4096 records, and exact fields and duplicate
+decoded JSON keys are checked. Keep reports local: they contain symbolic pair
+IDs and opaque binding references; do not embed raw credentials, prompts,
+provider keys or session identifiers in those labels.
+
+A trusted host would still have to independently verify the original trust
+and current request/session context, bind its actual eligible grant, and pass
+only the snapshot to the already existing detached SDK method with its own
+current mapped clock. A prior complete snapshot may expire before consumption;
+the SDK independently rechecks age. Nothing here changes routing or gateway
+policy, accepts a client-provided grant, claims production latency or
+automatically enables enrichment. There is no network-facing ingestion,
+collector, automatic decision or native gateway enforcement.
+
 ## Verify locally
 
 ```sh
 # from checkout root, Python dev install and Node build as in CONTRIBUTING.md
-python -m pytest -q llmrouter/tests/test_pair_latency.py
+python -m pytest -q llmrouter/tests/test_pair_latency.py llmrouter/tests/test_attempt_latency_reducer.py
 cd npm/llmrouter && npm run build && node --test test/pair-latency.test.mjs
 cd ../.. && python llmrouter/scripts/pair_latency_parity.py
 ```
@@ -162,6 +235,6 @@ cd ../.. && python llmrouter/scripts/pair_latency_parity.py
 This checks actual Python and compiled Node SDK selection/candidate fields
 against common independently specified numeric anchors and fixed-clock parity,
 including invalid metadata, expiry, absent coverage, known zero, authorized
-pair limits, health gates, stickiness and no live learning. Browser engine
+pair limits, health gates, stickiness and no live learning. The parity script also feeds actual reducer CLI output through both detached SDKs, checking fresh, aged-in-SDK, expired-at-reduction and incomplete coverage against the exact unchanged baseline. Browser engine
 assets are regenerated solely to keep the existing build freshness contract;
 the playground itself does not supply trusted snapshots.

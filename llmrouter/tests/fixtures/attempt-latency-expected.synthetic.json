@@ -1,0 +1,26 @@
+{
+  "schema": "llmrouter-expected-attempt-latency-v1",
+  "scope_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "frame_ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "source_ref": "fixture-host",
+  "source_epoch": "epoch-1",
+  "cohort_ref": "fixture-buffered-chat",
+  "clock_ref": "fixture-monotonic-clock",
+  "configuration_generation_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "window_start_ms": 99000,
+  "window_end_ms": 99500,
+  "measurement_boundary": "single_physical_exact_pair_attempt_end_to_end",
+  "max_age_ms": 1000,
+  "max_window_ms": 10000,
+  "min_samples": 3,
+  "allowed_pairs": [
+    {
+      "model_id": "a-model",
+      "backend_id": "shared"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared"
+    }
+  ]
+}

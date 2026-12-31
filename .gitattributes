@@ -25,3 +25,6 @@ integrations/fixtures/structured-pairs.synthetic.json text eol=lf
 
 # The legacy snapshot inspection fixtures are pinned source bytes.
 llmrouter/tests/fixtures/legacy-inspection-*.json text eol=lf
+
+# Offline declared timing reduction fixtures bind exact source bytes.
+llmrouter/tests/fixtures/attempt-latency-*.synthetic.json text eol=lf
