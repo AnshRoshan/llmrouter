@@ -75,7 +75,39 @@ test("quickstart code parser accepts only literal text and flat highlight spans"
   }
 });
 
-test("source-first install controls reference the exact visible code", () => {
+test("published quickstart precedes the unchanged source commands in each runtime panel", () => {
+  const published = {
+    pip: {
+      release: "https://pypi.org/project/llmprism/0.6.0/",
+      commands: ['python -m pip install llmprism',
+        'python -m llmrouter explain --prompt "Refactor this function" --workload code'],
+    },
+    npm: {
+      release: "https://www.npmjs.com/package/llmprism/v/0.3.0",
+      commands: ['npm install llmprism',
+        'npm exec -- llmrouter explain --prompt "Refactor this function" --workload code'],
+    },
+  };
+  for (const [panel, release] of Object.entries(published)) {
+    // Both install paths must stay within the existing runtime's tab panel.
+    const htmlPanel = html.match(new RegExp('<div id="qp-' + panel +
+      '"[^>]*>([\\s\\S]*?)</div>'))?.[1];
+    assert.ok(htmlPanel, panel);
+    const codeId = "clip-" + panel + "-published";
+    const code = htmlPanel.match(new RegExp('<code id="' + codeId + '">([\\s\\S]*?)</code>'));
+    assert.ok(code, codeId);
+    assert.ok(htmlPanel.includes('href="' + release.release + '"'));
+    assert.ok(htmlPanel.includes('data-clip="' + codeId + '"'));
+    assert.equal(quickstartCommandText(code[1]), release.commands.join("\n"));
+    const sourceIndex = htmlPanel.indexOf('<code id="clip-' + panel + '">');
+    assert.ok(sourceIndex > code.index, "published commands must precede source commands");
+  }
+  assert.match(html, /published packages may not include later fixes or preview APIs/);
+  assert.match(html, /This table describes the current source, not the published packages/);
+  assert.match(html, /After the source installation above/);
+});
+
+test("source install controls reference the exact visible code", () => {
   const commands = {
     pip: ["cd llmrouter", "python -m pip install ./llmrouter"],
     npm: ["cd llmrouter/npm/llmrouter", "npm ci", "npm run build"],
