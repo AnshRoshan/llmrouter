@@ -192,3 +192,69 @@ answer quality, a recommended quality floor, or grounds for automatic
 promotion or exclusion of test rows. The task-group declarations remain
 caller-attested and unauthenticated, and label coverage and dataset shift
 remain limitations.
+
+## Can missing judgments and a single task group jointly reverse the ordering?
+
+The complete-label deletion diagnostic above deliberately abstains when any
+test judgment is unknown. The full-cohort missing-outcome bounds, in turn,
+retain every declared group. To explore both perturbations **together** on
+the same frozen synthetic test cohort, optionally append
+`--joint-group-missing-sensitivity` to the evaluate command above (no fit
+or seal change).
+
+The separately versioned
+`llmrouter-quality-challenger-joint-sensitivity-v1` report includes
+`joint_group_missing_sensitivity`. Defaults and existing optional report
+schemas are unchanged when this flag is absent. It can be combined with
+either existing diagnostic flag; the joint schema then carries all requested
+diagnostic sections and the unchanged underlying report.
+
+For each challenger-minus-prior and challenger-minus-deployed comparison,
+every known judgment contributes its paired Brier difference. For an unknown
+judgment, its attainable lower and upper differences are the min and max
+over the same binary outcome supplied to both forecasts. Retain all declared
+rows and groups except **exactly one whole group**; for every possible group
+omission combine the retained lower endpoints and retained upper endpoints.
+Use row weighting (each retained row equal) or group balancing (equal mass
+per retained declared group, equal mass per declared row therein). A wholly
+unlabeled group is included in every omission retaining it. No unknown
+judgment is imputed or deemed observed.
+
+Each weighting reports the full-cohort lower/upper bounds, union extrema
+across the one-group omissions, and counts of omissions for which the
+difference is guaranteed strictly negative, identically zero, guaranteed
+strictly positive, or has unresolved sign. For example, a bound of
+[-.1, 0] has unresolved sign under this strict classification. Counts use
+exact binary64-ratio arithmetic before report rounding. The union endpoints
+are attainable under the specified unconstrained binary completions; the
+interval between them need not be filled by every possible difference.
+No group IDs or selected omissions are reported.
+
+For a small invented illustration (not a fitted result), suppose three
+one-row groups all have prior .5 and challenger .25. Two known outcomes
+are 0, each with delta -.1875; the third outcome is unknown, with possible
+delta -.1875 or +.3125. The full-cohort bound is [-.1875, -.0208333333], but
+after omitting either known group, the upper bound is +.0625; the union
+of omission bounds spans [-.1875, +.0625]. Even favorable full-cohort bounds
+need not survive omitting a group. The original row/group metrics and
+full-cohort bounds are retained, and no case is removed from the primary
+report.
+
+With fully known labels, each retained-cohort interval collapses to the
+existing complete-label deletion delta (same extrema and sign counts). No
+fitted challenger or fewer than two declared groups yields explicit
+abstention. Invalid or mismatched inputs retain existing validation and
+give no report. All-labels-unknown is not support: the diagnostic only
+describes possible differences on declared cases.
+
+These finite-cohort stress bounds are not confidence intervals, causal or
+population comparisons, evidence of calibration or quality, or an estimate
+of performance on future traffic. Related outcomes may be constrained in
+reality; unconstrained binary completions can be conservative. No fit,
+forecast, runtime, checkpoint, test selection or promotion is changed;
+external judgments remain refused by this synthetic experiment. Reproduce
+the synthetic controls from the repository root:
+
+```sh
+python -ISB -m unittest discover -s llmrouter/tests -p test_quality_challenger_joint_sensitivity.py
+```

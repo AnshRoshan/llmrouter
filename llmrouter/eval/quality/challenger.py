@@ -19,6 +19,7 @@ SEAL = "llmrouter-quality-challenger-seal-v1"
 REPORT = "llmrouter-quality-challenger-report-v1"
 GROUP_DELETION_REPORT = "llmrouter-quality-challenger-group-deletion-v1"
 GROUP_RELIABILITY_REPORT = "llmrouter-quality-challenger-group-reliability-v1"
+JOINT_SENSITIVITY_REPORT = "llmrouter-quality-challenger-joint-sensitivity-v1"
 DENOMINATOR = 8
 
 
@@ -143,6 +144,75 @@ def group_deletion_sensitivity(rows, fitted):
                 for name in ("prior", "deployed")}}
 
 
+def single_group_deletion_with_missing(rows, baseline):
+    """Attainable paired bounds on a fixed cohort after each one-group omission."""
+    groups = defaultdict(list)
+    for row in rows:
+        y = row["outcome"]
+        audit.require((y is None or (type(y) is int and y in (0, 1)))
+                      and audit.unit(row.get("challenger_score")) and audit.unit(row.get(baseline)),
+                      "joint sensitivity requires paired valid scores and binary or unknown judgments")
+        challenger, reference = Fraction(row["challenger_score"]), Fraction(row[baseline])
+        # The same hypothetical binary judgment is used for both forecasts.
+        losses = [(challenger - outcome) ** 2 - (reference - outcome) ** 2
+                  for outcome in ((0, 1) if y is None else (y,))]
+        groups[row["group_id"]].append((min(losses), max(losses)))
+    audit.require(len(groups) >= 2, "joint sensitivity requires at least two declared groups")
+
+    totals = [(len(values), sum(lo for lo, _ in values), sum(hi for _, hi in values))
+              for values in groups.values()]
+    row_lo = sum(lo for _, lo, _ in totals)
+    row_hi = sum(hi for _, _, hi in totals)
+    means = [(lo / count, hi / count) for count, lo, hi in totals]
+    group_lo = sum(lo for lo, _ in means)
+    group_hi = sum(hi for _, hi in means)
+    # Subtract the same endpoint contribution of the omitted group; every
+    # retained declared case/group has a positive fixed weight. A wholly
+    # unlabeled group remains in the denominator of every omission retaining it.
+    row_omitted = [((row_lo - lo) / (len(rows) - count),
+                    (row_hi - hi) / (len(rows) - count)) for count, lo, hi in totals]
+    group_omitted = [((group_lo - lo) / (len(groups) - 1),
+                      (group_hi - hi) / (len(groups) - 1)) for lo, hi in means]
+
+    def export(full_lo, full_hi, omitted):
+        negative = sum(hi < 0 for _, hi in omitted)
+        zero = sum(lo == hi == 0 for lo, hi in omitted)
+        positive = sum(lo > 0 for lo, _ in omitted)
+        return {
+            "full_cohort_lower": float(full_lo), "full_cohort_upper": float(full_hi),
+            "one_group_omitted_lower": float(min(lo for lo, _ in omitted)),
+            "one_group_omitted_upper": float(max(hi for _, hi in omitted)),
+            "guaranteed_negative_delta_omissions": negative,
+            "guaranteed_zero_delta_omissions": zero,
+            "guaranteed_positive_delta_omissions": positive,
+            "sign_unresolved_omissions": len(omitted) - negative - zero - positive,
+        }
+
+    return {"row_weighted": export(row_lo / len(rows), row_hi / len(rows), row_omitted),
+            "group_balanced": export(group_lo / len(groups), group_hi / len(groups), group_omitted)}
+
+
+def joint_group_missing_sensitivity(rows, fitted):
+    """Opt-in finite-cohort diagnostic; no refitting or observed-label imputation."""
+    group_count = len({row["group_id"] for row in rows})
+    known = sum(row["outcome"] is not None for row in rows)
+    reasons = []
+    if not fitted:
+        reasons.append("no_fitted_challenger")
+    if group_count < 2:
+        reasons.append("too_few_declared_test_groups")
+    return {"target": "frozen_declared_synthetic_test_cohort_only",
+            "perturbation": "omit_exactly_one_declared_task_group",
+            "missing_outcomes": "all_binary_completions_of_retained_declared_cases",
+            "delta": "challenger_minus_baseline_brier",
+            "status": "abstained" if reasons else "computed", "reasons": reasons,
+            "expected_rows": len(rows), "known_labels": known,
+            "missing_labels": len(rows) - known, "expected_groups": group_count,
+            "comparisons": None if reasons else {
+                name: single_group_deletion_with_missing(rows, name + "_score")
+                for name in ("prior", "deployed")}}
+
+
 def group_weighted_reliability(rows, fitted):
     """Descriptive fixed bins with equal total weight per group with known labels."""
     known = [row for row in rows if row["outcome"] is not None]
@@ -226,6 +296,9 @@ def evaluate(args, seal, model, test, cards, cases):
     if getattr(args, "group_weighted_reliability", False):
         output["schema"] = GROUP_RELIABILITY_REPORT
         output["group_weighted_reliability"] = group_weighted_reliability(rows, seal["status"] == "fitted")
+    if getattr(args, "joint_group_missing_sensitivity", False):
+        output["schema"] = JOINT_SENSITIVITY_REPORT
+        output["joint_group_missing_sensitivity"] = joint_group_missing_sensitivity(rows, seal["status"] == "fitted")
     return output
 
 
@@ -243,6 +316,8 @@ def main(argv=None):
                                  help="stress fixed paired Brier differences by omitting each one declared test group")
             command.add_argument("--group-weighted-reliability", action="store_true",
                                  help="also report fixed reliability bins weighted equally by labeled task group")
+            command.add_argument("--joint-group-missing-sensitivity", action="store_true",
+                                 help="also bound fixed paired Brier differences over one-group omissions and unknown binary judgments")
     args = parser.parse_args(argv)
     try:
         prepared = prepare(args)
