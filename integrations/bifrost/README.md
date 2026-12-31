@@ -216,6 +216,76 @@ The arithmetic and strict response-header controls also run without binaries:
 python3 -B integrations/bifrost/telemetry_smoke.py --self-test --latency-attribution
 ```
 
+### Optional native quota-shaped fallback and affinity regression (#123)
+
+[`quota_affinity_smoke.py`](quota_affinity_smoke.py) is a bounded, keyless native
+regression for the same pinned host/plugin. It uses isolated synthetic local
+providers and fresh gateway state per arm. The real native virtual key grants
+both exact pairs on every turn; the provider A mock returns one 429 on turn 3
+of a five-turn episode and then becomes available again. This models a temporary
+provider rejection, **not** a native grant/eligibility update or an actual
+provider's quota reset. Both scripted arms share the same initial messages and
+A, A, A429→B200 dispatch history. The synthetic ledger charges only successful
+A/B attempts three/two units respectively, and explicitly stipulates zero
+units for that rejected A attempt; these are not prices, billing or usage from
+a real provider.
+
+The locally observed pinned native default affinity behavior is the regression:
+after successful fallback to B on turn 3, Bifrost's session affinity reorders
+the configured A/B chain. The two scripted recommendations differ, but the
+actually served routes and fixture costs match:
+
+| Script at the decision seam | Recommended pair, t1–t5 | Actual served pair, t1–t5 | Physical attempts | Fixture units |
+| --- | --- | --- | --- | --- |
+| Stay | A,A,A,B,B | A,A,B,B,B | 6 | 12 |
+| Switch recommendation | A,A,A,A,A | A,A,B,B,B | 6 | 12 |
+
+Every successful result requires an observed local A429 followed by B200 on
+turn 3, full exact grant throughout, a stable opaque session and distinct
+decision IDs, ordered physical POST receipts, provider send completion,
+the actual buffered response's marker and native provider/model/fallback
+headers. It also requires one physical B200 on turns 4–5 in **both** arms,
+including A recommendation versus B first attempt in the switch arm. A
+stipulated actual switch-back to A would have cost 14 units; that is the
+counterfactual offline expectation, **not** what this native default-affinity
+test observes. The regression fails if a future pinned build changes that
+behavior, rather than silently assuming recommendation equals execution.
+No affinity is disabled, no authorization scope is changed and no provider
+credentials or real traffic are used. Scripted choices are controlled
+interventions at the decision seam, not the unchanged router policy.
+
+Offline receipt-validator controls (also run in the pinned integration CI):
+
+```sh
+python3 -B integrations/bifrost/quota_affinity_smoke.py --self-test
+```
+
+For the native regression, build the ABI-matched host/plugin using the pinned
+release above, independently record both SHA-256 digests, then enter a fresh
+private Linux network namespace containing only usable loopback, as for the
+optional telemetry witness. Run:
+
+```sh
+timeout -k 10s 165s python3 -B integrations/bifrost/quota_affinity_smoke.py \
+  --bifrost "$BIFROST_BIN" --bifrost-sha256 "$BIFROST_SHA256" \
+  --plugin "$PLUGIN_BIN" --plugin-sha256 "$PLUGIN_SHA256"
+```
+
+It refuses non-loopback interfaces/routes, unusable loopback and mismatched
+binary digests. The required original full-host workflow and prior smoke
+groups are unchanged; this native phase is optional and does not assume
+hosted runners support a private loopback namespace.
+
+A separate `--baseline` run can exercise the unchanged actual Python CLI
+with the same symbolic model and more expensive A (synthetic cost factors
+3 vs 2). It records actual recommendations, attempts and deliveries without
+assuming A is initially chosen. In the original local observation B was
+recommended and served on all five turns (10 stipulated units); that is
+**not** a matched A lead-in and does not establish automatic re-entry or
+quota learning. The adapter remains decision-only. Neither witness is a
+production fallback policy recommendation, real cost/quality measurement,
+provider quota detector or authoritative final delivery receipt.
+
 ## Configuration
 
 1. Start the existing Python or Node sidecar on a trusted network, with a randomly generated high-entropy bearer token from your secret manager. For a local development instance, for example, run `python -m llmrouter serve --host 127.0.0.1 --port 8787 --token "$LLMROUTER_TOKEN"`. Consult the sidecar's deployment security (including the visibility of process arguments). Supply the same secret via the **Bifrost process environment**, not JSON. Also provision a **different** private identity key in `LLMROUTER_ID_KEY`: 32 cryptographically random bytes encoded as standard Base64 (for example, generate separately using `openssl rand -base64 32` and keep it in your secret manager). All plugin replicas should use the same identity key for stable opaque namespaces; rotating it resets those namespaces. This key is never sent to the sidecar or used as the sidecar bearer token.
