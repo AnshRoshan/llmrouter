@@ -1,0 +1,42 @@
+{
+ "format": "llmrouter-state-v1",
+ "version": 1,
+ "saved_wall": 1000000,
+ "sessions": {
+  "sid:synthetic-tenant/session-1": {
+   "workload": "chat",
+   "source": "explicit_tag",
+   "confidence": 1,
+   "pinned_model": "synthetic-model",
+   "pinned_backend": "synthetic-backend",
+   "pinned_at_age": 0,
+   "switched_at_age": null,
+   "expires_in": -3600,
+   "turns_seen": 2,
+   "turns_seen_semantics": "recorded",
+   "prefix_tokens": 0,
+   "observed_cache_hit_rate": 0.9,
+   "ewma_hits": 0.459,
+   "ewma_total": 0.51,
+   "stranded_count": 0,
+   "invalidators_hash": "87f2e81824404aa6cdfed18e78288671",
+   "last_seen_age": 0
+  }
+ },
+ "backend_health": {
+  "synthetic-backend": {
+   "successes": 0,
+   "failures": 0,
+   "consecutive_failures": 0,
+   "ewma_latency_ms": 0,
+   "p99_latency_ms": 0,
+   "open_until_age": 0,
+   "rate_limited_until_age": 0,
+   "last_error": null
+  }
+ },
+ "fingerprints": {
+  "map": {},
+  "seen_by_client": {}
+ }
+}
