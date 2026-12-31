@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from llmrouter.outcomes import FeedbackEvent, OutcomeLedger, OutcomeLedgerError, RoutePair
+from llmrouter.outcomes import FeedbackEvent, FinalOutcome, OutcomeLedger, OutcomeLedgerError, RoutePair
 from llmrouter import _receipt_store as store
 
 
@@ -65,14 +65,14 @@ def _counts(db):
             db.execute("SELECT watermark FROM receipt_meta").fetchone()[0])
 
 
-def _worker(path, binding, now, payload, pipe, barrier=None, pause=None):
+def _worker(path, binding, now, payload, pipe, barrier=None, pause=None, stage=store._stage_attempt):
     db = _connect(path)
     try:
         if barrier is not None:
             barrier.wait(20)
         db.execute("BEGIN IMMEDIATE")
         try:
-            receipt = store._stage_attempt(db, binding, now, payload)
+            receipt = stage(db, binding, now, payload)
             result = ("receipt", receipt.replayed)
         except OutcomeLedgerError as exc:
             result = ("refused", exc.status, exc.code)
@@ -95,9 +95,9 @@ def _worker(path, binding, now, payload, pipe, barrier=None, pause=None):
 
 
 class _Worker:
-    def __init__(self, ctx, path, binding, now, payload, *, barrier=None, pause=None):
+    def __init__(self, ctx, path, binding, now, payload, *, barrier=None, pause=None, stage=store._stage_attempt):
         self.pipe, child = ctx.Pipe()
-        self.process = ctx.Process(target=_worker, args=(path, binding, now, payload, child, barrier, pause))
+        self.process = ctx.Process(target=_worker, args=(path, binding, now, payload, child, barrier, pause, stage))
         try:
             self.process.start()
         except BaseException:
@@ -469,6 +469,269 @@ class ReceiptStoreTests(unittest.TestCase):
         third = self._worker(2, {**payload, "latency_ms": 1.0})
         self.assertEqual(third.result(), ("receipt", True))
         self.assertEqual(_counts(contender), (1, 1, 2))
+
+
+    def _final(self, payload, now):
+        try:
+            self.clock = now
+            oracle = self.ledger.finalize("scope-one", payload)
+        except OutcomeLedgerError as exc:
+            oracle = (exc.status, exc.code)
+        result = _tx(self.db, store._stage_final, BINDING, now, payload)
+        self.assertEqual(result, oracle)
+        return result
+
+    @staticmethod
+    def final_payload(plan, event="final-event", outcome="succeeded", attempt="attempt"):
+        result = {"request_id": plan.request_id, "decision_id": plan.decision_id,
+                  "final_event_id": event, "outcome": outcome}
+        if outcome == "succeeded":
+            result["served_attempt_id"] = attempt
+        return result
+
+    def final_count(self, db=None):
+        db = self.db if db is None else db
+        return db.execute("SELECT count(*) FROM receipt_finals").fetchone()[0]
+
+    def test_typed_final_semantic_replay_on_reopen_and_late_hedge(self):
+        self._stage()
+        final = self.final_payload(self.plan, event="late-event")
+        self.assertEqual(self._final(final, 1), (409, "served_attempt_not_found"))
+        self.assertEqual(self.final_count(), 0)
+        # A real recorded attempt served a different authorized pair than the plan.
+        attempt = _payload(self.plan, pair=B, latency=-0.0)
+        self.assertEqual(self._attempt(attempt, 2), self._oracle(attempt, 2))
+        first = self._final(FinalOutcome.from_payload(final), 2)
+        self.assertFalse(first.replayed)
+        self.assertEqual(first.served_attempt.actual, B)
+        self.assertEqual(first.served_attempt.usage.cache_read_tokens, 3)
+        self.assertEqual(first.decision.planned, A)
+        other = _connect(self.path)
+        self.addCleanup(other.close)
+        # Final event namespace is separate: a fresh late attempt can use an
+        # existing final event ID, but is never the stored final winner.
+        hedge = _payload(self.plan, name="late-event", attempt="later", pair=C)
+        self.assertEqual(self._attempt(hedge, 3), self._oracle(hedge, 3))
+        reordered = dict(reversed(list(final.items())))
+        self.clock = 3
+        replay = _tx(other, store._stage_final, BINDING, 3, reordered)
+        self.assertEqual(replay, self.ledger.finalize("scope-one", reordered))
+        self.assertEqual(replay, replace(first, replayed=True))
+        self.assertEqual(self._final({**final, "served_attempt_id": "later"}, 3),
+                         (409, "final_event_conflict"))
+        self.assertEqual(self._final({**final, "final_event_id": "second-final"}, 3),
+                         (409, "request_final_conflict"))
+        self.assertEqual(self.final_count(other), 1)
+        self.assertEqual(_counts(other), (1, 2, 3))
+
+    def test_real_final_namespace_and_failed_cancelled_no_winner(self):
+        self._stage()
+        failed_attempt = {**_payload(self.plan), "outcome": "failed"}
+        self.assertEqual(self._attempt(failed_attempt, 1), self._oracle(failed_attempt, 1))
+        self.assertEqual(self._final(self.final_payload(self.plan), 1),
+                         (409, "served_attempt_not_successful"))
+        for malformed in ({**self.final_payload(self.plan), "served_attempt_id": None},
+                          {**self.final_payload(self.plan, outcome="cancelled"), "served_attempt_id": "attempt"},
+                          {**self.final_payload(self.plan), "private_ref": "private-marker"}):
+            self.assertEqual(self._final(malformed, 1), (400, "invalid_finalization"))
+        self.assertEqual(self._final({**self.final_payload(self.plan), "request_id": "wrong"}, 2),
+                         (409, "request_conflict"))
+        # Final event ID may equal an existing attempt-event ID, and a failed
+        # final has no winner even if a success is recorded later.
+        final = self.final_payload(self.plan, event="event", outcome="failed")
+        first = self._final(final, 2)
+        self.assertIsNone(first.served_attempt)
+        late = _payload(self.plan, name="late", attempt="late")
+        self.assertEqual(self._attempt(late, 2), self._oracle(late, 2))
+        self.assertEqual(self._final(final, 2), replace(first, replayed=True))
+        p2 = self._plan("request-two")
+        self.assertEqual(self._stage(p2, 2), p2)
+        self.assertEqual(self._final(self.final_payload(p2, event="event", outcome="cancelled"), 3),
+                         (409, "final_event_conflict"))
+        cancelled = self._final(self.final_payload(p2, event="other-final", outcome="cancelled"), 3)
+        self.assertIsNone(cancelled.served_attempt)
+        self.assertFalse(cancelled.replayed)
+        self.assertEqual(self.final_count(), 2)
+        # A separately initialized scope has its own final-event namespace.
+        other_binding = replace(BINDING, scope_tag=_tag("another-scope"))
+        other = _connect(str(Path(self.path).with_name("another.sqlite")))
+        self.addCleanup(other.close)
+        _tx(other, store._initialize, other_binding)
+        with self.assertRaisesRegex(store._StoreUnavailable, "binding_mismatch"):
+            _tx(self.db, store._stage_final, other_binding, 3, final)
+        self.assertEqual(_tx(other, store._stage_final, other_binding, 3, final), (404, "decision_not_found"))
+        _tx(other, store._stage_decision, other_binding, 3, self.plan)
+        self.assertFalse(_tx(other, store._stage_final, other_binding, 3, final).replayed)
+        self.assertEqual(self.final_count(other), 1)
+
+    def test_final_expiry_cascade_and_refusal_cannot_resurrect(self):
+        self._stage()
+        self.assertEqual(self._attempt(), self._oracle(_payload(self.plan), 1))
+        final = self.final_payload(self.plan)
+        self._final(final, 2)
+        self.assertTrue(self._final(final, 9).replayed)
+        self.assertEqual(self._final(final, 10), (404, "decision_not_found"))
+        self.assertEqual(_counts(self.db), (0, 0, 10))
+        self.assertEqual(self.final_count(), 0)
+        other = _connect(self.path)
+        self.addCleanup(other.close)
+        with self.assertRaisesRegex(store._StoreUnavailable, "clock_invalid"):
+            _tx(other, store._stage_final, BINDING, 9, final)
+        new = replace(self.plan, decision_id="fresh-decision")
+        _tx(other, store._stage_decision, BINDING, 10, new)
+        _tx(other, store._stage_attempt, BINDING, 10, _payload(new))
+        self.assertEqual(_tx(other, store._stage_final, BINDING, 10, final), (404, "decision_not_found"))
+        self.assertFalse(_tx(other, store._stage_final, BINDING, 10, self.final_payload(new)).replayed)
+        self.assertEqual(self.final_count(other), 1)
+
+    def test_old_private_store_version_is_not_migrated(self):
+        # A disposable version-1 shape with the original tables and binding.
+        self.db.execute("DROP TABLE receipt_finals")
+        self.db.execute("UPDATE receipt_meta SET version=1")
+        before = tuple(self.db.iterdump())
+        for operation, payload in ((store._stage_decision, self.plan),
+                                   (store._stage_attempt, _payload(self.plan)),
+                                   (store._stage_final, self.final_payload(self.plan))):
+            with self.assertRaisesRegex(store._StoreUnavailable, "binding_mismatch"):
+                _tx(self.db, operation, BINDING, 1, payload)
+        with self.assertRaisesRegex(store._StoreUnavailable, "not_empty"):
+            _tx(self.db, store._initialize, BINDING)
+        self.assertEqual(tuple(self.db.iterdump()), before)
+
+    def test_final_live_inconsistent_payload_or_winner_refused_and_no_maintenance_commit(self):
+        self._stage()
+        self.assertEqual(self._attempt(), self._oracle(_payload(self.plan), 1))
+        final = self.final_payload(self.plan)
+        self._final(final, 2)
+        before = tuple(self.db.iterdump())
+        for sql, args in (
+            ("UPDATE receipt_finals SET payload=?", (b"{bad",)),
+            ("UPDATE receipt_finals SET payload=?", (json.dumps({**final, "final_event_id": "different"}).encode(),)),
+            ("UPDATE receipt_finals SET payload=?", (json.dumps({**final, "request_id": "wrong"}).encode(),)),
+            ("UPDATE receipt_finals SET payload=?", (json.dumps({**final, "served_attempt_id": "unknown"}).encode(),)),
+            ("UPDATE receipt_attempts SET payload=?", (json.dumps({**_payload(self.plan), "outcome": "failed"}).encode(),)),
+            ("UPDATE receipt_attempts SET payload=?", (b"{bad",)),
+            ("DELETE FROM receipt_attempts", ()),
+        ):
+            with self.subTest(sql=sql, args=args[:1]):
+                self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    self.db.execute(sql, args)
+                    with self.assertRaisesRegex(store._StoreUnavailable, "^receipt_store_invalid_row$"):
+                        store._stage_final(self.db, BINDING, 3, final)
+                finally:
+                    self.db.rollback()
+                self.assertEqual(tuple(self.db.iterdump()), before)
+        self.assertTrue(self._final(final, 3).replayed)
+
+    def test_final_structural_bounds_checked_before_cascade(self):
+        self._stage()
+        self.assertEqual(self._attempt(), self._oracle(_payload(self.plan), 1))
+        final = self.final_payload(self.plan)
+        self._final(final, 2)
+        raw = self.db.execute("SELECT payload FROM receipt_finals").fetchone()[0]
+        for corruption in ("orphan", "oversize"):
+            db = _connect(str(Path(self.path).with_name("final-" + corruption + ".sqlite")))
+            self.addCleanup(db.close)
+            _tx(db, store._initialize, BINDING)
+            _tx(db, store._stage_decision, BINDING, 0, self.plan)
+            _tx(db, store._stage_attempt, BINDING, 1, _payload(self.plan))
+            _tx(db, store._stage_final, BINDING, 2, final)
+            if corruption == "orphan":
+                db.execute("PRAGMA foreign_keys=OFF")
+                db.execute("INSERT INTO receipt_finals VALUES(?,?,?)", ("orphan", "unknown", raw))
+                db.execute("PRAGMA foreign_keys=ON")
+            else:
+                db.execute("PRAGMA ignore_check_constraints=ON")
+                db.execute("UPDATE receipt_finals SET payload=?", (b"x"*(store._MAX_FINAL_BYTES+1),))
+                db.execute("PRAGMA ignore_check_constraints=OFF")
+            before = tuple(db.iterdump())
+            with self.assertRaisesRegex(store._StoreUnavailable, "^receipt_store_invalid_row$"):
+                _tx(db, store._stage_final, BINDING, 10, final)
+            self.assertEqual(tuple(db.iterdump()), before)
+        # Structurally bounded but malformed due data may expire without
+        # decoding; it is never returned as a current final receipt.
+        self.db.execute("UPDATE receipt_finals SET payload=?", (b"{bad",))
+        with self.assertRaisesRegex(store._StoreUnavailable, "^receipt_store_invalid_row$"):
+            _tx(self.db, store._stage_final, BINDING, 9, final)
+        self.assertEqual(_tx(self.db, store._stage_final, BINDING, 10, final), (404, "decision_not_found"))
+        self.assertEqual((_counts(self.db), self.final_count()), ((0, 0, 10), 0))
+
+    def test_actual_two_process_final_race_and_conflicting_winners(self):
+        self._stage()
+        self._attempt()
+        ctx = mp.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        final = self.final_payload(self.plan)
+        workers = [self._worker(2, payload, barrier=barrier, stage=store._stage_final)
+                   for payload in (final, dict(reversed(list(final.items()))))]
+        self.assertEqual(sorted(w.result() for w in workers), [("receipt", False), ("receipt", True)])
+        self.assertEqual(self.final_count(), 1)
+        p2 = self._plan("request-two")
+        self._stage(p2, 2)
+        self._attempt(_payload(p2, "second-event", pair=A), 2)
+        self._attempt(_payload(p2, "third-event", attempt="other", pair=B), 2)
+        second = self.final_payload(p2, event="second-final")
+        alternate = {**second, "served_attempt_id": "other"}
+        barrier = ctx.Barrier(2)
+        workers = [self._worker(3, payload, barrier=barrier, stage=store._stage_final)
+                   for payload in (second, alternate)]
+        results = [w.result() for w in workers]
+        self.assertEqual(sorted(results), [("receipt", False), ("refused", 409, "final_event_conflict")])
+        chosen = (second, alternate)[results.index(("receipt", False))]
+        replay = _tx(self.db, store._stage_final, BINDING, 3, chosen)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.served_attempt.attempt_id, chosen["served_attempt_id"])
+        self.assertEqual(self.final_count(), 2)
+
+    def test_grouped_decision_attempt_final_staging_never_implicitly_commits(self):
+        other = _connect(self.path)
+        self.addCleanup(other.close)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            store._stage_decision(self.db, BINDING, 0, self.plan)
+            store._stage_attempt(self.db, BINDING, 0, _payload(self.plan))
+            staged = store._stage_final(self.db, BINDING, 0, self.final_payload(self.plan))
+            self.assertFalse(staged.replayed)
+            self.assertTrue(self.db.in_transaction)
+            self.assertEqual((_counts(other), self.final_count(other)), ((0, 0, -1), 0))
+        finally:
+            self.db.rollback()
+        self.assertEqual((_counts(other), self.final_count(other)), ((0, 0, -1), 0))
+        self.db.execute("BEGIN IMMEDIATE")
+        store._stage_decision(self.db, BINDING, 0, self.plan)
+        store._stage_attempt(self.db, BINDING, 0, _payload(self.plan))
+        staged = store._stage_final(self.db, BINDING, 0, self.final_payload(self.plan))
+        self.assertFalse(staged.replayed)
+        self.db.commit()
+        self.assertEqual((_counts(other), self.final_count(other)), ((1, 1, 0), 1))
+        self.assertTrue(_tx(other, store._stage_final, BINDING, 0, self.final_payload(self.plan)).replayed)
+
+    def test_actual_final_process_kill_before_and_after_commit(self):
+        self._stage()
+        self._attempt()
+        final = self.final_payload(self.plan)
+        before = self._worker(2, final, pause="before_commit", stage=store._stage_final)
+        self.assertEqual(before.receive(), ("barrier", "before_commit"))
+        self.assertEqual((_counts(self.db), self.final_count()), ((1, 1, 1), 0))
+        contender = _connect(self.path, timeout=0.1)
+        self.addCleanup(contender.close)
+        with self.assertRaises(sqlite3.OperationalError):
+            contender.execute("BEGIN IMMEDIATE")
+        before.process.kill()
+        before.process.join(15)
+        self.assertIsNotNone(before.process.exitcode)
+        self.assertNotEqual(before.process.exitcode, 0)
+        self.assertEqual((_counts(contender), self.final_count(contender)), ((1, 1, 1), 0))
+        after = self._worker(2, final, pause="after_commit", stage=store._stage_final)
+        after.kill_at("after_commit")
+        self.assertEqual((_counts(contender), self.final_count(contender)), ((1, 1, 2), 1))
+        retry = self._worker(3, dict(reversed(list(final.items()))), stage=store._stage_final)
+        self.assertEqual(retry.result(), ("receipt", True))
+        replay = _tx(contender, store._stage_final, BINDING, 3, final)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(replay.served_attempt, FeedbackEvent.from_payload(_payload(self.plan)))
+        self.assertEqual((_counts(contender), self.final_count(contender)), ((1, 1, 3), 1))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # Durable authoritative affinity: transaction contract (proposal)
 
-Scope: [#121](https://github.com/AnshRoshan/llmrouter/issues/121). Design only: optional storage for the existing trusted authoritative-affinity coordinator, not a gateway, generic learning database or implementation of session re-entry. Current in-memory defaults, v1, stateless v2, routing policies, gateway ownership and `--state` semantics remain unchanged.
+Scope: [#121](https://github.com/AnshRoshan/llmrouter/issues/121). Design proposal and bounded private proofs: optional storage for the existing trusted authoritative-affinity coordinator, not a gateway, generic learning database or implementation of session re-entry. Current in-memory defaults, v1, stateless v2, routing policies, gateway ownership and `--state` semantics remain unchanged.
 
 ## Why a snapshot is not enough
 
@@ -39,23 +39,54 @@ Eleven synthetic tests passed locally on Linux with Python 3.12.16 and SQLite 3.
 
 This fixture models only a generic, already-validated synthetic receipt and state counter. It is **not** two actual sidecars, a gateway attempt ledger, delivery attestation, real affinity/learning, production authentication or clock support, a runtime storage adapter, or a power-loss/remote/multi-runtime durability proof. The synthetic IDs, fixed fixture key and injected integer clock are not production inputs. Its database and journal live in per-test temporary directories; no provider calls, network, runtime integration or new package dependency is involved. The complete implementation and acceptance below remain open under #121.
 
-### Private normalized decision/attempt storage prototype
+### Private normalized decision/attempt/final storage prototype
 
-The next isolated component is [`_receipt_store.py`](../llmrouter/src/llmrouter/_receipt_store.py), a **private, unexported Python storage experiment**, not a supported durable ledger or a CLI/HTTP option. It is not wired to any coordinator or existing routing mode. Unlike the generic Boolean receipt/turn fixture above, it stages real validated `IssuedDecision` and `FeedbackEvent` records using the existing in-memory ledger's normalization. It has no final, reservation, session, dispatch, learning, billing or production clock implementation. In particular it refuses a decision carrying a `learning_ref`; do not replace the live ledger with it or forward a staged receipt to the coordinator.
+The next isolated component is [`_receipt_store.py`](../llmrouter/src/llmrouter/_receipt_store.py), a **private, unexported Python storage experiment**, not a supported durable ledger or a CLI/HTTP option. It is not wired to any coordinator or existing routing mode. Unlike the generic Boolean receipt/turn fixture above, it stages real validated `IssuedDecision`, `FeedbackEvent` and `FinalOutcome` records using the existing in-memory ledger's normalization. It has no final application, reservation, session, dispatch, learning, billing or production clock implementation. In particular it refuses a decision carrying a `learning_ref`; do not replace the live ledger with it or forward a staged receipt to the coordinator.
 
-Only a trusted local owner initializes a deliberately empty dedicated SQLite database inside an explicit `BEGIN IMMEDIATE` transaction on a caller-owned connection with foreign keys enabled. An opaque prederived scope/epoch/config binding and bounded configuration must match on every operation; no raw scope, secret, session reference or prompt is stored. Validated opaque wire IDs, normalized attempt fields and exact model/backend pairs may be retained. The binding describes a test epoch, not authenticated ownership or proof of OS clock continuity. Use one injected integer-tick observation for the entire outer transaction; the prototype has no boot/reboot, host/namespace or wall-clock recovery mechanism. It never starts or commits a transaction, and cannot certify the caller's lock mode or clock provenance. Every returned record is provisional until that caller commits; do not issue an acknowledgement or dispatch on a provisional result. An ordinary `OutcomeLedgerError` after a valid tick does not stage the rejected transition but may stage due expiry/watermark maintenance. In a single-operation transaction, commit that maintenance before reporting the refusal. If the owner deliberately groups operations at one clock sample, commit the entire staged successful set and its maintenance before acknowledging any outcome, or roll back the whole group and acknowledge none of its provisional outcomes as committed. An unexpected `_StoreUnavailable` requires rolling back the whole transaction, not a retry with a stale/unverified clock or a silent in-memory fallback.
+Only a trusted local owner initializes a deliberately empty dedicated SQLite database inside an explicit `BEGIN IMMEDIATE` transaction on a caller-owned connection with foreign keys enabled. The new private schema version 2 adds final evidence; it refuses the version-1 binding on every access and never upgrades or overwrites an older or nonempty database. There is no migration or supported persistent format. An opaque prederived scope/epoch/config binding and bounded configuration must match on every operation; no raw scope, secret, session reference or prompt is stored. Validated opaque wire IDs, normalized attempt fields and exact model/backend pairs may be retained. The binding describes a test epoch, not authenticated ownership or proof of OS clock continuity. Use one injected integer-tick observation for the entire outer transaction; the prototype has no boot/reboot, host/namespace or wall-clock recovery mechanism. It never starts or commits a transaction, and cannot certify the caller's lock mode or clock provenance. Every returned record is provisional until that caller commits; do not issue an acknowledgement or dispatch on a provisional result. An ordinary `OutcomeLedgerError` after a valid tick does not stage the rejected transition but may stage due expiry/watermark maintenance. In a single-operation transaction, commit that maintenance before reporting the refusal. If the owner deliberately groups operations at one clock sample, commit the entire staged successful set and its maintenance before acknowledging any outcome, or roll back the whole group and acknowledge none of its provisional outcomes as committed. An unexpected `_StoreUnavailable` requires rolling back the whole transaction, not a retry with a stale/unverified clock or a silent in-memory fallback.
 
-A fixed deadline removes the decision and its dependent attempt ID indexes together, at equality; a committed expiry refusal rejects older-clock retries. The trusted owner must mint a fresh unique decision ID for every issuance and never intentionally restage any old ID, including across restart/retention. The component rejects conflicting live request/decision IDs (one live decision per request, unlike the legacy stateless ledger), but does not mint IDs or retain indefinite tombstones. An old receipt naming the expired decision cannot bind to a genuinely fresh decision even if its logical request/attempt/event IDs are reused after retention. Restaging an expired decision ID is unsupported and can allow an old receipt to be accepted as fresh: this prototype cannot certify global ID non-reuse.
+A fixed deadline removes the decision, dependent attempt and final-event indexes together, at equality; a committed expiry refusal rejects older-clock retries. The trusted owner must mint a fresh unique decision ID for every issuance and never intentionally restage any old ID, including across restart/retention. The component rejects conflicting live request/decision IDs (one live decision per request, unlike the legacy stateless ledger), but does not mint IDs or retain indefinite tombstones. An old receipt naming the expired decision cannot bind to a genuinely fresh decision even if its logical request/attempt/event IDs are reused after retention. Restaging an expired decision ID is unsupported and can allow an old receipt to be accepted as fresh: this prototype cannot certify global ID non-reuse.
 
-The store never evicts live records for capacity. It enforces max 1,024 decisions per dedicated store, 64 pairs per decision, 16 attempts per decision (lower explicit limits are allowed), bounded 128 KiB/4 KiB plan/attempt payloads, strict bounded reads of accessed records and integer ticks within safe representable bounds. A bounded scalar preflight checks existing decision/attempt IDs, deadlines, per-decision/global counts, orphan attempts and payload type/size before watermark or expiry writes, even at the deadline. Oversized rows or impossible counts fail closed, not silent garbage collection. Due rows with structurally bounded but invalid JSON contents may be discarded without decoding; accessed live payloads must revalidate before acceptance. This is a trusted local-file component, not cryptographic database tamper detection or a limit on SQLite's physical journal/database size. Do not edit or import a database as a recovery procedure. Reordered fields, integral latency spelling and signed zero replay through real typed semantic equality; omitted versus explicit zero optional counters and changed exact route strings conflict. No raw JSON-byte or reserialization-hash replay test is used.
+The store never evicts live records for capacity. It enforces max 1,024 decisions per dedicated store, 64 pairs per decision, 16 attempts per decision (lower explicit limits are allowed), one final per decision and bounded 128 KiB/4 KiB/2 KiB plan/attempt/final payloads, strict bounded reads of accessed records and integer ticks within safe representable bounds. A bounded scalar preflight checks existing decision/attempt/final IDs, deadlines, per-decision/global counts, orphans and payload type/size before watermark or expiry writes, even at the deadline. Oversized rows or impossible counts fail closed, not silent garbage collection. Due rows with structurally bounded but invalid JSON contents may be discarded without decoding; accessed live payloads must revalidate before acceptance. This is a trusted local-file component, not cryptographic database tamper detection or a limit on SQLite's physical journal/database size. Do not edit or import a database as a recovery procedure. Reordered fields, integral latency spelling and signed zero replay through real typed semantic equality; omitted versus explicit zero optional counters and changed exact route strings conflict. No raw JSON-byte or reserialization-hash replay test is used.
 
-Run the actual component and differential in-memory oracle, including two spawned processes racing exact/conflicting normalized events and killed before/after commit, with synthetic data only:
+Run the actual component and differential in-memory oracle, including two spawned processes racing exact/conflicting normalized attempts and finals and killed before/after commit, with synthetic data only:
 
 ```sh
 python -B -m unittest discover -s llmrouter/tests -p test_normalized_receipt_store.py -v
 ```
 
-The whole authority transition is still not implemented: final acceptance must later stage its original result, matching reservation release and eligible pin/turn/EWMA update atomically. No live provider, two-sidecar or cross-reboot claim follows from this component.
+The same private store now stages real `FinalOutcome` and `FinalReceipt`
+values. It accepts only a known successful recorded attempt for a successful
+final, otherwise a valid failure/cancellation with no winner; a final before
+its named attempt does not reserve an event ID. It persists a single immutable
+normalized final per decision, with a scope-wide final-event namespace
+separate from attempt events. The private store already permits only one
+live decision per request. An exact final replay reconstructs the original
+normalized successful attempt from the retained attempt row, rather than
+replacing its usage with new data. Accessed malformed final payloads,
+inconsistent IDs, missing or unsuccessful previously accepted winners are
+unavailable storage, never authorization to choose another winner. Late
+valid attempts are accepted as separate evidence and never alter the saved
+final. Expiry removes all three row types together; no live final is evicted.
+
+Actual tests compare normalized fresh/replayed receipts and policy refusals
+with the existing in-memory ledger, exercise separately initialized scopes,
+reject the old private schema without converting it, and spawn two local
+processes racing exact finals and conflicting successful winners. Deterministic
+process-kill barriers before commit and after commit before reply distinguish
+absent final acceptance from a retained immutable replay. They use disposable
+local SQLite transactions with foreign keys and FULL synchronous settings.
+This is not a real host delivery attestation or a guarantee of acknowledgement.
+
+The whole authority transition is still not implemented: final evidence here
+has no reservation release, generation check, pin/turn/EWMA mutation, original
+applied-state result or learning callback. A final receipt is provisional while
+its transaction is open; even after commit it is only accepted evidence, not
+a permission to call `should_forward`, dispatch, or apply learning. A future
+coordinator must stage its immutable application result and matching release
+and eligible state update atomically. No live provider, two-sidecar,
+production-clock, cross-reboot, backup restoration or durable application claim
+follows from this component.
 
 ### Private detached issuance compare-and-set proof
 
