@@ -306,6 +306,52 @@ scores for the first two turns, and deliberately missing usage/cost/quality
 on the third. It exists to make incomplete-data behavior reproducible; none
 of its apparent savings, latency deltas or quality scores is market evidence.
 
+## Optional matched-outcome diagnostic
+
+On the same normalized input, opt in to a diagnostic beside the existing
+paired comparison:
+
+```sh
+python -B llmrouter/eval/gateway/report.py --paired-outcomes \
+  llmrouter/eval/gateway/example.synthetic.jsonl
+```
+
+The existing v1 report and its default output remain unchanged. The flag
+adds `paired_comparison.paired_outcome_diagnostic` within each group:
+
+- `status_transitions` is a 3×3 table of matched logical-request counts.
+  The outer key is the native status; the inner key is the sidecar status.
+  All nine success/failure/cancelled combinations are present, including
+  known zero counts. Equal net success rates can hide offsetting gains
+  and losses.
+- `both_successful_cases` and `matched_cases_not_both_successful` partition
+  the existing `matched_cases` count. Arm-only cases remain in the existing
+  coverage fields and never enter these counts. Grouping and pairing use
+  the same experiment/gateway/evidence/case identity as before.
+- `both_successful_timing_ms_delta` summarizes **sidecar minus native**
+  per-case elapsed milliseconds for the subset where both recorded statuses
+  are success. Each metric's `observed` and `missing` sum to
+  `both_successful_cases`, not all matched cases; it requires the metric to
+  be known on both observations. The mean, median (p50) and nearest-rank p95
+  are over paired deltas, not differences of each arm's summary percentiles.
+  An observed zero delta is distinct from no observed pair (`null` for
+  mean/p50/p95).
+
+For the invented fixture below, the table shows two success→success cases
+and one cancelled→failure case. Only the two joint successes enter the
+timing diagnostic: logical-request latency deltas are −120 and +350 ms,
+with mean/p50 +115 ms and p95 +350 ms. The decision latency has no observed
+pairs in this subset. This is synthetic arithmetic, not a performance result.
+
+A faster failure can improve the ordinary all-matched timing mean without
+improving successful service. Conversely, conditioning on joint recorded
+success does not estimate the effect on all requests. Read both timing
+summaries, statuses and coverage together. Neither matching observed IDs
+nor conditioning on success proves a complete experiment cohort, causal
+policy effects, equivalent answers, task correctness or a metric guarantee.
+The diagnostic does not change routing, fetch provider data or infer
+missing cases.
+
 ## Worked example: an offline evaluation walkthrough
 
 The committed `example.synthetic.jsonl` is an invented fixture for the

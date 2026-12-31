@@ -342,7 +342,26 @@ def _summary(rows: list[Record]) -> Record:
     }
 
 
-def _compare(native: list[Record], sidecar: list[Record]) -> Record:
+def _paired_outcomes(pairs: list[tuple[Record, Record]]) -> Record:
+    """Diagnostic over matched observations, not task or population inference."""
+    transitions = Counter((a["status"], b["status"]) for a, b in pairs)
+    both_success = [(a, b) for a, b in pairs if a["status"] == b["status"] == "success"]
+    return {
+        "status_transitions": {
+            native: {sidecar: transitions[native, sidecar] for sidecar in STATUSES}
+            for native in STATUSES
+        },
+        "both_successful_cases": len(both_success),
+        "matched_cases_not_both_successful": len(pairs) - len(both_success),
+        "both_successful_timing_ms_delta": {
+            key: _distribution([b[key] - a[key] for a, b in both_success
+                                if key in a and key in b], len(both_success))
+            for key in ("latency_ms", "ttft_ms", "decision_latency_ms")
+        },
+    }
+
+
+def _compare(native: list[Record], sidecar: list[Record], *, paired_outcomes: bool = False) -> Record:
     baseline, candidate = ({r["case_id"]: r for r in arm} for arm in (native, sidecar))
     common = sorted(baseline.keys() & candidate.keys())
     pairs = [(baseline[k], candidate[k]) for k in common]
@@ -375,7 +394,7 @@ def _compare(native: list[Record], sidecar: list[Record]) -> Record:
             "sidecar_mean": statistics.mean(b for a, b in labeled) if labeled else None,
             "mean_delta": statistics.mean(b - a for a, b in labeled) if labeled else None,
         }
-    return {
+    result = {
         "matched_cases": n,
         "native_only_cases": len(baseline) - n, "sidecar_only_cases": len(candidate) - n,
         "complete_pair_coverage": bool(n) and n == len(baseline) == len(candidate),
@@ -387,9 +406,12 @@ def _compare(native: list[Record], sidecar: list[Record]) -> Record:
                                                 if key in a and key in b], n)
                             for key in ("latency_ms", "ttft_ms", "decision_latency_ms")},
     }
+    if paired_outcomes:
+        result["paired_outcome_diagnostic"] = _paired_outcomes(pairs)
+    return result
 
 
-def report(records: Iterable[Record]) -> Record:
+def report(records: Iterable[Record], *, paired_outcomes: bool = False) -> Record:
     groups = defaultdict(lambda: {arm: [] for arm in ARMS})
     seen = set()
     requests = set()
@@ -410,7 +432,7 @@ def report(records: Iterable[Record]) -> Record:
         result.append({
             **dict(zip(GROUP_FIELDS, group)),
             "arms": {arm: _summary(rows) for arm, rows in arms.items()},
-            "paired_comparison": _compare(native, sidecar),
+            "paired_comparison": _compare(native, sidecar, paired_outcomes=paired_outcomes),
         })
     return {"schema": "llmrouter-gateway-report-v1", "groups": result}
 
@@ -418,13 +440,15 @@ def report(records: Iterable[Record]) -> Record:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("observations", help="normalized JSONL file, or - for stdin")
+    parser.add_argument("--paired-outcomes", action="store_true",
+                        help="also report matched status transitions and timing deltas for pairs successful in both arms")
     args = parser.parse_args(argv)
     try:
         if args.observations == "-":
-            output = report(read_jsonl(sys.stdin))
+            output = report(read_jsonl(sys.stdin), paired_outcomes=args.paired_outcomes)
         else:
             with open(args.observations, encoding="utf-8") as stream:
-                output = report(read_jsonl(stream))
+                output = report(read_jsonl(stream), paired_outcomes=args.paired_outcomes)
     except (OSError, UnicodeError, ValueError) as exc:
         # OSError may include a local path, but never observation contents.
         print(f"invalid observations: {exc}", file=sys.stderr)
