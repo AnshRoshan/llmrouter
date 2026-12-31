@@ -352,6 +352,91 @@ policy effects, equivalent answers, task correctness or a metric guarantee.
 The diagnostic does not change routing, fetch provider data or infer
 missing cases.
 
+## Optional first-dispatch diagnostic
+
+A recommendation can differ from the first actual upstream attempt, even when
+the gateway never falls back on that logical request. A later successful
+attempt may also differ from the first one. The existing selected-versus-served
+metric alone cannot distinguish these observations.
+
+On a normalized logical-request export, an operator may supply
+`first_attempt_route` with the same provider/model/optional backend shape as
+`selected_route` and `served_route`. Supply it **only** from independently
+observed, host-attested physical dispatch order; do not infer it from the
+recommendation, a planned gateway route, a final result, a fallback flag,
+terminal receipt arrival/order, or trace file order. Omit it or use null
+when ordering is missing or ambiguous (for example, concurrent hedges).
+The standard accepted v2 exporter above does not establish first dispatch
+and does not emit this field. These declarations are not authenticated by the
+offline report.
+
+Opt in explicitly; default v1 parsing, report fields and output are unchanged:
+
+```sh
+python -B llmrouter/eval/gateway/report.py --first-dispatch \
+  llmrouter/eval/gateway/example.first-dispatch.synthetic.jsonl
+```
+
+For library callers opt in on both `validate(..., first_dispatch=True)` (or
+`read_jsonl(..., first_dispatch=True)`) and
+`report(..., first_dispatch=True)`. The CLI flag can be combined with
+`--paired-outcomes`. Each existing experiment/gateway/evidence group's arm
+gets a `first_dispatch_diagnostic` containing:
+
+- `first_attempt_routes_observed`: explicit first-route declarations within
+  scope, including partial identity; `response_cache_hit_requests`: rows with
+  an explicit true response-cache flag. Cache-hit rows are out of scope for
+  both comparisons, even when a first route was supplied. This does not assert
+  that a cache response caused zero physical attempts.
+- `selected_vs_first_attempt_match` and `first_attempt_vs_served_match`:
+  each summarizes observed exact matches/mismatches and missing comparisons;
+  known different providers or models are definite mismatches, but matching
+  provider/model with either backend ID missing is **unknown**, not an exact
+  match. The first-to-served comparison uses only successful logical rows;
+  failure/cancelled delivery does not establish a served winner here. The
+  original selected-versus-served metric keeps its pre-existing semantics.
+- `agreement_patterns`: a 3×3 table with outer key selected→first and inner
+  key first→served, each `match`, `different` or `unknown`. All nine
+  counts sum to the arm's request count. No route values or extra fields are
+  copied into this diagnostic. Individual match rates use known comparisons
+  as the denominator, with missing counts separately reported; no observed
+  comparison means a null rate.
+
+The new example is a projection of **actual synthetic loopback observations**
+from the #123 experiment using router main
+`bf190391c5537164ec612aec0e5e5ca1f6fd43d5` and [pinned Bifrost
+transports v2.9.2 / core v1.21.0](https://github.com/maximhq/bifrost/tree/8dd4e5ce78e8571546a0020561ae66b141cc4ceb)
+with Go 1.27.4, not live providers or a predicted execution trace. The three
+separate five-request experiment groups all use the decision adapter (two
+scripted recommendation policies, one unchanged actual CLI). They are
+intentionally sidecar-only groups, not labeled as native-baseline vs sidecar
+pairs. The shared mock A rejection was an actual local HTTP 429 followed
+by a successful B request on turn 3 under the unchanged full host grant.
+In the switch arm, the adapter recommended A on turns 4 and 5 but native
+session affinity served B as the first and only actual attempt, with no
+true fallback flag. The stay arm recommended and served B on those turns.
+The unchanged CLI recommended/served B throughout and did not reproduce the
+matched rejection lead-in.
+
+| Synthetic observation group | match → match | match → different | different → match |
+| --- | ---: | ---: | ---: |
+| Scripted stay | 4 | 1 | 0 |
+| Scripted switch | 2 | 1 | 2 |
+| Unchanged router | 5 | 0 | 0 |
+
+The reported native first-dispatch differences distinguish these **observed
+route relationships**, not their cause. A different first dispatch does not
+by itself prove native affinity, a particular override or a policy violation;
+a different later served route does not itself prove fallback or distinguish
+hedging. Read the independent fallback field, and an authorized host routing
+trail, for attribution. In this pinned witness the native source separately
+established that [session affinity resolves the route chain after
+recommendation hooks](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/bifrost.go#L6181-L6193)
+and [binds the actually served route](https://github.com/maximhq/bifrost/blob/8dd4e5ce78e8571546a0020561ae66b141cc4ceb/core/sessionaffinity.go#L158-L213). The synthetic 12/14-unit counterfactual accounting was not USD and
+is deliberately absent from this observation export. No learning, repinning,
+billing, final receipt or routing behavior changes. No production performance,
+quality, delivery-acknowledgement or savings claim follows from this report.
+
 ## Worked example: an offline evaluation walkthrough
 
 The committed `example.synthetic.jsonl` is an invented fixture for the

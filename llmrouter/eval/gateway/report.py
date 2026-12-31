@@ -107,7 +107,7 @@ def _validate_partial_input_usage(usage: Record) -> None:
         raise ValueError("cache metadata conflicts with total_input_tokens")
 
 
-def validate(value: Any) -> Record:
+def validate(value: Any, *, first_dispatch: bool = False) -> Record:
     """Keep only normalized fields. Optional null means unavailable, not zero."""
     raw = _object(value, "row")
     if raw.get("schema") != SCHEMA:
@@ -121,6 +121,11 @@ def validate(value: Any) -> Record:
     for key in ("selected_route", "served_route"):
         if raw.get(key) is not None:
             row[key] = _route(raw[key], key)
+    # Optional host observation, never derived from selected/served routes
+    # or from the order of terminal attempt receipts. Old callers continue
+    # to discard this field unless the diagnostic is explicitly requested.
+    if first_dispatch and raw.get("first_attempt_route") is not None:
+        row["first_attempt_route"] = _route(raw["first_attempt_route"], "first_attempt_route")
     for key in ("fallback", "response_cache_hit"):
         if raw.get(key) is not None:
             if not isinstance(raw[key], bool):
@@ -199,13 +204,14 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> Record:
     return result
 
 
-def read_jsonl(lines: Iterable[str]) -> Iterable[Record]:
+def read_jsonl(lines: Iterable[str], *, first_dispatch: bool = False) -> Iterable[Record]:
     for line_number, line in enumerate(lines, 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            yield validate(json.loads(line, object_pairs_hook=_unique_object,
-                                      parse_constant=_reject_constant))
+            raw = json.loads(line, object_pairs_hook=_unique_object,
+                             parse_constant=_reject_constant)
+            yield validate(raw, first_dispatch=True) if first_dispatch else validate(raw)
         except json.JSONDecodeError:
             # Do not print raw input: source logs may accidentally contain PII.
             raise ValueError(f"line {line_number}: invalid JSON") from None
@@ -307,6 +313,57 @@ def _route_match(row: Record) -> bool | None:
     if "backend" in a or "backend" in b:
         return None  # no proof of matching backend
     return True  # provider/model only
+
+
+def _exact_route_match(a: Record | None, b: Record | None) -> bool | None:
+    """Definite mismatch or known exact pair match; partial identity stays unknown."""
+    if a is None or b is None:
+        return None
+    if any(a[k] != b[k] for k in ("provider", "model")):
+        return False
+    if "backend" not in a or "backend" not in b:
+        return None
+    return a["backend"] == b["backend"]
+
+
+def _first_dispatch_summary(rows: list[Record]) -> Record:
+    """Separate first observed dispatch from the recommendation and served route.
+
+    A provider/model/backend observation is a host declaration, not a receipt
+    timestamp or routing explanation. Neither a mismatch nor chronological
+    agreement identifies which policy chose the route.
+    """
+    classes = ("match", "different", "unknown")
+    patterns = Counter()
+    first_observed = cache_hits = 0
+    selected_matches: list[bool] = []
+    served_matches: list[bool] = []
+    for row in rows:
+        cache_hit = row.get("response_cache_hit") is True
+        cache_hits += int(cache_hit)
+        # Cache responses do not establish an upstream dispatch for the
+        # response. Even a supplied route is outside this diagnostic's scope.
+        first = None if cache_hit else row.get("first_attempt_route")
+        first_observed += int(first is not None)
+        selected = _exact_route_match(row.get("selected_route"), first)
+        # A failure/cancellation has no established served winner here.
+        served = _exact_route_match(first, row.get("served_route")
+                                    if row["status"] == "success" else None)
+        if selected is not None:
+            selected_matches.append(selected)
+        if served is not None:
+            served_matches.append(served)
+        patterns[("unknown" if selected is None else "match" if selected else "different",
+                  "unknown" if served is None else "match" if served else "different")] += 1
+    return {
+        "first_attempt_routes_observed": first_observed,
+        "response_cache_hit_requests": cache_hits,
+        "selected_vs_first_attempt_match": _boolean_summary(selected_matches, len(rows)),
+        "first_attempt_vs_served_match": _boolean_summary(served_matches, len(rows)),
+        "agreement_patterns": {
+            left: {right: patterns[left, right] for right in classes} for left in classes
+        },
+    }
 
 
 def _summary(rows: list[Record]) -> Record:
@@ -411,7 +468,8 @@ def _compare(native: list[Record], sidecar: list[Record], *, paired_outcomes: bo
     return result
 
 
-def report(records: Iterable[Record], *, paired_outcomes: bool = False) -> Record:
+def report(records: Iterable[Record], *, paired_outcomes: bool = False,
+           first_dispatch: bool = False) -> Record:
     groups = defaultdict(lambda: {arm: [] for arm in ARMS})
     seen = set()
     requests = set()
@@ -429,9 +487,13 @@ def report(records: Iterable[Record], *, paired_outcomes: bool = False) -> Recor
     result = []
     for group, arms in sorted(groups.items()):
         native, sidecar = (arms[arm] for arm in ARMS)
+        summaries = {arm: _summary(rows) for arm, rows in arms.items()}
+        if first_dispatch:
+            for arm, rows in arms.items():
+                summaries[arm]["first_dispatch_diagnostic"] = _first_dispatch_summary(rows)
         result.append({
             **dict(zip(GROUP_FIELDS, group)),
-            "arms": {arm: _summary(rows) for arm, rows in arms.items()},
+            "arms": summaries,
             "paired_comparison": _compare(native, sidecar, paired_outcomes=paired_outcomes),
         })
     return {"schema": "llmrouter-gateway-report-v1", "groups": result}
@@ -442,13 +504,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("observations", help="normalized JSONL file, or - for stdin")
     parser.add_argument("--paired-outcomes", action="store_true",
                         help="also report matched status transitions and timing deltas for pairs successful in both arms")
+    parser.add_argument("--first-dispatch", action="store_true",
+                        help="also diagnose agreement with an explicitly host-observed first attempt")
     args = parser.parse_args(argv)
     try:
         if args.observations == "-":
-            output = report(read_jsonl(sys.stdin), paired_outcomes=args.paired_outcomes)
+            output = report(read_jsonl(sys.stdin, first_dispatch=args.first_dispatch),
+                            paired_outcomes=args.paired_outcomes, first_dispatch=args.first_dispatch)
         else:
             with open(args.observations, encoding="utf-8") as stream:
-                output = report(read_jsonl(stream), paired_outcomes=args.paired_outcomes)
+                output = report(read_jsonl(stream, first_dispatch=args.first_dispatch),
+                                paired_outcomes=args.paired_outcomes, first_dispatch=args.first_dispatch)
     except (OSError, UnicodeError, ValueError) as exc:
         # OSError may include a local path, but never observation contents.
         print(f"invalid observations: {exc}", file=sys.stderr)
