@@ -1,0 +1,114 @@
+{
+  "schema": "llmrouter-declared-attempt-latency-v1",
+  "evidence": "synthetic",
+  "expected_sha256": "edead054f177306d47f541e8d5baaf3b01ee92ef9d0a0ca2d257937d3f547009",
+  "scope_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "frame_ref": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "source_ref": "fixture-host",
+  "source_epoch": "epoch-1",
+  "cohort_ref": "fixture-buffered-chat",
+  "clock_ref": "fixture-monotonic-clock",
+  "configuration_generation_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "window_start_ms": 99000,
+  "window_end_ms": 99500,
+  "measurement_boundary": "single_physical_exact_pair_attempt_end_to_end",
+  "accepted_at_ms": 99900,
+  "attempts": [
+    {
+      "model_id": "a-model",
+      "backend_id": "shared",
+      "attempt_ref": "a-1",
+      "completion_ms": 99000,
+      "elapsed_ms": 1700,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "a-model",
+      "backend_id": "shared",
+      "attempt_ref": "a-2",
+      "completion_ms": 99000,
+      "elapsed_ms": 1500,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "a-model",
+      "backend_id": "shared",
+      "attempt_ref": "a-3",
+      "completion_ms": 99000,
+      "elapsed_ms": 100,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "a-model",
+      "backend_id": "shared",
+      "attempt_ref": "a-4",
+      "completion_ms": 99499,
+      "elapsed_ms": 2100,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-1",
+      "completion_ms": 99000,
+      "elapsed_ms": 120,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-2",
+      "completion_ms": 99000,
+      "elapsed_ms": 100,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-3",
+      "completion_ms": 99000,
+      "elapsed_ms": 0,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-4",
+      "completion_ms": 99000,
+      "elapsed_ms": 120,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-5",
+      "completion_ms": 99000,
+      "elapsed_ms": 1,
+      "outcome": "failed"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-6",
+      "completion_ms": 99000,
+      "elapsed_ms": null,
+      "outcome": "succeeded"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-7",
+      "completion_ms": 99000,
+      "elapsed_ms": 1,
+      "outcome": "unknown"
+    },
+    {
+      "model_id": "b-model",
+      "backend_id": "shared",
+      "attempt_ref": "b-2",
+      "completion_ms": 99000,
+      "elapsed_ms": 100,
+      "outcome": "succeeded"
+    }
+  ]
+}
