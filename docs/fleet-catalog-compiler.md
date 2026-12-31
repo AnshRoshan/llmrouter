@@ -190,10 +190,79 @@ a different as-of within the same interval may pass; that does not prove
 a new human review happened. This check does not substitute for
 validating which configuration a running gateway actually uses.
 
+## Compare fixed usage at two catalog instants
+
+Before a tariff boundary, an operator may want to separate the effect of a
+new flat price schedule from a change in traffic. The read-only comparison
+command uses the **same declared traffic on the same exact pairs** twice.
+It compiles both snapshots through the real compiler, without using a
+prior report as input, then applies only the corresponding effective rates.
+No route decisions, provider access, usage collection or deployment are made.
+
+From repository root, using only the invented examples:
+
+```sh
+python -ISB llmrouter/scripts/compare_tariff_usage.py \
+  --base docs/fleet-catalog.base.example.json \
+  --base-sha256 5d0768b401d785526b6a98fe82ded5652c7f32214c11a7af456c0e3da8e03b3c \
+  --catalog docs/fleet-catalog.example.json \
+  --catalog-sha256 6fcaa4ae01f33b1a70715ce2397c1b3ad2e79995cc341403a11d0be3c4b4fc33 \
+  --usage docs/tariff-usage.example.json \
+  --usage-sha256 11c7dfd4d6e52914152d56c1b5bf56c42d667e0fa089d67a853c00b2fcbc9404 \
+  --before 2026-05-31T23:59:59Z --after 2026-06-01T00:00:00Z
+```
+
+The [invented usage document](tariff-usage.example.json) declares the schema
+`llmrouter-tariff-usage-v1`, `evidence` (`synthetic` or `operator_declared`)
+and a nonempty `rows` list. Each row is one configured exact model/backend
+pair with **five disjoint known counts**: ordinary (non-cached, non-write)
+input, output, cache read, 5m cache write, and 1h cache write, each an
+integer between 0 and 10^12 inclusive. Do not supply total input in the
+ordinary-input field if it already includes reads or writes. The tool
+cannot verify whether the declared buckets overlap in the original usage
+source. Aggregate repeated pairs explicitly before authoring the file. Never
+include raw prompts, user identifiers, URLs, credentials or contract text.
+
+All three input files are byte-pinned, bounded to 1 MiB, and independently
+reviewed by the operator. The usage list is limited to 4,096 rows, rejects
+duplicate JSON fields, missing or null counts, numeric strings, duplicate
+pairs and unknown pairs. Omitted pairs are *out of scope*, not evidence of
+zero traffic; a reported zero for a declared row is not a missing price.
+The compiler still requires valid known flat tariffs for both entire
+snapshots (even when a targeted pair has declared zero usage). Both UTC
+instants must be explicit and the second strictly later. Unknown prices,
+gaps/expired intervals, unrepresentable conditional rates or unsupported
+catalog fields fail the whole comparison (exit 2, no stdout).
+
+The invented fixture's independent ledger is:
+
+| Exact pair | Before estimated USD | After estimated USD | After minus before |
+| --- | ---: | ---: | ---: |
+| cloud-region-a / example/cloud-large | 13.25 | 12.25 | -1.00 |
+| cloud-region-b / example/cloud-large | 5.45 | 4.18 | -1.27 |
+| local-region-a / example/local-small | 0.30 | 0.30 | 0 |
+| **Declared usage total** | **19.00** | **16.73** | **-2.27** |
+
+The report gives the separate fleet and compiler report hashes, as-of times
+and conservative next review deadlines; row-level selected layer and
+provenance, rates and selection-change flags; every lane's estimate and
+after-minus-before difference; plus totals and declared/omitted pair counts.
+A selection change with equal prices remains visible even when both emitted
+fleet hashes match. Amounts are decimal strings (no currency rounding),
+computed with exact decimal arithmetic over the compiler's shortest decimal
+representation of effective runtime binary64 rates. This includes the
+retained v1 factor once, but never reapplies a factor to an absolute tariff.
+They are not observed invoices, vendor price precision guarantees, evidence
+of delivered traffic/cache hits or a forecast of savings from routing policy.
+A real usage source must establish attribution, disjoint counts and coverage
+separately. The comparison does not authorize any route or rollout, prove
+human approval, or modify runtime configuration; it is intentionally only a
+source-checkout tool.
+
 ## Verify the actual artifacts
 
 ```sh
-python -m pytest -q llmrouter/tests/test_tariff_compiler.py llmrouter/tests/test_tariff_snapshot_preflight.py
+python -m pytest -q llmrouter/tests/test_tariff_compiler.py llmrouter/tests/test_tariff_snapshot_preflight.py llmrouter/tests/test_tariff_usage_comparison.py
 cd npm/llmrouter && npm run build
 cd ../.. && python llmrouter/scripts/tariff_compiler_parity.py
 ```

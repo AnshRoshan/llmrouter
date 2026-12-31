@@ -1,0 +1,23 @@
+{
+  "schema": "llmrouter-tariff-usage-v1",
+  "evidence": "synthetic",
+  "rows": [
+    {
+      "model_id": "example/cloud-large", "backend_id": "cloud-region-a",
+      "ordinary_input_tokens": 1000000, "output_tokens": 200000,
+      "cache_read_tokens": 3000000, "cache_write_5m_tokens": 100000,
+      "cache_write_1h_tokens": 50000
+    },
+    {
+      "model_id": "example/cloud-large", "backend_id": "cloud-region-b",
+      "ordinary_input_tokens": 200000, "output_tokens": 100000,
+      "cache_read_tokens": 1000000, "cache_write_5m_tokens": 50000,
+      "cache_write_1h_tokens": 20000
+    },
+    {
+      "model_id": "example/local-small", "backend_id": "local-region-a",
+      "ordinary_input_tokens": 1000000, "output_tokens": 1000000,
+      "cache_read_tokens": 0, "cache_write_5m_tokens": 0, "cache_write_1h_tokens": 0
+    }
+  ]
+}

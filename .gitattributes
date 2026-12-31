@@ -15,3 +15,6 @@ docs/fleet-catalog.example.json text eol=lf
 
 # Dated cache-contract declarations bind to exact fleet bytes.
 docs/cache-contract.example.json text eol=lf
+
+# Fixed declared tariff usage walkthrough pins exact bytes.
+docs/tariff-usage.example.json text eol=lf
