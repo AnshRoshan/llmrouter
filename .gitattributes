@@ -22,3 +22,6 @@ docs/tariff-usage.example.json text eol=lf
 # Structured capability preflight walkthrough pins exact declaration bytes.
 integrations/fixtures/structured-capabilities.synthetic.json text eol=lf
 integrations/fixtures/structured-pairs.synthetic.json text eol=lf
+
+# The legacy snapshot inspection fixtures are pinned source bytes.
+llmrouter/tests/fixtures/legacy-inspection-*.json text eol=lf
