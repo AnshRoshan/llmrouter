@@ -1,11 +1,24 @@
 # Logical turn accounting and the migration horizon
 
-The migration guard interprets `expected_turns` (or the workload prior) as the
-estimated **total** logical turns in the current session, including the request
-being scored. It uses `max(1, expected_turns - turns_seen)` as the estimated
-inclusive remaining horizon. Only an absent/null hint uses the workload
-prior: an explicit zero is a valid numeric hint and is clamped to the
-minimum horizon of one, rather than replaced by the prior. For a new session,
+The migration guard and budget pacing interpret the expected turn horizon as
+the estimated **total** logical turns in the current session, including the
+request being scored. They use `max(1, expected_turns - turns_seen)` as the
+estimated inclusive remaining horizon. The SDK precedence is:
+
+1. The request's `expected_turns` (Node `expectedTurns`), when not absent/null;
+2. the selected, configured `AgentProfile.expected_turns` (Node
+   `expectedTurns`), when a nonnegative safe integer and the workload
+   resolver selected that agent profile as its source;
+3. the workload prior.
+
+A profile horizon is a soft planning hint, not a grant or a budget limit.
+A decision explains when it uses a profile hint, or falls back to the workload
+prior because the selected profile's hint is invalid. Unknown or unselected
+profiles do not contribute a horizon. This does not change the existing
+workload resolver precedence when both a profile and a workload are supplied.
+An explicit zero is a valid numeric
+hint at either level and is clamped to the minimum horizon of one, rather
+than replaced by the prior. For a new session,
 the first recorded turn sets
 `turns_seen = 1`; the next decision sees that one turn already recorded.
 Inspection and feedback cannot consume the horizon.

@@ -595,8 +595,22 @@ class PolicyEngine:
             else GAP_PRIOR.get(workload, 60.0)
         )
         gen_s = req.expected_generation_s or 0.0
-        turns = (req.expected_turns if req.expected_turns is not None
-                 else TURNS_PRIOR.get(workload, 5))
+        turns = req.expected_turns
+        if (turns is None and signal.source == WorkloadSource.AGENT_PROFILE
+                and req.agent_profile is not None):
+            profile = self.resolver.profiles.get(req.agent_profile)
+            hint = getattr(profile, "expected_turns", None)
+            if hint is not None:
+                # Match Node's nonnegative safe integer domain. Zero is a
+                # valid total hint; the inclusive horizon below clamps it.
+                if (type(hint) in (int, float)
+                        and 0 <= hint <= (1 << 53) - 1 and int(hint) == hint):
+                    turns = int(hint)
+                    reasons.append(f"expected turns from agent profile: {turns}")
+                else:
+                    reasons.append("invalid agent profile expected turns; using workload prior")
+        if turns is None:
+            turns = TURNS_PRIOR.get(workload, 5)
         # Inclusive horizon: recorded turns BEFORE this request. Old snapshots
         # retain their explicitly marked, unchanged lookup-count baseline.
         turns_remaining = max(1, turns - (session.turns_seen if session else 0))
