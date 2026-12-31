@@ -155,6 +155,7 @@ export interface AgentProfile {
   allowedModels?: readonly string[];
   sticky?: boolean;
   tags?: ReadonlySet<string>;
+  /** Optional estimated total turns; an explicit request hint takes precedence. */
   expectedTurns?: number | null;
 }
 

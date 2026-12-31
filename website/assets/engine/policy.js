@@ -454,7 +454,21 @@ export class PolicyEngine {
         const totalTokens = this.estimateTotalTokens(req);
         const gapS = req.expectedGapS ?? GAP_PRIOR[workload] ?? 60.0;
         const genS = req.expectedGenerationS ?? 0.0;
-        const turns = req.expectedTurns ?? TURNS_PRIOR[workload] ?? 5;
+        let turns = req.expectedTurns;
+        if (turns == null && signal.source === WorkloadSource.AgentProfile && req.agentProfile != null) {
+            const hint = this.resolver.profiles.get(req.agentProfile)?.expectedTurns;
+            if (hint != null) {
+                // Zero is a valid total hint; the inclusive horizon below clamps it.
+                if (Number.isSafeInteger(hint) && hint >= 0) {
+                    turns = hint;
+                    reasons.push(`expected turns from agent profile: ${turns}`);
+                }
+                else {
+                    reasons.push("invalid agent profile expected turns; using workload prior");
+                }
+            }
+        }
+        turns ??= TURNS_PRIOR[workload] ?? 5;
         const stickyKey = req.stickyKey();
         // ---- 3. affinity ------------------------------------------------------
         const affinityEnabled = prefixTokens >= this.config.minPrefixTokensForAffinity;

@@ -167,6 +167,7 @@ class AgentProfile:
     allowed_models: tuple[str, ...] = ()
     sticky: bool = True
     tags: frozenset[str] = frozenset()
+    #: Optional estimated total turns, overridden by an explicit request hint.
     expected_turns: int | None = None
 
 
