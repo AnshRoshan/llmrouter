@@ -85,6 +85,40 @@ YAML, a full deployed gateway, external providers, production load or actual
 quality/cost gains.
 
 
+#### Matched turn-four quota recovery control (#123)
+
+Run the additional real SDK and CLI loopback comparison:
+
+```sh
+python -B -m unittest discover -s integrations/litellm/tests -p test_quota_turn4_control.py -v
+```
+
+The three independent episodes use an explicitly narrowed common lead-in:
+A serves turns 1–2, then A returns HTTP 429 on turn 3 and a **new B-only
+host call** serves that turn. A is more expensive throughout; this is not
+a claim that the unmodified router would spontaneously choose A at entry.
+The host restores A+B before turn 4. The scripted stay and switch policies
+narrow the pool to B and A, respectively, for the last two turns. The
+unmodified post-reset control passes both pairs to the actual CLI on turns
+4–5, observing its choice without prescribing it.
+
+Each arm asserts five successful logical turns and six HTTP provider
+attempts. It correlates exact serialized allowed pairs and the opaque
+request ID at the sidecar transport boundary with an actual CLI decision,
+the single independent provider endpoint arrival and HTTP status, and
+the SDK's returned deployment ID and text marker for each successful call.
+The synthetic fixed tariff is 3 units per successful A call, 2 per B call,
+and explicitly zero for the rejected A call. The scripted stay costs 12
+units and switch-back costs 14; the unmodified post-reset arm reports its
+observed route and fixture total in the `QUOTA_TURN4_CONTROL` ledger.
+Provider cache reads and SDK response caching are disabled for this control.
+
+This is a host eligibility and local execution comparison, not a native
+LiteLLM fallback, autonomous cooldown reset, full Proxy, downstream
+delivery, real provider billing, measured cost savings, or quality claim.
+All calls are synthetic loopback; the local proof uses a loopback-only
+network namespace while the existing SDK CI is not an OS network sandbox.
+
 ### Shared text-chat golden fixture (#111)
 
 The [shared synthetic fixture](../fixtures/text-chat-golden-v1.json) used by
