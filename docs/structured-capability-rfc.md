@@ -217,6 +217,89 @@ acceptance must instead refuse every ambiguous alias input before either
 sidecar or inference POST, prove the actual refusal reason, and preserve
 ordinary text and explicit-route controls.
 
+## Implemented offline declaration compatibility preflight
+
+The source-checkout `llmrouter/scripts/structured_capability_preflight.py`
+implements **only an offline exact-pair compatibility subset** of milestone 1
+below. It does not enable structured routing, change any SDK/HTTP request or
+fleet schema, prove native ingress or authorization, or accept the structured
+response format/schema itself. An operator supplies two local, separately
+byte-pinned artifacts:
+
+- `llmrouter-host-structured-capabilities-v1`: explicit exact-pair
+  `model_id`, `backend_id`, concrete `provider_id`, `provider_model`, and
+  separate `json_object` / `json_schema_passthrough` verdicts
+  (`supported`, `unsupported`, or `unknown`) on each row;
+- `llmrouter-host-pair-snapshot-v1`: an independently declared list of
+  already-authorized exact pairs with the same four identities. The
+  compatibility catalog is **not** a source of authorized pairs.
+
+Both snapshots have the same explicit evidence class (`synthetic` or
+`operator_declared`), `config_generation_sha256`, and UTC half-open review
+intervals (`valid_from_utc`, `valid_until_utc`). Identifiers must be bounded
+opaque names, not URLs, secrets or credentials. The operator supplies the
+independently expected configuration-generation digest, requested capability
+and review instant. Every known input pair must have identical concrete
+identities in both snapshots; a disagreement or generation mismatch rejects
+the whole preflight. Only declared `supported` input pairs survive.
+Unknown, unsupported and unlisted pairs are reported separately as
+excluded; catalog-only pairs cannot enter the result. A missing verdict,
+unknown property, duplicate decoded property/pair, mixed evidence class,
+invalid date or an instant outside either declared interval is refused.
+The tool reads only its pinned regular files (each at most 1 MiB, 4,096 rows)
+and does not write or dispatch anything.
+
+Run the **invented** fixture from the checkout root:
+
+```sh
+python -ISB llmrouter/scripts/structured_capability_preflight.py \
+  --manifest integrations/fixtures/structured-capabilities.synthetic.json \
+  --manifest-sha256 5b93af48a97c814bb3d200d97bdb427fa7f454f057506042e87c00ee39ba912f \
+  --pair-snapshot integrations/fixtures/structured-pairs.synthetic.json \
+  --pair-snapshot-sha256 cfbdbcec517882fc2eb876d7735ba30993ffee9ee449d2dd4fbc56a7450bd02a \
+  --expected-generation-sha256 a108baeb29749e50bae8bf860ff33183811873b63d4c00a482c183dd473ed8bb \
+  --at 2026-01-15T00:00:00Z \
+  --require json_schema_passthrough
+```
+
+The candidate subset is only `fixture-chat@local-alternate`; the cheaper
+`local-primary` has unknown schema passthrough, and the catalog's even
+cheaper `local-denied` is outside the supplied pair snapshot. Re-run with
+`--require json_object` to obtain only `local-primary`. The same provider
+identifier labels the first two deployments, demonstrating why brand
+inference cannot replace a known exact-pair verdict. Exit 0 reports a
+nonempty `candidate_pairs` subset; exit 3 reports an empty subset with
+explicit exclusions; exit 2 produces no report for malformed, conflicting,
+expired or mismatched inputs. None of these exit codes is permission to
+execute a structured request. The report includes both input digests and
+the earliest declared review endpoint.
+
+```sh
+python -ISB -m unittest discover -s llmrouter/tests -p test_structured_capability_preflight.py
+# With the Python package installed and Node SDK built, from the root:
+python -B llmrouter/scripts/structured_capability_preflight_parity.py
+```
+
+The parity command uses the same invented fleet and both actual
+**decision-only** CLI evaluators. A full two-pair control selects the cheaper
+primary; the object/schema subsets each yield exactly their single declared
+pair, with no new candidate. Neither CLI is sent a structured-format payload
+or schema. Independent tests verify malformed and expired declarations,
+exact identity mismatches, unknowns and pins; the parity command also runs in
+the existing core CI. This is a fixture-scoped compatibility calculation,
+not evidence that any provider accepts a schema or that a gateway forwards
+one verbatim.
+
+Matching byte pins establish only the exact local snapshots reviewed.
+Matching *declared* generation digests do not prove actual live host
+configuration, authorized access, the real converter generation at dispatch,
+provenance, or whether the operator selected the actual current instant.
+Review intervals are declarations, not a server-enforced expiry check.
+Do not wire this tool into dispatch, use its output as an authorization grant,
+or treat its result as a solution to the raw-ingress or queued-configuration
+blockers described above. Native structured auto-routing remains unsupported;
+the remaining host-boundary milestones below are still necessary.
+
 ## Narrow first vertical slice (proposed)
 
 1. Add a separate, versioned, opt-in **host-side** capability declaration,

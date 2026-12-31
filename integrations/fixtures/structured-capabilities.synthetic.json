@@ -1,0 +1,33 @@
+{
+  "config_generation_sha256": "a108baeb29749e50bae8bf860ff33183811873b63d4c00a482c183dd473ed8bb",
+  "evidence": "synthetic",
+  "routes": [
+    {
+      "backend_id": "local-primary",
+      "json_object": "supported",
+      "json_schema_passthrough": "unknown",
+      "model_id": "fixture-chat",
+      "provider_id": "mock-openai",
+      "provider_model": "plain-mode"
+    },
+    {
+      "backend_id": "local-alternate",
+      "json_object": "unknown",
+      "json_schema_passthrough": "supported",
+      "model_id": "fixture-chat",
+      "provider_id": "mock-openai",
+      "provider_model": "schema-mode"
+    },
+    {
+      "backend_id": "local-denied",
+      "json_object": "supported",
+      "json_schema_passthrough": "supported",
+      "model_id": "fixture-chat",
+      "provider_id": "mock-other",
+      "provider_model": "schema-mode"
+    }
+  ],
+  "schema": "llmrouter-host-structured-capabilities-v1",
+  "valid_from_utc": "2026-01-01T00:00:00Z",
+  "valid_until_utc": "2026-02-01T00:00:00Z"
+}

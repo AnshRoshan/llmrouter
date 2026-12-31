@@ -1,0 +1,21 @@
+{
+  "config_generation_sha256": "a108baeb29749e50bae8bf860ff33183811873b63d4c00a482c183dd473ed8bb",
+  "evidence": "synthetic",
+  "routes": [
+    {
+      "backend_id": "local-primary",
+      "model_id": "fixture-chat",
+      "provider_id": "mock-openai",
+      "provider_model": "plain-mode"
+    },
+    {
+      "backend_id": "local-alternate",
+      "model_id": "fixture-chat",
+      "provider_id": "mock-openai",
+      "provider_model": "schema-mode"
+    }
+  ],
+  "schema": "llmrouter-host-pair-snapshot-v1",
+  "valid_from_utc": "2026-01-01T00:00:00Z",
+  "valid_until_utc": "2026-02-01T00:00:00Z"
+}
