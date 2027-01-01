@@ -169,3 +169,7 @@ New to the project? Pick a [good first issue](https://github.com/AnshRoshan/llmr
 Maintainers: [open the maintainer desk](docs/MAINTAINER_PLAYBOOK.md#maintainer-desk) for the live contributor and review queues.
 
 [Apache License 2.0](LICENSE) · [Release validation](.github/workflows/release-validation.yml) builds and tests the independently versioned Python and npm artifacts without publishing either.
+
+## Product information and policies
+
+[About, privacy, cookies/local storage, draft terms, licensing, security, accessibility and help](docs/PRODUCT-INFORMATION.md). Deployment-specific terms and operator notices must be reviewed separately. Existing software license terms are unchanged.
